@@ -1,16 +1,23 @@
 //! Submodule providing the `ImplicitConversion` rule.
 
-use std::ops::ControlFlow;
+use std::{
+    fmt::{self, Display},
+    ops::ControlFlow,
+};
 
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ArraySource, CallResolution, CoercionStep, ExpressionContext, ExpressionScope,
-        IdentifierCase, Operand, OperandEvidence, OperandType, OperatorResolution,
+        Affinity, ArraySource, AssignedValue, AssignmentResolution, CallResolution, CoercionStep,
+        CommonTypeInput, CommonTypeResolution, ExpressionContext, ExpressionScope, IdentifierCase,
+        Operand, OperandEvidence, OperandType, OperatorResolution, SqliteConversion,
+        StorageClasses,
     },
     traits::DatabaseLike,
 };
-use sqlparser::ast::{Expr, Statement, UnaryOperator, Value, Visit, Visitor};
+use sqlparser::ast::{
+    self, Expr, Query, SelectItem, SetExpr, Statement, UnaryOperator, Visit, Visitor,
+};
 
 use crate::{
     engine::Engine,
@@ -23,27 +30,32 @@ use crate::{
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 
-/// Struct defining a rule that reports an operand or a call argument whose
-/// type PostgreSQL converts implicitly, and a comparison or computation over
-/// two types of one family.
+/// Struct defining a rule that reports a value whose type the engine
+/// converts implicitly, and a comparison or computation over two types of
+/// one family.
 ///
-/// Types are judged as Rust judges them. Both operands of an operator and
-/// every argument of a call must already have the type the operator or the
-/// function takes, so `id + ratio` over `int4` and `float8`, `round(id, 2)`
-/// and `label || id` are reported, and so are `id = big` over `int4` and
-/// `int8` and `day < at` over `date` and `timestamp`, which PostgreSQL
+/// Types are judged as Rust judges them. Both operands of an operator, every
+/// argument of a call, every value stored in a column and every value
+/// meeting others at one type, as the results of a `CASE`, the arguments of
+/// `COALESCE`, `GREATEST` and `LEAST`, the elements of an `ARRAY[...]` and
+/// the cells of a `VALUES` column do, must already have the type taken, so
+/// `id + ratio` over `int4` and `float8`, `round(id, 2)`, `label || id` and
+/// `UPDATE t SET id = big` are reported, and so are `id = big` over `int4`
+/// and `int8` and `day < at` over `date` and `timestamp`, which PostgreSQL
 /// compares across types without a conversion. An integer literal takes any
 /// integer type and a decimal literal any of `numeric`, `real` and `double
 /// precision`, so `big > 5` and `ratio * 2.5` pass while `amount * 2` over a
 /// `numeric` is reported. A quoted string stands for text alone, so `atz >
 /// '2026-01-01'` and `ident = '…'` are reported and a typed literal such as
 /// `TIMESTAMPTZ '2026-01-01'` passes. `NULL` takes any type. A domain reads
-/// as its base type, while a value passed where a domain is taken, a
-/// literal included, needs a cast. `varchar` and `text` count as one type,
-/// and a type modifier is no type difference. A value whose type is unknown
-/// is not judged. The rule reads views, materialized views, policies, table
-/// check constraints, SQL and PL/pgSQL function bodies and, as a query rule,
-/// statements. It does not run on SQLite.
+/// as its base type, while a value passed or stored where a domain is
+/// taken, a literal included, needs a cast. `varchar` and `text` count as
+/// one type, and a type modifier is no type difference. On SQLite an
+/// operand, an argument or a stored value the engine converts to another
+/// storage class is reported, an integer literal read as `REAL` excepted.
+/// A value whose type is unknown is not judged. The rule reads views,
+/// materialized views, policies, table check constraints, SQL and PL/pgSQL
+/// function bodies and, as a query rule, statements.
 ///
 /// # Example
 ///
@@ -82,7 +94,7 @@ impl<DB: DatabaseLike + 'static> From<ImplicitConversion<DB>> for GenericConstra
 
 impl<DB> Rule for ImplicitConversion<DB> {
     fn engines(&self) -> &'static [Engine] {
-        &[Engine::PostgreSql]
+        &[Engine::PostgreSql, Engine::Sqlite]
     }
 
     fn metadata(&self) -> &'static RuleMetadata {
@@ -139,15 +151,15 @@ impl Literal {
                 } => expression = inner,
                 Expr::Value(value) => {
                     return match &value.value {
-                        Value::Number(text, _) if text.contains(['.', 'e', 'E']) => {
+                        ast::Value::Number(text, _) if text.contains(['.', 'e', 'E']) => {
                             Some(Self::Decimal)
                         }
-                        Value::Number(..) => Some(Self::Integer),
-                        Value::SingleQuotedString(_)
-                        | Value::DollarQuotedString(_)
-                        | Value::EscapedStringLiteral(_)
-                        | Value::UnicodeStringLiteral(_) => Some(Self::String),
-                        Value::Null => Some(Self::Null),
+                        ast::Value::Number(..) => Some(Self::Integer),
+                        ast::Value::SingleQuotedString(_)
+                        | ast::Value::DollarQuotedString(_)
+                        | ast::Value::EscapedStringLiteral(_)
+                        | ast::Value::UnicodeStringLiteral(_) => Some(Self::String),
+                        ast::Value::Null => Some(Self::Null),
                         _ => None,
                     };
                 }
@@ -196,33 +208,135 @@ fn known_name<'t>(operand_type: &'t OperandType<'_>) -> Option<&'t str> {
     }
 }
 
-/// One implicit conversion, with the expression it sits in located as `L`.
+/// One implicit conversion, located as `L`.
 struct Conversion<L> {
-    /// The expression applying the operator or the call.
-    expression: L,
+    /// Where the conversion sits.
+    location: L,
     /// The finding, continuing a sentence after "uses".
     finding: TypedFinding,
+}
+
+/// A value a finding names, an expression or an output column of a query.
+#[derive(Clone, Copy)]
+enum Value<'n> {
+    /// An expression.
+    Node(&'n Expr),
+    /// The output column at `position`, from 0, of `query`.
+    Output { query: &'n Query, position: usize },
+}
+
+impl<'n> Value<'n> {
+    /// The literal the value writes, with its node.
+    fn literal(self) -> Option<(Literal, &'n Expr)> {
+        match self {
+            Self::Node(node) => Literal::of(node).map(|literal| (literal, node)),
+            Self::Output { .. } => None,
+        }
+    }
+
+    /// The node or the query a finding of the value is located at.
+    fn location(&self) -> &dyn Display {
+        match self {
+            Self::Node(node) => *node,
+            Self::Output { query, .. } => *query,
+        }
+    }
+
+    /// How to convert the value to the type named `target`, a cast written
+    /// as `engine` spells it.
+    fn cast(self, target: &str, engine: Engine) -> String {
+        match (self, engine) {
+            (Self::Node(node), Engine::PostgreSql) => {
+                format!("Convert `{node}` explicitly, as `({node})::{target}`")
+            }
+            (Self::Node(node), Engine::Sqlite) => {
+                format!("Convert `{node}` explicitly, as `CAST({node} AS {target})`")
+            }
+            (Self::Output { position, .. }, _) => format!(
+                "Convert output {} of the query explicitly to `{target}`",
+                position + 1
+            ),
+        }
+    }
+}
+
+impl Display for Value<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Node(node) => write!(formatter, "`{node}`"),
+            Self::Output { query, position } => {
+                write!(formatter, "output {} of `{query}`", position + 1)
+            }
+        }
+    }
+}
+
+/// Where a judged value is used.
+#[derive(Clone, Copy)]
+enum Site<'n> {
+    /// In the expression or the `VALUES` list shown, as an operand, an
+    /// argument or a value meeting others at one type.
+    Within(&'n dyn Display),
+    /// Stored in the column named.
+    Stored(&'n str),
 }
 
 /// Collects the implicit conversions of the expressions of one context.
 struct Conversions<'c, 'q, 'db, DB: DatabaseLike, L> {
     context: &'c ExpressionContext<'q, 'db, DB>,
-    /// Locates the expression a conversion sits in.
-    locate: fn(&Expr) -> L,
+    /// Locates the node a conversion sits at.
+    locate: fn(&dyn Display) -> L,
     found: Vec<Conversion<L>>,
 }
 
 impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
-    /// Records the findings of the operators and the call `expression`
-    /// evaluates itself.
+    /// Records `finding` at `location`, unless an equal finding is known.
+    fn record(&mut self, location: &dyn Display, finding: TypedFinding) {
+        if !self
+            .found
+            .iter()
+            .any(|known| known.finding.found == finding.found)
+        {
+            self.found.push(Conversion {
+                location: (self.locate)(location),
+                finding,
+            });
+        }
+    }
+
+    /// Records the findings of the operators, the call and the values
+    /// meeting at one type that `expression` evaluates itself.
     fn inspect(&mut self, expression: &Expr) -> Result<(), LookupError> {
         if matches!(expression, Expr::Nested(_)) {
             return Ok(());
         }
+        let mut findings = self.operators(expression)?;
+        self.inputs(expression, &mut findings)?;
+        for finding in findings {
+            self.record(expression, finding);
+        }
+        Ok(())
+    }
+
+    /// The findings of the operators `expression` applies itself.
+    fn operators(&self, expression: &Expr) -> Result<Vec<TypedFinding>, LookupError> {
+        let site = Site::Within(expression);
         let mut findings = Vec::new();
         for application in self.context.operators(expression)?.unwrap_or_default() {
-            let OperatorResolution::Selected(selected) = application.resolution() else {
-                continue;
+            let selected = match application.resolution() {
+                OperatorResolution::Selected(selected) => selected,
+                OperatorResolution::Sqlite(sqlite) => {
+                    if let (Some(left), Some(conversion)) = (application.left(), sqlite.left()) {
+                        findings.extend(self.sqlite(site, Value::Node(left), None, conversion)?);
+                    }
+                    if let (Operand::Node(right), Some(conversion)) =
+                        (application.right(), sqlite.right())
+                    {
+                        findings.extend(self.sqlite(site, Value::Node(right), None, conversion)?);
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             let right = selected.right();
             let left = application.left().zip(selected.left());
@@ -264,7 +378,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                     }
                     let element = element_name(right.target().name());
                     for node in elements {
-                        findings.extend(self.judge(expression, node, element, &[])?);
+                        findings.extend(self.judge(site, Value::Node(node), None, element, &[])?);
                     }
                 }
                 Operand::Call(_) => {
@@ -274,29 +388,136 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 }
             }
         }
-        if let Some(call) = self.context.call(expression)?
-            && let CallResolution::Selected(selected) = call.resolution()
-        {
-            for (argument, evidence) in call.arguments().iter().zip(selected.arguments()) {
-                let evidence = evidence.evidence();
-                findings.extend(self.judge(
-                    expression,
-                    argument,
-                    evidence.target().name(),
-                    evidence.conversion(),
-                )?);
+        Ok(findings)
+    }
+
+    /// Adds to `findings` those of the arguments of the call `expression`
+    /// makes and of the values it brings to one type.
+    fn inputs(
+        &self,
+        expression: &Expr,
+        findings: &mut Vec<TypedFinding>,
+    ) -> Result<(), LookupError> {
+        let site = Site::Within(expression);
+        if let Some(call) = self.context.call(expression)? {
+            match call.resolution() {
+                CallResolution::Selected(selected) => {
+                    for (argument, evidence) in call.arguments().iter().zip(selected.arguments()) {
+                        let evidence = evidence.evidence();
+                        findings.extend(self.judge(
+                            site,
+                            Value::Node(argument),
+                            None,
+                            evidence.target().name(),
+                            evidence.conversion(),
+                        )?);
+                    }
+                }
+                CallResolution::Sqlite(sqlite) => {
+                    for (argument, conversion) in call.arguments().iter().zip(sqlite.arguments()) {
+                        if let Some(conversion) = conversion {
+                            findings.extend(self.sqlite(
+                                site,
+                                Value::Node(argument),
+                                None,
+                                *conversion,
+                            )?);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        for finding in findings {
-            if !self
-                .found
-                .iter()
-                .any(|known| known.finding.found == finding.found)
-            {
-                self.found.push(Conversion {
-                    expression: (self.locate)(expression),
-                    finding,
-                });
+        if let Some(application) = self.context.common_type(expression)?
+            && let CommonTypeResolution::Selected { inputs, .. } = application.resolution()
+        {
+            for (input, evidence) in application.inputs().iter().zip(inputs) {
+                if let CommonTypeInput::Expression(node) = input {
+                    findings.extend(self.judge(
+                        site,
+                        Value::Node(node),
+                        None,
+                        evidence.target().name(),
+                        evidence.conversion(),
+                    )?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the findings of the cells of the `VALUES` lists `body` is
+    /// made of, each column's cells meeting at one type.
+    fn values(&mut self, body: &SetExpr) -> Result<(), LookupError> {
+        match body {
+            SetExpr::Values(values) => {
+                let Some(columns) = self.context.values_common_types(values)? else {
+                    return Ok(());
+                };
+                for column in &columns {
+                    let CommonTypeResolution::Selected { inputs, .. } = column.resolution() else {
+                        continue;
+                    };
+                    for (input, evidence) in column.inputs().iter().zip(inputs) {
+                        if let CommonTypeInput::Expression(cell) = input
+                            && let Some(finding) = self.judge(
+                                Site::Within(values),
+                                Value::Node(cell),
+                                None,
+                                evidence.target().name(),
+                                evidence.conversion(),
+                            )?
+                        {
+                            self.record(values, finding);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.values(left)?;
+                self.values(right)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Records the findings of the values `statement` stores in columns.
+    fn stored(&mut self, statement: &Statement) -> Result<(), LookupError> {
+        if !matches!(
+            statement,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Merge(_)
+        ) {
+            return Ok(());
+        }
+        let Some(assignments) = self.context.assignments(statement)? else {
+            return Ok(());
+        };
+        for assignment in &assignments {
+            let value = match assignment.value() {
+                AssignedValue::Expression(node) => Value::Node(node),
+                AssignedValue::Output { query, position } => projected(query, position)
+                    .map_or(Value::Output { query, position }, Value::Node),
+            };
+            let site = Site::Stored(assignment.column().0);
+            let value_type = Some(assignment.value_type());
+            let finding = match assignment.resolution() {
+                AssignmentResolution::Converted(evidence) => self.judge(
+                    site,
+                    value,
+                    value_type,
+                    evidence.target().name(),
+                    evidence.conversion(),
+                )?,
+                AssignmentResolution::Sqlite(Some(conversion)) => {
+                    self.sqlite(site, value, value_type, *conversion)?
+                }
+                AssignmentResolution::Sqlite(None)
+                | AssignmentResolution::Refused
+                | AssignmentResolution::Undetermined => None,
+            };
+            if let Some(finding) = finding {
+                self.record(value.location(), finding);
             }
         }
         Ok(())
@@ -314,6 +535,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         other: Option<&str>,
     ) -> Result<Option<TypedFinding>, LookupError> {
         let target = evidence.target().name();
+        let site = Site::Within(expression);
         if evidence.is_polymorphic_binding()
             && !target.starts_with('_')
             && !is_textual(target)
@@ -321,25 +543,30 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         {
             let source = self.context.type_of(node)?;
             return Ok(Some(converted(
-                expression,
-                node,
+                site,
+                Value::Node(node),
                 known_name(&source),
                 "text",
+                Engine::PostgreSql,
             )));
         }
-        self.judge(expression, node, target, evidence.conversion())
+        self.judge(site, Value::Node(node), None, target, evidence.conversion())
     }
 
-    /// The finding of `operand`, which PostgreSQL carries to the type named
-    /// `target` by `steps`, unless strict typing accepts every step.
+    /// The finding of `value`, used at `site` and of the type `value_type`
+    /// when given, else of the type its node has, which PostgreSQL carries
+    /// to the type named `target` by `steps`, unless strict typing accepts
+    /// every step.
     fn judge(
         &self,
-        expression: &Expr,
-        operand: &Expr,
+        site: Site<'_>,
+        value: Value<'_>,
+        value_type: Option<&OperandType<'_>>,
         target: &str,
         steps: &[CoercionStep<'db, DB>],
     ) -> Result<Option<TypedFinding>, LookupError> {
-        if let Some(literal) = Literal::of(operand) {
+        let literal = value.literal();
+        if let Some((literal, operand)) = &literal {
             if let Literal::String = literal {
                 let read_as = if steps
                     .iter()
@@ -356,13 +583,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 if literal.adapts_to(read_as) {
                     return Ok(None);
                 }
-                let read_as = shown(read_as);
-                return Ok(Some(TypedFinding {
-                    found: format!(
-                        "`{expression}`, which reads the string `{operand}` as `{read_as}`"
-                    ),
-                    resolution: format!("Write a typed literal, as `{operand}::{read_as}`."),
-                }));
+                return Ok(Some(read_string(site, operand, read_as)));
             }
             let unconverted = steps
                 .iter()
@@ -371,35 +592,136 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 return Ok(None);
             }
         }
-        let source = self.context.type_of(operand)?;
-        let source = known_name(&source);
-        if Literal::of(operand).is_none() && accepted(source, steps, target) {
+        self.with_type(value, value_type, |value_type| {
+            let source = known_name(value_type);
+            if literal.is_none() && accepted(source, steps, target) {
+                return None;
+            }
+            Some(converted(site, value, source, target, Engine::PostgreSql))
+        })
+    }
+
+    /// What `judge` makes of the type of `value`, `given` when known, else
+    /// the type its node has.
+    fn with_type<T>(
+        &self,
+        value: Value<'_>,
+        given: Option<&OperandType<'_>>,
+        judge: impl FnOnce(&OperandType<'_>) -> T,
+    ) -> Result<T, LookupError> {
+        Ok(match (given, value) {
+            (Some(given), _) => judge(given),
+            (None, Value::Node(node)) => judge(&self.context.type_of(node)?),
+            (None, Value::Output { .. }) => judge(&OperandType::Unknown),
+        })
+    }
+
+    /// The finding of `value`, used at `site` and of the type `value_type`
+    /// when given, else of the type its node has, which SQLite converts by
+    /// `conversion`, unless it is an integer literal read as a `REAL`.
+    fn sqlite(
+        &self,
+        site: Site<'_>,
+        value: Value<'_>,
+        value_type: Option<&OperandType<'_>>,
+        conversion: SqliteConversion,
+    ) -> Result<Option<TypedFinding>, LookupError> {
+        let target = match conversion {
+            SqliteConversion::Affinity(Affinity::Numeric) | SqliteConversion::Numeric => "NUMERIC",
+            SqliteConversion::Affinity(Affinity::Integer) | SqliteConversion::Integer => "INTEGER",
+            SqliteConversion::Affinity(Affinity::Real) | SqliteConversion::Real => "REAL",
+            SqliteConversion::Affinity(Affinity::Text) | SqliteConversion::Text => "TEXT",
+            SqliteConversion::Affinity(Affinity::Blob) | SqliteConversion::Blob => "BLOB",
+        };
+        if target == "REAL" && matches!(value.literal(), Some((Literal::Integer, _))) {
             return Ok(None);
         }
-        Ok(Some(converted(expression, operand, source, target)))
+        self.with_type(value, value_type, |value_type| {
+            let source = match value_type {
+                OperandType::Sqlite { storage, .. } => storage_name(*storage),
+                _ => None,
+            };
+            Some(converted(site, value, source, target, Engine::Sqlite))
+        })
     }
 }
 
-/// The finding of `operand`, of the type named `source` when known,
-/// converted to the type named `target`.
+/// The name of the one storage class `storage` holds, if it holds one.
+fn storage_name(storage: StorageClasses) -> Option<&'static str> {
+    [
+        (StorageClasses::INTEGER, "INTEGER"),
+        (StorageClasses::REAL, "REAL"),
+        (StorageClasses::TEXT, "TEXT"),
+        (StorageClasses::BLOB, "BLOB"),
+    ]
+    .into_iter()
+    .find_map(|(class, name)| (class == storage).then_some(name))
+}
+
+/// The projection item a plain `SELECT` writes for its output column at
+/// `position`, from 0, unless a wildcard comes first.
+fn projected(query: &Query, position: usize) -> Option<&Expr> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    for item in select.projection.get(..=position)? {
+        if matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        ) {
+            return None;
+        }
+    }
+    match &select.projection[position] {
+        SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        } => Some(expression),
+        _ => None,
+    }
+}
+
+/// The finding of `value`, used at `site` and of the type named `source`
+/// when known, converted to the type named `target`, a cast written as
+/// `engine` spells it.
 fn converted(
-    expression: &Expr,
-    operand: &Expr,
+    site: Site<'_>,
+    value: Value<'_>,
     source: Option<&str>,
     target: &str,
+    engine: Engine,
 ) -> TypedFinding {
     let target = shown(target);
-    TypedFinding {
-        found: match source {
-            Some(source) => format!(
-                "`{expression}`, which converts `{operand}` from `{}` to `{target}`",
-                shown(source)
-            ),
-            None => format!("`{expression}`, which converts `{operand}` to `{target}`"),
+    let from = source.map_or_else(String::new, |source| format!(" from `{}`", shown(source)));
+    let cast = value.cast(&target, engine);
+    match site {
+        Site::Within(expression) => TypedFinding {
+            found: format!("`{expression}`, which converts {value}{from} to `{target}`"),
+            resolution: format!("{cast}, or declare both sides with the same type."),
         },
-        resolution: format!(
-            "Convert `{operand}` explicitly, as `({operand})::{target}`, or declare both sides with the same type."
-        ),
+        Site::Stored(column) => TypedFinding {
+            found: format!(
+                "{value} stored in column `{column}`, which converts it{from} to `{target}`"
+            ),
+            resolution: format!("{cast}."),
+        },
+    }
+}
+
+/// The finding of the string literal `operand`, used at `site` and read as
+/// the type named `read_as`.
+fn read_string(site: Site<'_>, operand: &Expr, read_as: &str) -> TypedFinding {
+    let read_as = shown(read_as);
+    TypedFinding {
+        found: match site {
+            Site::Within(expression) => {
+                format!("`{expression}`, which reads the string `{operand}` as `{read_as}`")
+            }
+            Site::Stored(column) => format!(
+                "the string `{operand}` stored in column `{column}`, which reads it as `{read_as}`"
+            ),
+        },
+        resolution: format!("Write a typed literal, as `{operand}::{read_as}`."),
     }
 }
 
@@ -493,14 +815,27 @@ fn accepted<DB: DatabaseLike>(
     true
 }
 
+/// Continues on `Ok` and breaks with the error otherwise.
+fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
+    match result {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(error) => ControlFlow::Break(error),
+    }
+}
+
 impl<DB: DatabaseLike, L> Visitor for Conversions<'_, '_, '_, DB, L> {
     type Break = LookupError;
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
-        match self.inspect(expression) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(error) => ControlFlow::Break(error),
-        }
+        flow(self.inspect(expression))
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<LookupError> {
+        flow(self.values(&query.body))
+    }
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<LookupError> {
+        flow(self.stored(statement))
     }
 }
 
@@ -509,7 +844,7 @@ impl<DB: DatabaseLike, L> Visitor for Conversions<'_, '_, '_, DB, L> {
 fn conversions<DB: DatabaseLike, V: Visit + ?Sized, L>(
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
-    locate: fn(&Expr) -> L,
+    locate: fn(&dyn Display) -> L,
 ) -> Result<Vec<Conversion<L>>, LookupError> {
     let mut conversions = Conversions {
         context,
@@ -575,14 +910,12 @@ impl<DB: DatabaseLike> QueryRule for ImplicitConversion<DB> {
             database,
             IdentifierCase::Folded,
         )?;
-        for Conversion {
-            expression,
-            finding,
-        } in conversions(&context, statement, Expr::to_string)?
+        for Conversion { location, finding } in
+            conversions(&context, statement, |node| node.to_string())?
         {
             reporter.statement(
                 statement,
-                expression,
+                location,
                 format!("The statement uses {}, {PROBLEM}.", finding.found),
                 finding.resolution,
             )?;
