@@ -102,7 +102,7 @@ fn scalar<DB: DatabaseLike>(
     operand: &Expr,
 ) -> Result<bool, LookupError> {
     let type_name = match context.type_of(operand)? {
-        OperandType::UntypedLiteral => return Ok(true),
+        OperandType::UntypedLiteral | OperandType::Sqlite { .. } => return Ok(true),
         OperandType::Unknown => return Ok(false),
         OperandType::Known { type_name, .. } => type_name,
     };

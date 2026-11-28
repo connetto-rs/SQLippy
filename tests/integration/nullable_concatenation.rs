@@ -339,3 +339,15 @@ fn nullable_concatenation_excludes_not_null_domains_in_postgres() {
         1
     );
 }
+
+/// A SQLite value is scalar, so a nullable SQLite column is judged.
+#[test]
+fn nullable_concatenation_reports_sqlite_columns() {
+    let database = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        "CREATE TABLE people (first TEXT NOT NULL, mid TEXT);
+         CREATE VIEW names AS SELECT first || mid AS name FROM people;",
+    )
+    .expect("schema parses");
+    let errors = rule().diagnostics(&database);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
