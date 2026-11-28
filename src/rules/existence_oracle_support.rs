@@ -922,9 +922,12 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             role,
             guards,
         };
-        admits(self.database, self.parent, gates, &reading, |condition| {
-            reading.gate_implies(written, condition)
-        })
+        admits(
+            gates,
+            &reading,
+            |condition| is_tautology(self.database, self.parent, condition),
+            |condition| reading.gate_implies(written, condition),
+        )
     }
 
     /// Whether `clause` draws the key from the rows of a set-returning

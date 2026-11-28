@@ -4,8 +4,7 @@
 use std::{borrow::Cow, convert::Infallible, iter, mem, ops::ControlFlow, ptr, slice};
 
 use sql_traits::{
-    errors::LookupError, structs::RowGate, traits::DatabaseLike,
-    utils::identifier_resolution::normalize_identifier,
+    errors::LookupError, structs::RowGate, utils::identifier_resolution::normalize_identifier,
 };
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -19,10 +18,8 @@ use crate::rules::{
     closed_set_support::stored_name,
     ladder_support::{listed_arguments, plain},
     literal_support::{literal, string_value},
-    policy_support::{
-        conjuncts, disjuncts, is_column_reference, is_tautology, unnested, unwrapped,
-    },
-    walk_support::{holds_subquery, walk},
+    policy_support::{conjuncts, disjuncts, is_column_reference, unnested, unwrapped},
+    walk_support::walk,
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -181,17 +178,7 @@ impl<'e, T> Condition<'e, T> {
                 Vec::new()
             }
         };
-        let renamed = renamed(
-            condition,
-            |column| {
-                stored_name(column)
-                    .and_then(|name| columns.rename(name))
-                    .map(Term::Column)
-            },
-            |name| columns.relation(name),
-            |call| columns.inlined(call),
-        )
-        .map(|renamed| untyped_labels(renamed, columns));
+        let renamed = stated(columns, condition);
         Self {
             original: condition,
             relaxed: renamed
@@ -216,6 +203,24 @@ impl<'e, T> Condition<'e, T> {
             arms: split(disjuncts(condition)),
         }
     }
+}
+
+/// `condition` with each column it tests named as a filter naming columns
+/// as `columns` does names it, each call `columns` inlines written as its
+/// value and each label as [`untyped_labels`] writes it, or `None` when the
+/// filter names some column it tests by no name.
+pub(crate) fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> {
+    renamed(
+        condition,
+        |column| {
+            stored_name(column)
+                .and_then(|name| columns.rename(name))
+                .map(Term::Column)
+        },
+        |name| columns.relation(name),
+        |call| columns.inlined(call),
+    )
+    .map(|renamed| untyped_labels(renamed, columns))
 }
 
 /// Whether every row `clause` admits meets `condition`, when the row also
@@ -258,7 +263,6 @@ pub(crate) fn clause_implies<C: Columns>(
         return Ok(true);
     }
     if let Some(stated) = &condition.renamed
-        && !holds_subquery(stated)
         && references_column(stated)
         && columns.constrained(stated, || row_conditions(columns, clause, context))?
     {
@@ -329,13 +333,12 @@ pub(crate) fn clause_implies<C: Columns>(
     Ok(false)
 }
 
-/// The conjuncts of `clause` and `context` that state of the tested row's
-/// columns alone, each named as [`renamed`] names them.
+/// The conjuncts of `clause` and `context`, each naming the tested row's
+/// columns as [`renamed`] names them.
 fn row_conditions<C: Columns>(columns: &C, clause: &Expr, context: &[&Expr]) -> Vec<Expr> {
     iter::once(clause)
         .chain(context.iter().copied())
         .flat_map(conjuncts)
-        .filter(|conjunct| !holds_subquery(conjunct) && references_column(*conjunct))
         .filter_map(|conjunct| {
             renamed(
                 conjunct,
@@ -343,14 +346,6 @@ fn row_conditions<C: Columns>(columns: &C, clause: &Expr, context: &[&Expr]) -> 
                 |name| columns.relation(name),
                 |_| None,
             )
-        })
-        .filter(|conjunct| {
-            let mut parameter = false;
-            let _ = visit_expressions(conjunct, |expression| {
-                parameter |= parameter_ordinal(expression).is_some();
-                ControlFlow::<()>::Continue(())
-            });
-            !parameter
         })
         .collect()
 }
@@ -368,45 +363,57 @@ pub(crate) fn alternatives(condition: &Expr) -> Option<Vec<Expr>> {
 }
 
 /// `expression` with each string literal cast to an enum type and compared
-/// with a column or parameter written as the bare literal. The comparison
-/// resolves only where the other operand is of that enum, whose type the
-/// bare literal then takes, so both spellings compare alike.
-fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> Expr {
-    let _ = visit_expressions_mut(&mut expression, |node| {
-        if let Expr::BinaryOp {
-            left,
-            op:
-                BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq,
-            right,
-        } = node
+/// with a column or parameter, or tested in a row against a subquery,
+/// written as the bare literal. The comparison resolves only where the
+/// other operand, or the column of the subquery, is of that enum, whose
+/// type the bare literal then takes, so both spellings compare alike.
+pub(crate) fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> Expr {
+    let untyped = |operand: &mut Expr| {
+        if let Expr::Cast {
+            expr,
+            data_type,
+            format: None,
+            ..
+        } = unnested(operand)
+            && let Expr::Value(value) = expr.as_ref()
+            && string_value(&value.value).is_some()
+            && columns.is_enum(data_type)
         {
-            for flipped in [false, true] {
-                let (reference, operand) = if flipped {
-                    (&**right, &mut **left)
-                } else {
-                    (&**left, &mut **right)
-                };
-                if !is_column_reference(unnested(reference)) {
-                    continue;
+            *operand = Expr::Value(value.clone());
+        }
+    };
+    let _ = visit_expressions_mut(&mut expression, |node| {
+        match node {
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            } => {
+                if is_column_reference(unnested(left)) {
+                    untyped(right);
                 }
-                if let Expr::Cast {
-                    expr,
-                    data_type,
-                    format: None,
-                    ..
-                } = unnested(operand)
-                    && let Expr::Value(value) = expr.as_ref()
-                    && string_value(&value.value).is_some()
-                    && columns.is_enum(data_type)
-                {
-                    *operand = Expr::Value(value.clone());
+                if is_column_reference(unnested(right)) {
+                    untyped(left);
                 }
             }
+            Expr::In {
+                expr,
+                target: InTarget::Subquery(_),
+                ..
+            } => {
+                if let Expr::Tuple(values) = expr.as_mut() {
+                    for value in values {
+                        untyped(value);
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::<Infallible>::Continue(())
     });
@@ -614,27 +621,22 @@ fn every<T, E>(items: &[T], mut holds: impl FnMut(&T) -> Result<bool, E>) -> Res
     Ok(true)
 }
 
-/// Whether `gates` admit every row of `table` that meets each condition
-/// `implied` accepts, which holds when every restrictive term of each gate
-/// is a tautology or accepted, and one permissive term is or `implied`
-/// accepts the `OR` of them all, the rows PostgreSQL admits.
+/// Whether `gates` admit every row that meets each condition `implied`
+/// accepts, which holds when every restrictive term of each gate is one
+/// `tautology` accepts or `implied` accepts, and one permissive term is or
+/// `implied` accepts the `OR` of them all, the rows PostgreSQL admits.
 ///
 /// # Errors
 ///
-/// Returns the lookup error reading a policy or `implied` raised.
-pub(crate) fn admits<'g, 'p: 'g, DB: DatabaseLike, C: Columns>(
-    database: &DB,
-    table: &DB::Table,
-    gates: impl IntoIterator<Item = &'g RowGate<'p, DB::Policy>>,
+/// Returns the lookup error `tautology` or `implied` raised.
+pub(crate) fn admits<'g, 'p: 'g, P: 'p, C: Columns>(
+    gates: impl IntoIterator<Item = &'g RowGate<'p, P>>,
     columns: &C,
+    tautology: impl Fn(&Expr) -> Result<bool, LookupError>,
     implied: impl Fn(&Condition<'_, C::Tested>) -> Result<bool, LookupError>,
-) -> Result<bool, LookupError>
-where
-    DB::Policy: 'p,
-{
+) -> Result<bool, LookupError> {
     let holds = |condition: &Expr| -> Result<bool, LookupError> {
-        Ok(is_tautology(database, table, condition)?
-            || implied(&Condition::new(columns, condition))?)
+        Ok(tautology(condition)? || implied(&Condition::new(columns, condition))?)
     };
     for gate in gates {
         for term in gate.restrictive() {
@@ -1477,7 +1479,11 @@ fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Value) -> b
 /// takes each label in turn, and a `NULL` one passes only to a call returning
 /// `NULL` on `NULL` input, which yields no value. A parameter of any other
 /// type proves nothing.
-fn is_within<C: Columns>(columns: &C, narrower: &Expr, wider: &Expr) -> Result<bool, LookupError> {
+pub(crate) fn is_within<C: Columns>(
+    columns: &C,
+    narrower: &Expr,
+    wider: &Expr,
+) -> Result<bool, LookupError> {
     let mut ordinals = Vec::new();
     let _ = visit_expressions(narrower, |expression| {
         if let Some(ordinal) = parameter_ordinal(expression)
