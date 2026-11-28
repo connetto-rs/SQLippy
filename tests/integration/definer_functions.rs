@@ -2,8 +2,9 @@
 //! API. The search path shapes were measured on PostgreSQL 17 and 18 with a
 //! caller holding a temporary `docs` table over a three-row `public.docs`.
 
+use sql_traits::structs::{Deployment as Requests, SessionSetting, SettingValue};
 use sqlippy::prelude::*;
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
 
 /// Rule, level and function of every finding, failing on any error other than
 /// a rule the deployment leaves inactive.
@@ -5591,34 +5592,43 @@ const FOLDED_RESOURCES: &str = "CREATE ROLE app NOLOGIN;
              OR (organization_id, kind) IN (SELECT * FROM authz.capped_kinds('reader'))))
          OR id = ANY (ARRAY(SELECT authz.residual_read_resources())));";
 
-/// The functions reported over [`FOLDED_RESOURCES`] among those it walks
-/// with, with `written` in place of each `original`, every replaced text
-/// written once.
+/// The deployment [`FOLDED_RESOURCES`] is reported under, `app` reading
+/// `authz.acting_installation_id()` as a request setting.
+fn folded_deployment() -> Deployment {
+    Deployment::default()
+        .with_app_role("app")
+        .with_request_setting("authz.acting_installation_id()")
+        .expect("request setting parses")
+}
+
+/// The functions [`folded_resources_under`] reports under
+/// [`folded_deployment`].
 fn folded_resources(replaced: &[(&str, &str)]) -> Vec<String> {
+    folded_resources_under(folded_deployment(), replaced)
+}
+
+/// The functions reported over [`FOLDED_RESOURCES`] under `deployment`
+/// among those it walks with, with `written` in place of each `original`,
+/// every replaced text written once.
+fn folded_resources_under(deployment: Deployment, replaced: &[(&str, &str)]) -> Vec<String> {
     let mut sql = FOLDED_RESOURCES.to_owned();
     for (original, written) in replaced {
         assert_eq!(sql.matches(original).count(), 1, "{original}");
         sql = sql.replacen(original, written, 1);
     }
-    exposed(
-        Deployment::default()
-            .with_app_role("app")
-            .with_request_setting("authz.acting_installation_id()")
-            .expect("request setting parses"),
-        &sql,
-    )
-    .into_iter()
-    .filter(|function| {
-        [
-            "resources_with",
-            "organizations_reaching",
-            "containers_with",
-            "reached_with",
-        ]
-        .iter()
-        .any(|helper| function.starts_with(helper))
-    })
-    .collect()
+    exposed(deployment, &sql)
+        .into_iter()
+        .filter(|function| {
+            [
+                "resources_with",
+                "organizations_reaching",
+                "containers_with",
+                "reached_with",
+            ]
+            .iter()
+            .any(|helper| function.starts_with(helper))
+        })
+        .collect()
 }
 
 #[test]
@@ -5767,31 +5777,35 @@ fn a_walk_whose_step_reads_a_parameter_is_not_met_by_a_walk_over_another_argumen
     assert!(skipping_reported("$1"));
 }
 
+/// The step of the walk over `item` at the end of [`FOLDED_RESOURCES`]'s
+/// `containers_with` or `residual_read_containers`, capped by
+/// `capped_kinds(cap)` unless no installation acts.
+fn capped_step(item: &str, cap: &str) -> String {
+    format!(
+        "WHERE child.kind IN ('folder', 'project')
+             AND ((SELECT authz.acting_installation_id()) IS NULL
+               OR (child.organization_id, child.kind) IN (SELECT * FROM authz.capped_kinds({cap}))))
+         SELECT id FROM {item} $$;"
+    )
+}
+
 /// The functions [`folded_resources`] reports with the step of the walk the
 /// read reaches through capped by `capped_kinds(read)` and the step of the
 /// one the read policy reaches through by `capped_kinds(policy)`, each
 /// unless no installation acts, and `app` also granted `EXECUTE` on the
 /// functions `granted` lists.
 fn capped_steps(read: &str, policy: &str, granted: &str) -> Vec<String> {
-    let capped = |item: &str, cap: &str| {
-        format!(
-            "WHERE child.kind IN ('folder', 'project')
-             AND ((SELECT authz.acting_installation_id()) IS NULL
-               OR (child.organization_id, child.kind) IN (SELECT * FROM authz.capped_kinds({cap}))))
-         SELECT id FROM {item} $$;"
-        )
-    };
     let grants = "authz.residual_read_resources(), authz.resources_with(authz.role),";
     folded_resources(&[
         (
             "WHERE child.kind IN ('folder', 'project'))
          SELECT id FROM reached $$;",
-            &capped("reached", read),
+            &capped_step("reached", read),
         ),
         (
             "WHERE child.kind IN ('folder', 'project'))
          SELECT id FROM containers $$;",
-            &capped("containers", policy),
+            &capped_step("containers", policy),
         ),
         (grants, &format!("{grants} {granted}")),
     ])
@@ -5921,6 +5935,230 @@ fn a_policy_condition_on_a_column_nothing_forces_is_not_met() {
             "{columns} {constraint}"
         );
     }
+}
+
+const OWNABLE_ARM: &str =
+    "AND organization_id = ANY (ARRAY(SELECT authz.organization_resources_with('ownable'))))";
+
+const FOLDER_OWNABLE_ARM: &str =
+    "AND organization_id = ANY (ARRAY(SELECT authz.organization_resources_with('ownable')))
+           AND ((SELECT authz.acting_installation_id()) IS NULL
+             OR ((organization_id, 'project'::authz.resource_kind)
+                 IN (SELECT * FROM authz.capped_kinds('reader'))
+               AND (NOT path_has_folder
+                 OR (organization_id, 'folder'::authz.resource_kind)
+                   IN (SELECT * FROM authz.capped_kinds('reader'))))))";
+
+const PARENT_KEY: &str = "FOREIGN KEY (organization_id, parent_id, parent_kind)
+         REFERENCES public.resources (organization_id, id, kind));";
+
+const FOLDER_PARENT_KEY: &str = "UNIQUE (organization_id, id, kind, path_has_folder),
+       FOREIGN KEY (organization_id, parent_id, parent_kind, parent_has_folder)
+         REFERENCES public.resources (organization_id, id, kind, path_has_folder));";
+
+/// The functions [`folded_resources_under`] reports under `deployment` with
+/// each walk capping its step as [`capped_steps`] does, the read walk by its
+/// own `min_role` and the read policy's by `'reader'`, `path_has_folder`
+/// generated from `kind` and `parent_has_folder`, which the parent key
+/// copies from the parent's `path_has_folder`, the read policy capping the
+/// folder of every row whose `path_has_folder` holds and the project of
+/// every ownable, and `authz_owner` owning the tables, so the helpers it
+/// owns may read them, with `written` in place of each `original` of
+/// `replaced` afterwards.
+fn folder_capped_walks(deployment: Deployment, replaced: &[(&str, &str)]) -> Vec<String> {
+    let columns = format!("parent_kind authz.resource_kind, {GENERATED_FOLDER},");
+    let checked = format!(
+        "{ROOT_WITHOUT_FOLDER};
+     ALTER TABLE public.resources OWNER TO authz_owner;
+     ALTER TABLE public.grants OWNER TO authz_owner;
+     ALTER TABLE public.installation_permissions OWNER TO authz_owner;
+     ALTER TABLE public.resources ENABLE ROW LEVEL SECURITY;"
+    );
+    let mut all = vec![
+        (
+            "WHERE child.kind IN ('folder', 'project'))
+         SELECT id FROM reached $$;",
+            capped_step("reached", "min_role"),
+        ),
+        (
+            "WHERE child.kind IN ('folder', 'project'))
+         SELECT id FROM containers $$;",
+            capped_step("containers", "'reader'"),
+        ),
+        ("parent_kind authz.resource_kind,", columns),
+        (
+            "ALTER TABLE public.resources ENABLE ROW LEVEL SECURITY;",
+            checked,
+        ),
+        (PARENT_KEY, FOLDER_PARENT_KEY.to_owned()),
+        (KIND_ARM, FOLDER_KIND_ARM.to_owned()),
+        (OWNABLE_ARM, FOLDER_OWNABLE_ARM.to_owned()),
+    ];
+    all.extend(
+        replaced
+            .iter()
+            .map(|(original, written)| (*original, (*written).to_owned())),
+    );
+    let all: Vec<(&str, &str)> = all
+        .iter()
+        .map(|(original, written)| (*original, written.as_str()))
+        .collect();
+    folded_resources_under(deployment, &all)
+}
+
+#[test]
+fn a_policy_condition_every_step_of_a_walk_keeps_holds_of_every_row_it_reaches() {
+    assert_eq!(
+        folder_capped_walks(folded_deployment(), &[]),
+        Vec::<String>::new()
+    );
+}
+
+/// The replacements adding `authz.excluded()`, a set of values, and
+/// leaving out of `authz.granted_resources` each grant whose `granted`
+/// column holds one of them and out of `authz.residual_read_resources`
+/// each row whose `residual` column does.
+fn excluding(granted: &str, residual: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "CREATE FUNCTION authz.capped_kinds(min_role authz.role)",
+            "CREATE FUNCTION authz.excluded() RETURNS SETOF INT
+       LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$ SELECT 0 WHERE false $$;
+     ALTER FUNCTION authz.excluded() OWNER TO authz_owner;
+     CREATE FUNCTION authz.capped_kinds(min_role authz.role)"
+                .to_owned(),
+        ),
+        (
+            "AND permission.role >= min_role\n",
+            format!(
+                "AND permission.role >= min_role
+           AND NOT ({granted} = ANY (ARRAY(SELECT authz.excluded())))\n"
+            ),
+        ),
+        (
+            "WHERE resource.id IN (SELECT authz.residual_read_reached())",
+            format!(
+                "WHERE resource.id IN (SELECT authz.residual_read_reached())
+           AND NOT ({residual} = ANY (ARRAY(SELECT authz.excluded())))"
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn a_seed_condition_on_columns_every_step_keeps_holds_of_every_row_it_reaches() {
+    let excluded = excluding("permission.organization_id", "resource.organization_id");
+    let seed_from_resources = (
+        "SELECT granted.id FROM authz.granted_resources(min_role) granted (id)",
+        "SELECT resource.id FROM public.resources resource
+           WHERE resource.id IN (SELECT authz.granted_resources(min_role))
+             AND ((SELECT authz.acting_installation_id()) IS NULL
+               OR (resource.organization_id, resource.kind)
+                 IN (SELECT * FROM authz.capped_kinds(min_role)))",
+    );
+    for seeded in [None, Some(seed_from_resources)] {
+        let replaced: Vec<(&str, &str)> = excluded
+            .iter()
+            .map(|(original, written)| (*original, written.as_str()))
+            .chain(seeded)
+            .collect();
+        assert_eq!(
+            folder_capped_walks(folded_deployment(), &replaced),
+            Vec::<String>::new(),
+            "{seeded:?}"
+        );
+    }
+}
+
+#[test]
+fn a_seed_condition_on_a_column_a_step_changes_is_not_met() {
+    let excluded = excluding("permission.resource_id", "resource.id");
+    let replaced: Vec<(&str, &str)> = excluded
+        .iter()
+        .map(|(original, written)| (*original, written.as_str()))
+        .collect();
+    assert_eq!(
+        folder_capped_walks(folded_deployment(), &replaced),
+        [
+            "organizations_reaching(authz.role)",
+            "resources_with(authz.role)"
+        ]
+    );
+}
+
+#[test]
+fn a_policy_condition_a_step_of_a_walk_may_break_is_not_met() {
+    for replaced in [
+        (FOLDER_PARENT_KEY, PARENT_KEY),
+        (
+            GENERATED_FOLDER,
+            "parent_has_folder BOOLEAN NOT NULL DEFAULT FALSE,
+       path_has_folder BOOLEAN NOT NULL",
+        ),
+        (
+            "OR (child.organization_id, child.kind) IN (SELECT * FROM authz.capped_kinds(min_role))",
+            "OR (child.organization_id, 'project'::authz.resource_kind)
+                 IN (SELECT * FROM authz.capped_kinds(min_role))",
+        ),
+    ] {
+        assert_eq!(
+            folder_capped_walks(folded_deployment(), &[replaced]),
+            [
+                "organizations_reaching(authz.role)",
+                "resources_with(authz.role)"
+            ],
+            "{replaced:?}"
+        );
+    }
+}
+
+/// The replacements typing the acting installation as a `UUID` cast from
+/// `app.installation_id`, a cast that raises on a setting holding anything
+/// else.
+const UUID_INSTALLATION: [(&str, &str); 4] = [
+    (
+        "installation_permissions (installation_id TEXT NOT NULL,",
+        "installation_permissions (installation_id UUID NOT NULL,",
+    ),
+    (
+        "acting_installation_id() RETURNS TEXT",
+        "acting_installation_id() RETURNS UUID",
+    ),
+    (
+        "SELECT NULLIF(current_setting('app.installation_id', true), '') $$;",
+        "SELECT NULLIF(current_setting('app.installation_id', true), '')::UUID $$;",
+    ),
+    (
+        "USING (installation_id = NULLIF(current_setting('app.installation_id', true), ''));",
+        "USING (installation_id = NULLIF(current_setting('app.installation_id', true), '')::UUID);",
+    ),
+];
+
+#[test]
+fn a_policy_condition_casting_a_setting_requests_leave_typed_holds_of_every_row_a_walk_reaches() {
+    let installation =
+        SessionSetting::value("app.installation_id", SettingValue::Scalar(DataType::Uuid))
+            .expect("setting is custom")
+            .may_be_unset();
+    let requests = Requests::new("app", ["app"], [installation]).expect("requests are declared");
+    assert_eq!(
+        folder_capped_walks(
+            folded_deployment().with_requests(requests),
+            &UUID_INSTALLATION
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_policy_condition_casting_a_setting_no_request_types_is_not_met() {
+    assert_eq!(
+        folder_capped_walks(folded_deployment(), &UUID_INSTALLATION),
+        [
+            "organizations_reaching(authz.role)",
+            "resources_with(authz.role)"
+        ]
+    );
 }
 
 /// The definers reported over `marks`, whose `folded` column is generated

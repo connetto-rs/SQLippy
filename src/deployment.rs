@@ -65,6 +65,7 @@ pub struct Deployment {
     vocabularies: Vec<Vocabulary>,
     cluster_bootstrap: Option<ClusterBootstrap>,
     external_foreign_keys: Vec<ExternalForeignKey>,
+    requests: Option<sql_traits::structs::Deployment>,
 }
 
 /// A foreign key another party checks, such as the server a client replica
@@ -626,6 +627,39 @@ impl Deployment {
     #[must_use]
     pub fn is_request_setting(&self, expression: &Expr) -> bool {
         self.request_settings.contains(expression)
+    }
+
+    /// Declares the roles the deployment's requests run as and the typed
+    /// session settings they set, as `sql-traits` models them, replacing any
+    /// declared before. A rule proving a policy condition from others reads
+    /// each declared setting as any request leaves it, so a cast of it to
+    /// its declared type never raises.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use sql_traits::structs::{Deployment as Requests, SessionSetting, SettingValue};
+    /// use sqlippy::prelude::*;
+    /// use sqlparser::ast::DataType;
+    ///
+    /// let installation =
+    ///     SessionSetting::value("app.installation_id", SettingValue::Scalar(DataType::Uuid))
+    ///         .unwrap()
+    ///         .may_be_unset();
+    /// let requests = Requests::new("app", ["app"], [installation]).unwrap();
+    /// let deployment = Deployment::default().with_requests(requests);
+    /// assert!(deployment.requests().is_some());
+    /// ```
+    #[must_use]
+    pub fn with_requests(mut self, requests: sql_traits::structs::Deployment) -> Self {
+        self.requests = Some(requests);
+        self
+    }
+
+    /// Returns the declared requests.
+    #[must_use]
+    pub fn requests(&self) -> Option<&sql_traits::structs::Deployment> {
+        self.requests.as_ref()
     }
 
     /// Declares an expression yielding, for each caller, `NULL` or a value

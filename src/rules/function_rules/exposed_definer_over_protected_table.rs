@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    collections::HashMap,
     convert::Infallible,
     iter, mem,
     ops::ControlFlow,
@@ -15,8 +16,8 @@ use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
         Assumption, ColumnBinding, ColumnDefinition, ExpressionContext, ExpressionScope,
-        FunctionResultType, IdentifierCase, OperandType, Outcomes, RowStatement, RowVersion,
-        TargetName, TriggerEnablement, WrittenCall,
+        ExpressionTruth, FunctionResultType, IdentifierCase, OperandType, Outcomes, Raising,
+        RowStatement, RowVersion, TargetName, TriggerEnablement, WrittenCall,
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
@@ -32,10 +33,10 @@ use sqlparser::{
         InTarget, Insert, JoinConstraint, JoinOperator, LockClause, ObjectName, ObjectNamePart,
         Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
         SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance, TableObject,
-        TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, Update,
-        UpdateTableFromKind, Value, Values, Visit, VisitMut, Visitor, VisitorMut, With,
-        helpers::attached_token::AttachedToken, visit_expressions, visit_expressions_mut,
-        visit_relations,
+        TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
+        UnaryOperator, Update, UpdateTableFromKind, Value, Values, Visit, VisitMut, Visitor,
+        VisitorMut, With, helpers::attached_token::AttachedToken, visit_expressions,
+        visit_expressions_mut, visit_relations,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -49,7 +50,8 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         closed_set_support::{
-            Identity, fixed_by, held_values, identity, pin, same_identity, stored_name,
+            Identity, fixed_by, held_values, identity, kept_literal, pin, same_identity,
+            stored_name,
         },
         cte_support::{
             WithScopes, join_constraint, modifies_data, same_name, stored_column, stored_relation,
@@ -59,9 +61,9 @@ use crate::{
         helper_set_support::HelperSets,
         implication_support::{
             Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, admits, alternatives,
-            clause_implies, filters_nothing, keeps_existence, left_to_prove, limits_nothing,
-            membership, parameter, parameter_ordinal, renamed, renamed_column_call, select_members,
-            witnessed,
+            clause_implies, filters_nothing, is_within, keeps_existence, left_to_prove,
+            limits_nothing, membership, parameter, parameter_ordinal, renamed, renamed_column_call,
+            select_members, stated, witnessed,
         },
         inline_support::selected_expression,
         key_support::{binds, equality_keys, key_pairs, no_inheritors},
@@ -72,8 +74,8 @@ use crate::{
         null_support::{may_hold_null, rejects_null},
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
-            acting, admits_every_row, client_roles, conjuncts, evaluates_every_term,
-            is_column_reference, is_role_read, selects_every_column, sets_only_search_path,
+            acting, client_roles, conjuncts, disjuncts, evaluates_every_term, is_column_reference,
+            is_role_read, is_tautology, selects_every_column, sets_only_search_path,
             sql_query_body, sql_statements_body, unnested, unwrapped,
         },
         table_rules::redundant_term::{assumed, guaranteed_checks},
@@ -160,14 +162,23 @@ use super::plpgsql_ambiguous_name::collision;
 /// so the `WITH CHECK` of a row a write rewrites is not read so.
 /// A row a helper walks to over a `WITH RECURSIVE` step, through its own
 /// table or an edge table, keeps each column foreign keys bind alike at
-/// every step, such as the organization of the seed row it walks from, and
+/// every step, such as the organization of the seed row it walks from, so
+/// it meets each condition of its seed row reading only those columns, and
 /// meets what the step's `WHERE` states of each row it reaches. A foreign
 /// key over a column that may be `NULL` binds a step only where the table's
 /// checks rule that `NULL` out while the walked column holds a value. A
 /// step's `WHERE` may read the helper's parameters, stated of the arguments
 /// each call passes, and subqueries reading no column of the walked rows,
 /// such as a cap testing the reached row against `capped_kinds(min_role)`,
-/// each evaluating alike for every role. A
+/// each evaluating alike for every role. A walk over a self-referencing
+/// foreign key reaches only rows meeting a conjunct of a `SELECT` policy
+/// when its seed rows meet that conjunct and every row the step reaches
+/// does whenever its parent does, given the step's `WHERE` and the columns
+/// the key copies from the parent, such as a folder cap holding wherever
+/// `path_has_folder` does once the key copies it from the parent. A cast of
+/// a session setting the declared requests type, such as
+/// `current_setting('app.installation_id', true)::UUID`, never raises
+/// there. A
 /// condition of the read row carries over to a row joined to it through
 /// equal columns, each column the filter fixes to a literal written as that
 /// literal.
@@ -515,7 +526,23 @@ struct Confinement<'a, DB: DatabaseLike> {
     /// Whether every value `exposed` returns lies in a set a `SELECT` policy
     /// of the table it is drawn from tests, once read.
     released: Cell<Option<bool>>,
+    /// What [`Body::entails`] answered, by the table, the condition and the
+    /// hypotheses it read.
+    entailed: RefCell<HashMap<Entailment<DB>, bool>>,
+    /// What a test [`Body::entails`] reads evaluates to, by the table and
+    /// the test.
+    tests: RefCell<HashMap<(*const DB::Table, Expr), ExpressionTruth>>,
+    /// Whether one set lies within another, by the two sets.
+    within: RefCell<HashMap<(Expr, Expr), bool>>,
+    /// Whether a policy term admits every row, by the table and the term.
+    tautologies: RefCell<HashMap<(*const DB::Table, Expr), bool>>,
+    /// Whether a column may hold `NULL`, by the column.
+    nullable: RefCell<HashMap<*const DB::Column, bool>>,
 }
+
+/// A question [`Body::entails`] answers: the table, the condition and the
+/// hypotheses, as it reads them.
+type Entailment<DB> = (*const <DB as DatabaseLike>::Table, Expr, Vec<Expr>);
 
 impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// The proof for the callers of `function`, which are every client role
@@ -548,7 +575,23 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             sets: HelperSets::new(database),
             exposed: function,
             released: Cell::new(None),
+            tests: RefCell::default(),
+            within: RefCell::default(),
+            tautologies: RefCell::default(),
+            nullable: RefCell::default(),
+            entailed: RefCell::default(),
         })
+    }
+
+    /// Whether `column` may hold `NULL`, as [`may_hold_null`] reads it.
+    fn may_hold_null(&self, column: &DB::Column) -> Result<bool, LookupError> {
+        let key = ptr::from_ref(column);
+        if let Some(&nullable) = self.nullable.borrow().get(&key) {
+            return Ok(nullable);
+        }
+        let nullable = may_hold_null(self.database, column)?;
+        self.nullable.borrow_mut().insert(key, nullable);
+        Ok(nullable)
     }
 
     /// Whether every row of a table with row-level security that `function`
@@ -1666,9 +1709,10 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                     let (existing, rewritten): (Vec<_>, Vec<_>) = gates
                         .iter()
                         .partition(|gate| gate.row() == RowVersion::Existing);
-                    admits(database, table, existing, &existing_row, |condition| {
+                    let tautology = |condition: &Expr| self.is_tautology(table, condition);
+                    admits(existing, &existing_row, tautology, |condition| {
                         clause_implies(&existing_row, filter, condition, &[])
-                    })? && admits(database, table, rewritten, &written_row, |condition| {
+                    })? && admits(rewritten, &written_row, tautology, |condition| {
                         if names_any(condition.original, opaque) {
                             return Ok(false);
                         }
@@ -1694,6 +1738,326 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         }
         Ok(true)
     }
+
+    /// Whether `condition`, a term of a policy of `table`, admits every row
+    /// of it, as [`is_tautology`] reads it.
+    fn is_tautology(&self, table: &DB::Table, condition: &Expr) -> Result<bool, LookupError> {
+        let key = (ptr::from_ref(table), condition.clone());
+        if let Some(&tautology) = self.confinement.tautologies.borrow().get(&key) {
+            return Ok(tautology);
+        }
+        let tautology = is_tautology(self.confinement.database, table, condition)?;
+        self.confinement
+            .tautologies
+            .borrow_mut()
+            .insert(key, tautology);
+        Ok(tautology)
+    }
+
+    /// Whether every stored row of `table` meeting each of `hypotheses`
+    /// meets `condition`, by what the table's validated checks and generated
+    /// columns hold of its columns, all stated of the row's columns by their
+    /// stored names and of the input parameters as `$n`. A test of a row
+    /// against a set within one `condition` tests the same row against
+    /// counts as a test against that set, outside any `NOT`. The row is read
+    /// for each label of each enum column a test of a row against a subquery
+    /// holds, and `NULL` where the column may hold it, the column written as
+    /// that label in each such row, unless a hypothesis fixes it, so that a
+    /// test reads alike wherever its row names that label. Only hypotheses
+    /// naming a column `condition` reads, or one a generated column it reads
+    /// is generated from, or none at all are read, each without a subquery
+    /// reading the row, and no more than [`ENTAILED_CASES`] cases.
+    fn entails(
+        &self,
+        table: &DB::Table,
+        hypotheses: &[Expr],
+        condition: &Expr,
+    ) -> Result<bool, LookupError> {
+        let database = self.confinement.database;
+        let row = RowOf {
+            body: self,
+            table,
+            stored: true,
+        };
+        let Some(goal) = stated(&row, condition) else {
+            return Ok(false);
+        };
+        let mut sets = Vec::new();
+        tested_sets(&goal, &mut sets);
+        let mut read = row_columns(&goal);
+        loop {
+            let before = read.len();
+            for column in table.columns(database)? {
+                if let Some(generation) = column.generation_expression()
+                    && read.contains(&column.stored_column_name().into_owned())
+                {
+                    for name in row_columns(generation) {
+                        if !read.contains(&name) {
+                            read.push(name);
+                        }
+                    }
+                }
+            }
+            if read.len() == before {
+                break;
+            }
+        }
+        let mut held: Vec<Expr> = Vec::new();
+        for hypothesis in hypotheses {
+            let Some(written) = stated(&row, hypothesis) else {
+                continue;
+            };
+            let widened = widened(&row, written, &sets)?;
+            for conjunct in conjuncts(&widened) {
+                let named = row_columns(conjunct);
+                if !reads_row_in_subquery(conjunct)
+                    && (named.is_empty() || named.iter().any(|name| read.contains(name)))
+                    && !held.contains(conjunct)
+                {
+                    held.push(conjunct.clone());
+                }
+            }
+        }
+        let key = (ptr::from_ref(table), goal, held);
+        if let Some(&entailed) = self.confinement.entailed.borrow().get(&key) {
+            return Ok(entailed);
+        }
+        let entailed = self.entailed_by_cases(table, &key.1, &key.2)?;
+        self.confinement.entailed.borrow_mut().insert(key, entailed);
+        Ok(entailed)
+    }
+
+    /// Whether every stored row of `table` meeting each of `held` meets
+    /// `goal`, both stated as [`Self::entails`] states them, read for each
+    /// label of each enum column a row they test against a subquery holds.
+    fn entailed_by_cases(
+        &self,
+        table: &DB::Table,
+        goal: &Expr,
+        held: &[Expr],
+    ) -> Result<bool, LookupError> {
+        let database = self.confinement.database;
+        let mut split: Vec<(String, Vec<Option<String>>)> = Vec::new();
+        for name in iter::once(goal).chain(held).flat_map(tuple_columns) {
+            if split.iter().any(|(seen, _)| *seen == name) {
+                continue;
+            }
+            let Some(column) = column_named(database, table, &name)? else {
+                continue;
+            };
+            let Some(labels) = enum_labels(database, column) else {
+                continue;
+            };
+            let fixed = held.iter().find_map(|conjunct| {
+                let (fixed, values) = fixed_by(conjunct)?;
+                match values.as_slice() {
+                    [value] if fixed == name => kept_literal(value, true).map(str::to_owned),
+                    _ => None,
+                }
+            });
+            let values = if let Some(label) = fixed {
+                vec![Some(label)]
+            } else {
+                let mut values: Vec<Option<String>> = labels.into_iter().map(Some).collect();
+                if self.confinement.may_hold_null(column)? {
+                    values.push(None);
+                }
+                values
+            };
+            split.push((name, values));
+        }
+        if split
+            .iter()
+            .try_fold(1_usize, |cases, (_, values)| {
+                cases.checked_mul(values.len())
+            })
+            .is_none_or(|cases| cases > ENTAILED_CASES)
+        {
+            return Ok(false);
+        }
+        let checks = guaranteed_checks(database, table)?;
+        let mut base = assumed(&checks, None);
+        if let Some(requests) = self.confinement.deployment.requests() {
+            base.push(Assumption::Deployment(requests));
+        }
+        let mut choice = vec![0; split.len()];
+        loop {
+            let fixed: Vec<(&str, &str)> = split
+                .iter()
+                .zip(&choice)
+                .filter_map(|((name, values), &chosen)| {
+                    values[chosen]
+                        .as_deref()
+                        .map(|label| (name.as_str(), label))
+                })
+                .collect();
+            let goal = labelled_rows(goal, &fixed);
+            let mut case: Vec<Expr> = held
+                .iter()
+                .map(|conjunct| labelled_rows(conjunct, &fixed))
+                .collect();
+            case.extend(split.iter().zip(&choice).map(|((name, values), &chosen)| {
+                match &values[chosen] {
+                    Some(label) => labelled(name, label.clone()),
+                    None => Expr::IsNull(Box::new(Expr::Identifier(Ident::with_quote('"', name)))),
+                }
+            }));
+            if !self.entailed_by_tests(table, &goal, &case, &base)? {
+                return Ok(false);
+            }
+            let mut position = 0;
+            loop {
+                let Some(chosen) = choice.get_mut(position) else {
+                    return Ok(true);
+                };
+                *chosen += 1;
+                if *chosen < split[position].1.len() {
+                    break;
+                }
+                *chosen = 0;
+                position += 1;
+            }
+        }
+    }
+
+    /// Whether every stored row of `table` meeting each of `case` meets
+    /// `goal`, read under `base` for each value each test they make that
+    /// [`opaque_tests`] finds may take, a test written alike taking the same
+    /// value wherever it is made. The tests take their values one at a time,
+    /// the goal's first, and values that settle the goal or break a
+    /// condition of `case` are read no further. A goal that may raise meets
+    /// nothing, nor does a goal the values leave unsettled more than
+    /// [`ENTAILED_CASES`] times.
+    fn entailed_by_tests(
+        &self,
+        table: &DB::Table,
+        goal: &Expr,
+        case: &[Expr],
+        base: &[Assumption<'_, DB>],
+    ) -> Result<bool, LookupError> {
+        let database = self.confinement.database;
+        let mut tests = Vec::new();
+        opaque_tests(goal, &mut tests);
+        let in_goal = tests.len();
+        for condition in case {
+            opaque_tests(condition, &mut tests);
+        }
+        let mut values: Vec<Vec<Option<bool>>> = Vec::with_capacity(tests.len());
+        for (index, test) in tests.iter().enumerate() {
+            let truth = self.test_truth(table, test, base)?;
+            if index < in_goal && truth.raising != Raising::Never {
+                return Ok(false);
+            }
+            let outcomes = truth.outcomes;
+            let taken: Vec<Option<bool>> = [
+                (outcomes.truth, Some(true)),
+                (outcomes.falsity, Some(false)),
+                (outcomes.null, None),
+            ]
+            .into_iter()
+            .filter_map(|(may, value)| may.then_some(value))
+            .collect();
+            if taken.is_empty() {
+                return Ok(false);
+            }
+            values.push(taken);
+        }
+        let unknown: Vec<(&Expr, Option<bool>)> = tests.iter().map(|test| (test, None)).collect();
+        if table
+            .truth_under(
+                database,
+                &settled(goal, &unknown),
+                IdentifierCase::AsWritten,
+                base,
+            )?
+            .raising
+            != Raising::Never
+        {
+            return Ok(false);
+        }
+        let mut choice: Vec<usize> = Vec::with_capacity(tests.len());
+        let mut unsettled = 0;
+        loop {
+            let taken: Vec<(&Expr, Option<bool>)> = tests
+                .iter()
+                .zip(&values)
+                .zip(&choice)
+                .map(|((test, taken), &chosen)| (test, taken[chosen]))
+                .collect();
+            let mut held = Vec::new();
+            let mut vacuous = false;
+            for condition in case {
+                let condition = settled(condition, &taken);
+                match truth_value(&condition) {
+                    Some(Some(true)) => {}
+                    Some(_) => {
+                        vacuous = true;
+                        break;
+                    }
+                    None => held.push(condition),
+                }
+            }
+            let remaining = settled(goal, &taken);
+            let read = vacuous || truth_value(&remaining) == Some(Some(true));
+            if !read && choice.len() < tests.len() {
+                choice.push(0);
+                continue;
+            }
+            if !read {
+                unsettled += 1;
+                if unsettled > ENTAILED_CASES {
+                    return Ok(false);
+                }
+                let mut assumptions = base.to_vec();
+                assumptions.extend(held.iter().map(|expression| Assumption::Expression {
+                    expression,
+                    outcomes: Outcomes::TRUE,
+                }));
+                let truth = table.truth_under(
+                    database,
+                    &remaining,
+                    IdentifierCase::AsWritten,
+                    &assumptions,
+                )?;
+                if truth.raising != Raising::Never || truth.outcomes.falsity || truth.outcomes.null
+                {
+                    return Ok(false);
+                }
+            }
+            loop {
+                let Some(position) = choice.len().checked_sub(1) else {
+                    return Ok(true);
+                };
+                choice[position] += 1;
+                if choice[position] < values[position].len() {
+                    break;
+                }
+                choice.pop();
+            }
+        }
+    }
+
+    /// What `test` evaluates to on a stored row of `table` under `base`,
+    /// once read.
+    fn test_truth(
+        &self,
+        table: &DB::Table,
+        test: &Expr,
+        base: &[Assumption<'_, DB>],
+    ) -> Result<ExpressionTruth, LookupError> {
+        let key = (ptr::from_ref(table), test.clone());
+        if let Some(&truth) = self.confinement.tests.borrow().get(&key) {
+            return Ok(truth);
+        }
+        let truth = table.truth_under(
+            self.confinement.database,
+            test,
+            IdentifierCase::AsWritten,
+            base,
+        )?;
+        self.confinement.tests.borrow_mut().insert(key, truth);
+        Ok(truth)
+    }
 }
 
 /// A row of `table` a body's filter states conditions of, read against the
@@ -1714,9 +2078,15 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
 
     fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, LookupError> {
         let confinement = self.body.confinement;
-        confinement
+        let key = (narrower.clone(), wider.clone());
+        if let Some(&within) = confinement.within.borrow().get(&key) {
+            return Ok(within);
+        }
+        let within = confinement
             .sets
-            .is_set_within(confinement.deployment, narrower, wider)
+            .is_set_within(confinement.deployment, narrower, wider)?;
+        confinement.within.borrow_mut().insert(key, within);
+        Ok(within)
     }
 
     fn rename(&self, column: Cow<'_, str>) -> Option<String> {
@@ -1780,9 +2150,11 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
     }
 
     /// A stored row meets the table's validated checks and holds each
-    /// generated column as generated, beside what `beside` states of it.
-    /// Only a condition naming a generated column is read, the one the
-    /// filter cannot state as written.
+    /// generated column as generated, beside what `beside` states of it, as
+    /// [`Body::entails`] reads them. Only a condition naming a generated
+    /// column, or testing a row holding an enum column against a subquery,
+    /// is read, the ones the filter cannot state as written, and never a
+    /// conjunction, whose conjuncts are asked one by one.
     fn constrained(
         &self,
         condition: &Expr,
@@ -1798,22 +2170,15 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
                 generated.push(column.stored_column_name());
             }
         }
-        if !names_any(condition, &generated) {
+        let mut labelled = false;
+        for name in tuple_columns(condition) {
+            labelled |= column_named(database, self.table, &name)?
+                .is_some_and(|column| enum_labels(database, column).is_some());
+        }
+        if conjuncts(condition).len() > 1 || (!labelled && !names_any(condition, &generated)) {
             return Ok(false);
         }
-        let beside = beside();
-        let checks = guaranteed_checks(database, self.table)?;
-        let mut assumptions = assumed(&checks, None);
-        assumptions.extend(beside.iter().map(|expression| Assumption::Expression {
-            expression,
-            outcomes: Outcomes::TRUE,
-        }));
-        Ok(admits_every_row(self.table.truth_under(
-            database,
-            condition,
-            IdentifierCase::AsWritten,
-            &assumptions,
-        )?))
+        self.body.entails(self.table, &beside(), condition)
     }
 }
 
@@ -2470,19 +2835,8 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                         if column.stored_column_name() != name || may_hold_null(database, column)? {
                             continue;
                         }
-                        let declared = column.data_type(database);
-                        let data_type = declared.base_type(database).unwrap_or(declared);
-                        if let Some(enumeration) = data_type
-                            .enumeration(database)
-                            .filter(|enumeration| enumeration.kind() == EnumerationKind::Enum)
-                        {
-                            columns.push((
-                                name.clone().into_owned(),
-                                enumeration
-                                    .into_members()
-                                    .map(|member| member.label().to_owned())
-                                    .collect(),
-                            ));
+                        if let Some(labels) = enum_labels(database, column) {
+                            columns.push((name.clone().into_owned(), labels));
                         }
                     }
                 }
@@ -2808,7 +3162,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .filter(|(clause, _)| !matches!(clause, Clause::Held))
             .filter_map(|(_, conjunct)| write(conjunct))
             .filter(|(_, reads_joined)| *reads_joined)
-            .map(|(conjunct, _)| conjunct.to_string())
+            .map(|(conjunct, _)| format!("({})", written(&conjunct)))
             .collect();
         for conjunct in &filters.filter {
             if let Expr::In { expr, .. } = unnested(conjunct)
@@ -3174,7 +3528,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// label. The values [`walked_from`] tests a seed's rows walk to hold
     /// the tested column, and the columns each step keeps, as
     /// [`walked_key`] pairs them with columns of `table`, hold those of a
-    /// seed row, which [`Self::joined_in_sets`] may find in a set.
+    /// seed row, which [`Self::joined_in_sets`] may find in a set, so each
+    /// conjunct of the seed's conditions reading only those columns holds of
+    /// the tested row as well.
     fn walked_alternatives(
         &self,
         table: &'a DB::Table,
@@ -3185,9 +3541,23 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         sets: &[SetCall<'a, DB>],
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         let database = self.body.confinement.database;
-        let Some((walked, key, kept)) = walked_key(database, walk, table, tested)? else {
+        let Some(KeptRow {
+            table: walked,
+            key,
+            kept,
+            bound,
+        }) = walked_key(database, walk, table, tested)?
+        else {
             return Ok(None);
         };
+        let paired: Vec<_> = bound
+            .iter()
+            .map(|&(tested, walked)| (walked, tested))
+            .collect();
+        let carried: Vec<_> = kept
+            .iter()
+            .map(|&(tested, seeded)| (seeded, tested))
+            .collect();
         let mut alternatives = Vec::new();
         for (drawn, met) in seeded {
             let seed = carried_conditions(database, drawn, met, walked, &[key])?;
@@ -3211,10 +3581,123 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     self.joined_in_sets(table, sets, &[], &row, &mut alternative)?;
                     alternative.push(row);
                 }
+                alternative.extend(part.iter().flat_map(conjuncts).filter_map(|condition| {
+                    paired_condition::<DB>(condition, &carried)
+                        .map(|condition| Expr::Nested(Box::new(condition)))
+                }));
+                for invariant in self.walk_invariants(walked, key, walk, filter, &part)? {
+                    alternative.extend(
+                        paired_condition::<DB>(&invariant, &paired)
+                            .map(|condition| Expr::Nested(Box::new(condition))),
+                    );
+                }
                 alternatives.push(conjunction(alternative));
             }
         }
         Ok(Some(alternatives))
+    }
+
+    /// The conditions every row `walk` reaches from a row of `table` meeting
+    /// `part` meets, stated of its columns by their stored names, when the
+    /// walk steps over rows of `table` itself to their `key` and a foreign
+    /// key binds the column each step starts from onto `key`. Each is a
+    /// conjunct of an arm of a `SELECT` policy of `table` for a caller that
+    /// the rows meeting `part` meet and that each step keeps, as
+    /// [`Body::entails`] reads them: a row meeting `filter`, the conditions
+    /// of a step, whose parent, the row the key binds it to, meets every
+    /// condition kept, meets it too. Conditions naming a column the key
+    /// does not pair are not read. The rows reached then meet each, by
+    /// induction over the steps.
+    fn walk_invariants(
+        &self,
+        table: &'a DB::Table,
+        key: &'a DB::Column,
+        walk: &Walk<'a, DB>,
+        filter: &[Expr],
+        part: &[Expr],
+    ) -> Result<Vec<Expr>, LookupError> {
+        let confinement = self.body.confinement;
+        let database = confinement.database;
+        if !ptr::eq(walk.edge, table) || walk.to != key {
+            return Ok(Vec::new());
+        }
+        let mut parent: Vec<(&DB::Column, &DB::Column)> = Vec::new();
+        for foreign_key in table.foreign_keys(database)? {
+            if !ptr::eq(foreign_key.referenced_table(database)?, table) {
+                continue;
+            }
+            let pairs = key_pairs(database, foreign_key)?;
+            if !pairs
+                .iter()
+                .any(|&(host, referenced)| host == walk.from && referenced == key)
+                || !binds(database, foreign_key, walk.from)?
+            {
+                continue;
+            }
+            for (host, referenced) in pairs {
+                if !parent.iter().any(|&(held, _)| held == referenced) {
+                    parent.push((referenced, host));
+                }
+            }
+        }
+        if parent.is_empty() {
+            return Ok(Vec::new());
+        }
+        let row = RowOf {
+            body: &self.body,
+            table,
+            stored: true,
+        };
+        let mut candidates: Vec<Expr> = Vec::new();
+        for caller in &confinement.callers {
+            let security = match table.row_security(RowStatement::Select, acting(*caller), database)
+            {
+                Ok(security) => security,
+                Err(RowSecurityError::Lookup(error)) => return Err(error),
+                Err(_) => continue,
+            };
+            let Some(gates) = security.gates() else {
+                continue;
+            };
+            for gate in gates {
+                for term in gate.restrictive().iter().chain(gate.permissive()) {
+                    for arm in disjuncts(unnested(term.expression().expression())) {
+                        for conjunct in conjuncts(arm) {
+                            if let Some(candidate) = stated(&row, conjunct)
+                                && !candidates.contains(&candidate)
+                                && paired_condition::<DB>(&candidate, &parent).is_some()
+                            {
+                                candidates.push(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut kept = Vec::new();
+        for candidate in candidates {
+            if self.body.entails(table, part, &candidate)? {
+                kept.push(candidate);
+            }
+        }
+        loop {
+            let mut stepped = filter.to_vec();
+            stepped.extend(
+                kept.iter()
+                    .filter_map(|condition| paired_condition::<DB>(condition, &parent)),
+            );
+            let before = kept.len();
+            let mut held = Vec::with_capacity(before);
+            for condition in kept {
+                if self.body.entails(table, &stepped, &condition)? {
+                    held.push(condition);
+                }
+            }
+            kept = held;
+            if kept.len() == before {
+                return Ok(kept);
+            }
+        }
     }
 
     /// `EXISTS` over a row of `table` under the alias [`KEPT`], meeting
@@ -3254,7 +3737,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 *expression = Expr::CompoundIdentifier(vec![alias.clone(), column]);
                 ControlFlow::Continue(())
             });
-            conditions.push(format!("({condition})"));
+            conditions.push(format!("({})", written(&condition)));
         }
         Parser::new(&PostgreSqlDialect {})
             .try_with_sql(&format!(
@@ -5320,6 +5803,321 @@ fn labelled(column: &str, label: String) -> Expr {
     }
 }
 
+/// The labels of the enum type of `column`, or `None` when its type, or the
+/// base type of its domain, is no enum.
+fn enum_labels<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Option<Vec<String>> {
+    let declared = column.data_type(database);
+    let data_type = declared.base_type(database).unwrap_or(declared);
+    data_type
+        .enumeration(database)
+        .filter(|enumeration| enumeration.kind() == EnumerationKind::Enum)
+        .map(|enumeration| {
+            enumeration
+                .into_members()
+                .map(|member| member.label().to_owned())
+                .collect()
+        })
+}
+
+/// The stored names of the columns of the tested row `expression` names,
+/// bare or, inside a subquery, through `"0"`, as [`renamed`] names them.
+fn row_columns(expression: &Expr) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let _ = visit_expressions(expression, |node| {
+        let name = match node {
+            Expr::Identifier(_) => stored_name(node),
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [row, _] if row.value == "0" => stored_name(node),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = name
+            && !names.iter().any(|seen| *seen == name)
+        {
+            names.push(name.into_owned());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    names
+}
+
+/// Whether a subquery of `expression` reads the tested row, which
+/// [`renamed`] names through `"0"` there.
+fn reads_row_in_subquery(expression: &Expr) -> bool {
+    visit_expressions(expression, |node| match node {
+        Expr::CompoundIdentifier(parts)
+            if matches!(parts.as_slice(), [row, _] if row.value == "0") =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The stored names of the bare columns the rows `expression` tests against
+/// a subquery hold.
+fn tuple_columns(expression: &Expr) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let _ = visit_expressions(expression, |node| {
+        if let Expr::In {
+            expr,
+            target: InTarget::Subquery(_),
+            ..
+        } = node
+            && let Expr::Tuple(values) = unnested(expr)
+        {
+            for value in values {
+                if let Expr::Identifier(_) = unnested(value)
+                    && let Some(name) = stored_name(value)
+                    && !names.iter().any(|seen| *seen == name)
+                {
+                    names.push(name.into_owned());
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    names
+}
+
+/// `expression` with each bare column of a row it tests against a subquery
+/// that `fixed` holds a label for written as that label.
+fn labelled_rows(expression: &Expr, fixed: &[(&str, &str)]) -> Expr {
+    let mut written = expression.clone();
+    if fixed.is_empty() {
+        return written;
+    }
+    let _ = visit_expressions_mut(&mut written, |node| {
+        if let Expr::In {
+            expr,
+            target: InTarget::Subquery(_),
+            ..
+        } = node
+            && let Expr::Tuple(values) = expr.as_mut()
+        {
+            for value in values {
+                if let Expr::Identifier(_) = value
+                    && let Some(name) = stored_name(value)
+                    && let Some((_, label)) = fixed.iter().find(|(column, _)| *column == name)
+                {
+                    *value = Expr::Value(Value::SingleQuotedString((*label).to_owned()).into());
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    written
+}
+
+/// Pushes onto `tests` each test `expression` makes through `AND`, `OR` and
+/// `NOT` that reads a subquery or no column of the row, as [`opaque_test`]
+/// writes it, once.
+fn opaque_tests(expression: &Expr, tests: &mut Vec<Expr>) {
+    match expression {
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: inner,
+        } => opaque_tests(inner, tests),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => {
+            opaque_tests(left, tests);
+            opaque_tests(right, tests);
+        }
+        _ => {
+            if let Some(test) = opaque_test(expression)
+                && !tests.contains(&test)
+            {
+                tests.push(test);
+            }
+        }
+    }
+}
+
+/// `test` when it reads a subquery or no column of the row, which one row
+/// evaluates alike wherever it is written, with `x = ANY (ARRAY(query))`
+/// written as `x IN (query)`, which takes the same value.
+fn opaque_test(test: &Expr) -> Option<Expr> {
+    if matches!(test, Expr::Value(_)) || (!holds_subquery(test) && !row_columns(test).is_empty()) {
+        return None;
+    }
+    if let Expr::AnyOp {
+        left,
+        compare_op: BinaryOperator::Eq,
+        right,
+        is_some: false,
+    } = test
+        && let Expr::Function(function) = unnested(right)
+        && function.name.to_string().eq_ignore_ascii_case("array")
+        && let FunctionArguments::Subquery(query) = &function.args
+    {
+        return Some(Expr::In {
+            expr: left.clone(),
+            target: InTarget::Subquery(query.clone()),
+            negated: false,
+            global: false,
+        });
+    }
+    Some(test.clone())
+}
+
+/// `expression` with each test of `taken` it makes through `AND`, `OR` and
+/// `NOT`, as [`opaque_test`] writes it, written as the value it takes, `None`
+/// standing for `NULL`, and each connective that values settle folded as
+/// PostgreSQL evaluates it.
+fn settled(expression: &Expr, taken: &[(&Expr, Option<bool>)]) -> Expr {
+    let value = |value: Option<bool>| {
+        Expr::Value(
+            match value {
+                Some(value) => Value::Boolean(value),
+                None => Value::Null,
+            }
+            .into(),
+        )
+    };
+    match expression {
+        Expr::Nested(inner) => {
+            let inner = settled(inner, taken);
+            match truth_value(&inner) {
+                Some(_) => inner,
+                None => Expr::Nested(Box::new(inner)),
+            }
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: inner,
+        } => {
+            let inner = settled(inner, taken);
+            match truth_value(&inner) {
+                Some(held) => value(held.map(|held| !held)),
+                None => Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    expr: Box::new(inner),
+                },
+            }
+        }
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            let (left, right) = (settled(left, taken), settled(right, taken));
+            let and = *op == BinaryOperator::And;
+            match (truth_value(&left), truth_value(&right)) {
+                (Some(Some(held)), _) | (_, Some(Some(held))) if held != and => value(Some(held)),
+                (Some(Some(_)), _) => right,
+                (_, Some(Some(_))) => left,
+                (Some(None), Some(None)) => value(None),
+                _ => Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: op.clone(),
+                    right: Box::new(right),
+                },
+            }
+        }
+        _ => opaque_test(expression)
+            .and_then(|test| taken.iter().find(|(written, _)| **written == test))
+            .map_or_else(|| expression.clone(), |&(_, held)| value(held)),
+    }
+}
+
+/// The value `expression` is written as, `Some(None)` for `NULL`, when it is
+/// a boolean or `NULL` literal.
+#[expect(
+    clippy::option_option,
+    reason = "the inner option is the SQL truth value, `None` standing for `NULL`, as the values tests take are"
+)]
+fn truth_value(expression: &Expr) -> Option<Option<bool>> {
+    match expression {
+        Expr::Value(value) => match &value.value {
+            Value::Boolean(held) => Some(Some(*held)),
+            Value::Null => Some(None),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Pushes onto `sets` each test of a row against a set `expression` makes
+/// outside any `NOT`, through `AND` and `OR`.
+fn tested_sets<'e>(expression: &'e Expr, sets: &mut Vec<&'e Expr>) {
+    match unnested(expression) {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => {
+            tested_sets(left, sets);
+            tested_sets(right, sets);
+        }
+        tested if membership(tested).is_some() => sets.push(tested),
+        _ => {}
+    }
+}
+
+/// `expression` with each test of a row against a set it makes outside any
+/// `NOT`, through `AND` and `OR`, written against the set of one of `sets`
+/// testing a row as wide, of the same form, that holds every value its own
+/// set yields. The rows meeting `expression` then meet what it is written
+/// as.
+fn widened<C: Columns>(columns: &C, expression: Expr, sets: &[&Expr]) -> Result<Expr, LookupError> {
+    Ok(match expression {
+        Expr::Nested(inner) => Expr::Nested(Box::new(widened(columns, *inner, sets)?)),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => Expr::BinaryOp {
+            left: Box::new(widened(columns, *left, sets)?),
+            op,
+            right: Box::new(widened(columns, *right, sets)?),
+        },
+        tested => {
+            let Some((row, members)) = membership(&tested) else {
+                return Ok(tested);
+            };
+            for set in sets {
+                let Some((wider_row, wider)) = membership(set) else {
+                    continue;
+                };
+                if row.len() != wider_row.len()
+                    || members == wider
+                    || !is_within(columns, &members, &wider)?
+                {
+                    continue;
+                }
+                let mut written = tested.clone();
+                match (&mut written, *set) {
+                    (
+                        Expr::In { target, .. },
+                        Expr::In {
+                            target: wider @ InTarget::Subquery(_),
+                            negated: false,
+                            ..
+                        },
+                    ) => *target = wider.clone(),
+                    (
+                        Expr::AnyOp { right, .. },
+                        Expr::AnyOp {
+                            right: wider,
+                            compare_op: BinaryOperator::Eq,
+                            ..
+                        },
+                    ) => right.clone_from(wider),
+                    _ => continue,
+                }
+                return Ok(written);
+            }
+            tested
+        }
+    })
+}
+
 /// `condition`, stated of the tested row, with each column of the row that
 /// `fixed` holds a literal for written as that literal. The row holds those
 /// values, and `=` on each such column compares by identity, so the
@@ -5396,12 +6194,52 @@ fn kept_columns<'a, DB: DatabaseLike>(
     Ok(started.then_some(kept))
 }
 
+/// `condition`, stated of the columns of one row, stated of another row
+/// whose second column of each of `pairs` holds the value the first holds
+/// in the first row, or `None` when it names a column of the row no pair
+/// holds.
+fn paired_condition<DB: DatabaseLike>(
+    condition: &Expr,
+    pairs: &[(&DB::Column, &DB::Column)],
+) -> Option<Expr> {
+    let mut written = condition.clone();
+    let mut unpaired = false;
+    let _ = visit_expressions_mut(&mut written, |node| {
+        let row = match node {
+            Expr::Identifier(_) => None,
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [row, _] if row.value == "0" => Some(row.clone()),
+                _ => return ControlFlow::<()>::Continue(()),
+            },
+            _ => return ControlFlow::Continue(()),
+        };
+        let Some(name) = stored_name(node).map(Cow::into_owned) else {
+            return ControlFlow::Continue(());
+        };
+        match pairs
+            .iter()
+            .find(|(from, _)| from.stored_column_name() == name.as_str())
+        {
+            Some((_, to)) => {
+                let column = Ident::with_quote('"', to.column_name());
+                *node = match row {
+                    Some(row) => Expr::CompoundIdentifier(vec![row, column]),
+                    None => Expr::Identifier(column),
+                };
+            }
+            None => unpaired = true,
+        }
+        ControlFlow::Continue(())
+    });
+    (!unpaired).then_some(written)
+}
+
 /// The table and its unique column whose values `walk` holds, as `tested`
-/// of a row of `table` holds them, with each column of `table` paired with
-/// a column of the walked row each step keeps, as [`kept_columns`] finds
-/// them, that holds the same value. That table is `table` itself, `tested`
-/// its key, or the one a foreign key binds `tested` onto, its columns
-/// paired by the key. `None` when neither table is walked.
+/// of a row of `table` holds them, with the columns of `table` paired with
+/// the columns of the walked row holding the same values. That table is
+/// `table` itself, `tested` its key, or the one a foreign key binds `tested`
+/// onto, its columns paired by the key. `None` when neither table is
+/// walked.
 fn walked_key<'a, DB: DatabaseLike>(
     database: &'a DB,
     walk: &Walk<'a, DB>,
@@ -5411,11 +6249,15 @@ fn walked_key<'a, DB: DatabaseLike>(
     if unique_within(database, table, slice::from_ref(&tested))?
         && let Some(kept) = kept_columns(database, walk, table, tested)?
     {
-        return Ok(Some((
+        return Ok(Some(KeptRow {
             table,
-            tested,
-            kept.into_iter().map(|column| (column, column)).collect(),
-        )));
+            key: tested,
+            kept: kept.into_iter().map(|column| (column, column)).collect(),
+            bound: table
+                .columns(database)?
+                .map(|column| (column, column))
+                .collect(),
+        }));
     }
     for foreign_key in table.foreign_keys(database)? {
         let referenced = foreign_key.referenced_table(database)?;
@@ -5431,28 +6273,35 @@ fn walked_key<'a, DB: DatabaseLike>(
         let Some(kept) = kept_columns(database, walk, referenced, key)? else {
             continue;
         };
-        return Ok(Some((
-            referenced,
+        return Ok(Some(KeptRow {
+            table: referenced,
             key,
-            pairs
-                .into_iter()
+            kept: pairs
+                .iter()
+                .copied()
                 .filter(|&(host, column)| host != tested && kept.contains(&column))
                 .collect(),
-        )));
+            bound: pairs,
+        }));
     }
     Ok(None)
 }
 
-/// The table a walk holds keys of, the key column, and pairs of a column of
-/// a tested row and the column of the walked row holding the same value.
-type KeptRow<'a, DB> = (
-    &'a <DB as DatabaseLike>::Table,
-    &'a <DB as DatabaseLike>::Column,
-    Vec<(
-        &'a <DB as DatabaseLike>::Column,
-        &'a <DB as DatabaseLike>::Column,
-    )>,
-);
+/// The rows a walk holds the keys of, as [`walked_key`] finds them for a
+/// tested row.
+struct KeptRow<'a, DB: DatabaseLike> {
+    /// The table of the walked rows.
+    table: &'a DB::Table,
+    /// The unique column of `table` whose values the walk holds.
+    key: &'a DB::Column,
+    /// Each column of the tested row paired with the column of the seed row
+    /// the walked row is reached from holding the same value, which each
+    /// step keeps.
+    kept: Vec<(&'a DB::Column, &'a DB::Column)>,
+    /// Each column of the tested row paired with the column of the walked
+    /// row holding the same value.
+    bound: Vec<(&'a DB::Column, &'a DB::Column)>,
+}
 
 /// `tested IN (…)`, testing the column `tested` of a row against the values
 /// `walk` reaches from the `key` of each row of `table` meeting `part`,
@@ -5519,6 +6368,10 @@ const WALK: &str = "\"0.walk\"";
 /// that extends it by one step, each split again by the label of the row.
 const CASE_SPLITS: usize = 3;
 
+/// How many cases [`Body::entails`] reads at most, enough for two enum
+/// columns of a handful of labels each.
+const ENTAILED_CASES: usize = 64;
+
 /// `conditions` written joined by `AND`, each in parentheses so that an `OR`
 /// among them keeps its operands, or `TRUE` for none.
 fn written_conjunction(conditions: &[Expr]) -> String {
@@ -5527,9 +6380,70 @@ fn written_conjunction(conditions: &[Expr]) -> String {
     }
     conditions
         .iter()
-        .map(|condition| format!("({condition})"))
+        .map(|condition| format!("({})", written(condition)))
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+/// `expression` written as SQL with each operand in parentheses whose
+/// operator binds less tightly than the one applied to it, so that the text
+/// parses back as `expression` also where it was built without them.
+fn written(expression: &Expr) -> String {
+    let connective = |operand: &Expr| {
+        matches!(
+            operand,
+            Expr::BinaryOp {
+                op: BinaryOperator::And | BinaryOperator::Or,
+                ..
+            }
+        )
+    };
+    let nest = |operand: &mut Box<Expr>| {
+        let inner = mem::replace(operand.as_mut(), Expr::Value(Value::Null.into()));
+        **operand = Expr::Nested(Box::new(inner));
+    };
+    let mut grouped = expression.clone();
+    let _ = visit_expressions_mut(&mut grouped, |node| {
+        match node {
+            Expr::BinaryOp { left, op, right } => {
+                for operand in [left, right] {
+                    let loose = match op {
+                        BinaryOperator::And => matches!(
+                            operand.as_ref(),
+                            Expr::BinaryOp {
+                                op: BinaryOperator::Or,
+                                ..
+                            }
+                        ),
+                        BinaryOperator::Or => false,
+                        _ => connective(operand),
+                    };
+                    if loose {
+                        nest(operand);
+                    }
+                }
+            }
+            Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            } if connective(expr) => nest(expr),
+            Expr::IsNull(expr)
+            | Expr::IsNotNull(expr)
+            | Expr::IsTrue(expr)
+            | Expr::IsNotTrue(expr)
+            | Expr::IsFalse(expr)
+            | Expr::IsNotFalse(expr)
+            | Expr::IsUnknown(expr)
+            | Expr::IsNotUnknown(expr)
+                if matches!(expr.as_ref(), Expr::BinaryOp { .. }) =>
+            {
+                nest(expr);
+            }
+            _ => {}
+        }
+        ControlFlow::<Infallible>::Continue(())
+    });
+    grouped.to_string()
 }
 
 /// A test [`walked_from`] writes, with the tested column, the relation its
@@ -7643,7 +8557,7 @@ fn alias_name(relation: &TableFactor) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use sqlparser::{
-        ast::{Expr, Query},
+        ast::{BinaryOperator, Expr, Query},
         dialect::PostgreSqlDialect,
         parser::Parser,
     };
@@ -7791,5 +8705,24 @@ mod tests {
             written_conjunction(&[expression("a OR b"), expression("c")]),
             "(a OR b) AND (c)"
         );
+        let built = |left: &str, op, right: &str| Expr::BinaryOp {
+            left: Box::new(expression(left)),
+            op,
+            right: Box::new(expression(right)),
+        };
+        for (condition, text) in [
+            (
+                built("a", BinaryOperator::And, "b OR c"),
+                "(a AND (b OR c))",
+            ),
+            (
+                built("a OR b", BinaryOperator::And, "c"),
+                "((a OR b) AND c)",
+            ),
+            (built("a AND b", BinaryOperator::Or, "c"), "(a AND b OR c)"),
+            (built("a AND b", BinaryOperator::Eq, "c"), "((a AND b) = c)"),
+        ] {
+            assert_eq!(written_conjunction(&[condition]), text);
+        }
     }
 }
