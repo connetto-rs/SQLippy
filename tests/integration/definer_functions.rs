@@ -6161,6 +6161,44 @@ fn a_policy_condition_casting_a_setting_no_request_types_is_not_met() {
     );
 }
 
+#[test]
+fn a_policy_condition_split_into_more_label_cases_than_are_read_is_not_met() {
+    assert_eq!(
+        folder_capped_walks(
+            folded_deployment(),
+            &[(
+                "'project', 'ownable');",
+                "'project', 'ownable', 'k0', 'k1', 'k2', 'k3');"
+            )]
+        ),
+        [
+            "organizations_reaching(authz.role)",
+            "resources_with(authz.role)"
+        ]
+    );
+}
+
+#[test]
+fn a_policy_condition_that_may_raise_is_not_met() {
+    assert_eq!(
+        folder_capped_walks(
+            folded_deployment(),
+            &[
+                ("USING ((kind = 'ownable'", "USING (((kind = 'ownable'"),
+                (
+                    "OR id = ANY (ARRAY(SELECT authz.residual_read_resources())));",
+                    "OR id = ANY (ARRAY(SELECT authz.residual_read_resources())))
+               AND 100 / organization_id > 0);"
+                ),
+            ]
+        ),
+        [
+            "organizations_reaching(authz.role)",
+            "resources_with(authz.role)"
+        ]
+    );
+}
+
 /// The definers reported over `marks`, whose `folded` column is generated
 /// from two others, under one policy for every command reading `using` of
 /// the stored row and `check` of the written one, and `mark()` running
