@@ -201,6 +201,8 @@ fn same_typed_operands_and_adapting_literals_pass() {
         "code SIMILAR TO 'a%'",
         "code LIKE 'a!%' ESCAPE '!'",
         "listed(codes) > 0",
+        "id IN (1, 2)",
+        "widened(ident) IS NULL",
     ] {
         let sql = format!("SELECT 1 FROM t WHERE {expression}");
         assert_eq!(statement_messages(&sql), Vec::<String>::new(), "{sql}");
@@ -276,6 +278,10 @@ fn sqlite_conversions_are_reported() {
             "abs(label) > 0",
             "`abs(label)`, which converts `label` from `TEXT` to `NUMERIC`",
         ),
+        (
+            "hex(label) <> ''",
+            "`hex(label)`, which converts `label` from `TEXT` to `BLOB`",
+        ),
     ] {
         assert_eq!(
             sqlite_messages(condition),
@@ -296,6 +302,7 @@ fn sqlite_values_of_the_class_read_pass() {
         "label || 'x' = label",
         "id IS NULL",
         "amount = id",
+        "length(label) > 0",
     ] {
         assert_eq!(
             sqlite_messages(condition),
@@ -375,6 +382,10 @@ fn stored_values_are_reported() {
             "output 1 of `VALUES (1) LIMIT 1` stored in column `amount`, which converts it from `int4` to `numeric`",
         ),
         (
+            "INSERT INTO t (id) SELECT * FROM (SELECT big FROM t) AS s",
+            "output 1 of `SELECT * FROM (SELECT big FROM t) AS s` stored in column `id`, which converts it from `int8` to `int4`",
+        ),
+        (
             "UPDATE t SET id = big",
             "`big` stored in column `id`, which converts it from `int8` to `int4`",
         ),
@@ -411,6 +422,7 @@ fn values_stored_as_the_column_takes_them_pass() {
         "UPDATE t SET code = label, label = code, mail = mail",
         "INSERT INTO t (mail) VALUES (NULL)",
         "INSERT INTO t (id) VALUES (DEFAULT)",
+        "INSERT INTO missing (a) VALUES (1)",
         "INSERT INTO t (atz) VALUES (now())",
         "INSERT INTO t (labels) VALUES (ARRAY['a'])",
         "INSERT INTO t (id, label) SELECT id, label FROM t",
@@ -454,12 +466,18 @@ fn values_meeting_at_a_common_type_are_reported() {
             "{sql}"
         );
     }
-    assert_eq!(
-        statement_messages("SELECT n FROM (VALUES (1), (2.5)) AS v (n)"),
-        [format!(
-            "The statement uses `VALUES (1), (2.5)`, which converts `1` from `int4` to `numeric`, {PROBLEM}."
-        )]
-    );
+    for sql in [
+        "SELECT n FROM (VALUES (1), (2.5)) AS v (n)",
+        "SELECT n FROM (VALUES (1), (2.5) UNION ALL VALUES (2.5)) AS v (n)",
+    ] {
+        assert_eq!(
+            statement_messages(sql),
+            [format!(
+                "The statement uses `VALUES (1), (2.5)`, which converts `1` from `int4` to `numeric`, {PROBLEM}."
+            )],
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -475,10 +493,12 @@ fn values_meeting_at_their_own_type_pass() {
         let sql = format!("SELECT {expression} FROM t");
         assert_eq!(statement_messages(&sql), Vec::<String>::new(), "{sql}");
     }
-    assert_eq!(
-        statement_messages("SELECT n FROM (VALUES (1), (2)) AS v (n)"),
-        Vec::<String>::new()
-    );
+    for sql in [
+        "SELECT n FROM (VALUES (1), (2)) AS v (n)",
+        "SELECT n FROM (VALUES (1), (true)) AS v (n)",
+    ] {
+        assert_eq!(statement_messages(sql), Vec::<String>::new(), "{sql}");
+    }
 }
 
 #[test]

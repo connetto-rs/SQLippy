@@ -200,11 +200,13 @@ fn family(name: &str) -> Option<usize> {
     FAMILIES.iter().position(|members| members.contains(&name))
 }
 
-/// The name of a known type.
+/// The name of a known type, or of the one storage class a SQLite value
+/// takes.
 fn known_name<'t>(operand_type: &'t OperandType<'_>) -> Option<&'t str> {
     match operand_type {
         OperandType::Known { type_name, .. } => Some(type_name.name()),
-        OperandType::UntypedLiteral | OperandType::Sqlite { .. } | OperandType::Unknown => None,
+        OperandType::Sqlite { storage, .. } => storage_name(*storage),
+        OperandType::UntypedLiteral | OperandType::Unknown => None,
     }
 }
 
@@ -221,8 +223,13 @@ struct Conversion<L> {
 enum Value<'n> {
     /// An expression.
     Node(&'n Expr),
-    /// The output column at `position`, from 0, of `query`.
-    Output { query: &'n Query, position: usize },
+    /// The output column at `position`, from 0, of `query`, of the type
+    /// `value_type`.
+    Output {
+        query: &'n Query,
+        position: usize,
+        value_type: &'n OperandType<'n>,
+    },
 }
 
 impl<'n> Value<'n> {
@@ -264,7 +271,9 @@ impl Display for Value<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Node(node) => write!(formatter, "`{node}`"),
-            Self::Output { query, position } => {
+            Self::Output {
+                query, position, ..
+            } => {
                 write!(formatter, "output {} of `{query}`", position + 1)
             }
         }
@@ -327,12 +336,12 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 OperatorResolution::Selected(selected) => selected,
                 OperatorResolution::Sqlite(sqlite) => {
                     if let (Some(left), Some(conversion)) = (application.left(), sqlite.left()) {
-                        findings.extend(self.sqlite(site, Value::Node(left), None, conversion)?);
+                        findings.extend(self.sqlite(site, Value::Node(left), conversion)?);
                     }
                     if let (Operand::Node(right), Some(conversion)) =
                         (application.right(), sqlite.right())
                     {
-                        findings.extend(self.sqlite(site, Value::Node(right), None, conversion)?);
+                        findings.extend(self.sqlite(site, Value::Node(right), conversion)?);
                     }
                     continue;
                 }
@@ -378,7 +387,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                     }
                     let element = element_name(right.target().name());
                     for node in elements {
-                        findings.extend(self.judge(site, Value::Node(node), None, element, &[])?);
+                        findings.extend(self.judge(site, Value::Node(node), element, &[])?);
                     }
                 }
                 Operand::Call(_) => {
@@ -407,7 +416,6 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                         findings.extend(self.judge(
                             site,
                             Value::Node(argument),
-                            None,
                             evidence.target().name(),
                             evidence.conversion(),
                         )?);
@@ -419,7 +427,6 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                             findings.extend(self.sqlite(
                                 site,
                                 Value::Node(argument),
-                                None,
                                 *conversion,
                             )?);
                         }
@@ -436,7 +443,6 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                     findings.extend(self.judge(
                         site,
                         Value::Node(node),
-                        None,
                         evidence.target().name(),
                         evidence.conversion(),
                     )?);
@@ -463,7 +469,6 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                             && let Some(finding) = self.judge(
                                 Site::Within(values),
                                 Value::Node(cell),
-                                None,
                                 evidence.target().name(),
                                 evidence.conversion(),
                             )?
@@ -496,21 +501,22 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         for assignment in &assignments {
             let value = match assignment.value() {
                 AssignedValue::Expression(node) => Value::Node(node),
-                AssignedValue::Output { query, position } => projected(query, position)
-                    .map_or(Value::Output { query, position }, Value::Node),
+                AssignedValue::Output { query, position } => projected(query, position).map_or(
+                    Value::Output {
+                        query,
+                        position,
+                        value_type: assignment.value_type(),
+                    },
+                    Value::Node,
+                ),
             };
             let site = Site::Stored(assignment.column().0);
-            let value_type = Some(assignment.value_type());
             let finding = match assignment.resolution() {
-                AssignmentResolution::Converted(evidence) => self.judge(
-                    site,
-                    value,
-                    value_type,
-                    evidence.target().name(),
-                    evidence.conversion(),
-                )?,
+                AssignmentResolution::Converted(evidence) => {
+                    self.judge(site, value, evidence.target().name(), evidence.conversion())?
+                }
                 AssignmentResolution::Sqlite(Some(conversion)) => {
-                    self.sqlite(site, value, value_type, *conversion)?
+                    self.sqlite(site, value, *conversion)?
                 }
                 AssignmentResolution::Sqlite(None)
                 | AssignmentResolution::Refused
@@ -550,18 +556,16 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 Engine::PostgreSql,
             )));
         }
-        self.judge(site, Value::Node(node), None, target, evidence.conversion())
+        self.judge(site, Value::Node(node), target, evidence.conversion())
     }
 
-    /// The finding of `value`, used at `site` and of the type `value_type`
-    /// when given, else of the type its node has, which PostgreSQL carries
-    /// to the type named `target` by `steps`, unless strict typing accepts
+    /// The finding of `value`, used at `site`, which PostgreSQL carries to
+    /// the type named `target` by `steps`, unless strict typing accepts
     /// every step.
     fn judge(
         &self,
         site: Site<'_>,
         value: Value<'_>,
-        value_type: Option<&OperandType<'_>>,
         target: &str,
         steps: &[CoercionStep<'db, DB>],
     ) -> Result<Option<TypedFinding>, LookupError> {
@@ -592,7 +596,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 return Ok(None);
             }
         }
-        self.with_type(value, value_type, |value_type| {
+        self.with_type(value, |value_type| {
             let source = known_name(value_type);
             if literal.is_none() && accepted(source, steps, target) {
                 return None;
@@ -601,29 +605,24 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         })
     }
 
-    /// What `judge` makes of the type of `value`, `given` when known, else
-    /// the type its node has.
+    /// What `judge` makes of the type of `value`.
     fn with_type<T>(
         &self,
         value: Value<'_>,
-        given: Option<&OperandType<'_>>,
         judge: impl FnOnce(&OperandType<'_>) -> T,
     ) -> Result<T, LookupError> {
-        Ok(match (given, value) {
-            (Some(given), _) => judge(given),
-            (None, Value::Node(node)) => judge(&self.context.type_of(node)?),
-            (None, Value::Output { .. }) => judge(&OperandType::Unknown),
+        Ok(match value {
+            Value::Node(node) => judge(&self.context.type_of(node)?),
+            Value::Output { value_type, .. } => judge(value_type),
         })
     }
 
-    /// The finding of `value`, used at `site` and of the type `value_type`
-    /// when given, else of the type its node has, which SQLite converts by
+    /// The finding of `value`, used at `site`, which SQLite converts by
     /// `conversion`, unless it is an integer literal read as a `REAL`.
     fn sqlite(
         &self,
         site: Site<'_>,
         value: Value<'_>,
-        value_type: Option<&OperandType<'_>>,
         conversion: SqliteConversion,
     ) -> Result<Option<TypedFinding>, LookupError> {
         let target = match conversion {
@@ -636,12 +635,14 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         if target == "REAL" && matches!(value.literal(), Some((Literal::Integer, _))) {
             return Ok(None);
         }
-        self.with_type(value, value_type, |value_type| {
-            let source = match value_type {
-                OperandType::Sqlite { storage, .. } => storage_name(*storage),
-                _ => None,
-            };
-            Some(converted(site, value, source, target, Engine::Sqlite))
+        self.with_type(value, |value_type| {
+            Some(converted(
+                site,
+                value,
+                known_name(value_type),
+                target,
+                Engine::Sqlite,
+            ))
         })
     }
 }
@@ -664,21 +665,17 @@ fn projected(query: &Query, position: usize) -> Option<&Expr> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    for item in select.projection.get(..=position)? {
-        if matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-        ) {
-            return None;
-        }
-    }
-    match &select.projection[position] {
-        SelectItem::UnnamedExpr(expression)
-        | SelectItem::ExprWithAlias {
-            expr: expression, ..
-        } => Some(expression),
-        _ => None,
-    }
+    select
+        .projection
+        .get(..=position)?
+        .iter()
+        .try_fold(None, |_, item| match item {
+            SelectItem::UnnamedExpr(expression)
+            | SelectItem::ExprWithAlias {
+                expr: expression, ..
+            } => Some(Some(expression)),
+            _ => None,
+        })?
 }
 
 /// The finding of `value`, used at `site` and of the type named `source`
