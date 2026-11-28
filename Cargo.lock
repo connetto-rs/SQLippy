@@ -2299,7 +2299,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#7b6242be042cd0f15f842560922bd26c655a41ae"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#f998d976115aa3f4bfe9afa050fd5cd5874f7403"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2358,7 +2358,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?rev=0dae6acd28b56ff9f1bf55e27f88953717ddb324#0dae6acd28b56ff9f1bf55e27f88953717ddb324"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#a5cf8adbdb96a5b505f0b010ebcfbc96857d63c8"
 dependencies = [
  "recursive",
  "seahash",
@@ -2369,7 +2369,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#44a95441ef8522ba7d606cbf787dec27d21605ca"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#104bf1e4da5d092241d8f313c1c3ac401e0d0f03"
 dependencies = [
  "quine-mc_cluskey",
  "rpds",
@@ -2380,7 +2380,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql?branch=main#f5debf1c49fe774f3bbfa1b51dc0951c8e24b43a"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql?branch=main#6b1c998713848831ba2c85909d202601bc89dbe8"
 dependencies = [
  "sqlparser",
  "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#d9353560282a17191b70bf650cbffbddf984c0c3"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#9d6abeb1b401312110337c66f5b144a4241ff2db"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
