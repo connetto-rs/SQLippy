@@ -502,6 +502,52 @@ fn values_meeting_at_their_own_type_pass() {
 }
 
 #[test]
+fn set_operation_columns_converted_to_their_common_type_are_reported() {
+    for (sql, found) in [
+        (
+            "SELECT id FROM t UNION SELECT amount FROM t",
+            "`SELECT id FROM t UNION SELECT amount FROM t`, which converts `id` from `int4` to `numeric`",
+        ),
+        (
+            "SELECT big FROM t INTERSECT SELECT id FROM t",
+            "`SELECT big FROM t INTERSECT SELECT id FROM t`, which converts `id` from `int4` to `int8`",
+        ),
+        (
+            "SELECT 1 EXCEPT SELECT 2.5",
+            "`SELECT 1 EXCEPT SELECT 2.5`, which converts `1` from `int4` to `numeric`",
+        ),
+        (
+            "SELECT id FROM t UNION SELECT id FROM t UNION SELECT big FROM t",
+            "`SELECT id FROM t UNION SELECT id FROM t UNION SELECT big FROM t`, which converts output 1 of `SELECT id FROM t UNION SELECT id FROM t` to `int8`",
+        ),
+        (
+            "INSERT INTO t (id) SELECT big FROM t UNION SELECT big FROM t",
+            "output 1 of `SELECT big FROM t UNION SELECT big FROM t` stored in column `id`, which converts it from `int8` to `int4`",
+        ),
+    ] {
+        assert_eq!(
+            statement_messages(sql),
+            [format!("The statement uses {found}, {PROBLEM}.")],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn set_operation_columns_of_one_type_pass() {
+    for sql in [
+        "SELECT id FROM t UNION SELECT id FROM t",
+        "SELECT label FROM t UNION SELECT 'x'",
+        "SELECT code FROM t UNION SELECT label FROM t",
+        "SELECT big FROM t UNION ALL SELECT 1",
+        "SELECT * FROM t UNION SELECT * FROM t",
+        "SELECT id FROM t UNION SELECT id, big FROM t",
+    ] {
+        assert_eq!(statement_messages(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+#[test]
 fn a_lookup_error_is_reported_and_stops_the_statement() {
     let diagnostics = constrainer().statement_diagnostics(
         &parse(SCHEMA),

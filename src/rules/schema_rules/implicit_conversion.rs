@@ -9,9 +9,9 @@ use sql_traits::{
     errors::LookupError,
     structs::{
         Affinity, ArraySource, AssignedValue, AssignmentResolution, CallResolution, CoercionStep,
-        CommonTypeInput, CommonTypeResolution, ExpressionContext, ExpressionScope, IdentifierCase,
-        Operand, OperandEvidence, OperandType, OperatorResolution, SqliteConversion,
-        StorageClasses,
+        CommonTypeApplication, CommonTypeInput, CommonTypeResolution, ExpressionContext,
+        ExpressionScope, IdentifierCase, Operand, OperandEvidence, OperandType, OperatorResolution,
+        SqliteConversion, StorageClasses,
     },
     traits::DatabaseLike,
 };
@@ -37,11 +37,12 @@ use crate::{
 /// Types are judged as Rust judges them. Both operands of an operator, every
 /// argument of a call, every value stored in a column and every value
 /// meeting others at one type, as the results of a `CASE`, the arguments of
-/// `COALESCE`, `GREATEST` and `LEAST`, the elements of an `ARRAY[...]` and
-/// the cells of a `VALUES` column do, must already have the type taken, so
-/// `id + ratio` over `int4` and `float8`, `round(id, 2)`, `label || id` and
-/// `UPDATE t SET id = big` are reported, and so are `id = big` over `int4`
-/// and `int8` and `day < at` over `date` and `timestamp`, which PostgreSQL
+/// `COALESCE`, `GREATEST` and `LEAST`, the elements of an `ARRAY[...]`, the
+/// cells of a `VALUES` column and the columns of a `UNION`, `INTERSECT` or
+/// `EXCEPT` do, must already have the type taken, so `id + ratio` over
+/// `int4` and `float8`, `round(id, 2)`, `label || id` and `UPDATE t SET id =
+/// big` are reported, and so are `id = big` over `int4` and `int8` and `day <
+/// at` over `date` and `timestamp`, which PostgreSQL
 /// compares across types without a conversion. An integer literal takes any
 /// integer type and a decimal literal any of `numeric`, `real` and `double
 /// precision`, so `big > 5` and `ratio * 2.5` pass while `amount * 2` over a
@@ -223,14 +224,17 @@ struct Conversion<L> {
 enum Value<'n> {
     /// An expression.
     Node(&'n Expr),
-    /// The output column at `position`, from 0, of `query`, of the type
-    /// `value_type`.
+    /// The output column at `position`, from 0, of the query or the set
+    /// operation operand `query`, of the type `value_type`.
     Output {
-        query: &'n Query,
+        query: &'n dyn Display,
         position: usize,
         value_type: &'n OperandType<'n>,
     },
 }
+
+/// The type of an output column nothing types.
+static UNTYPED: OperandType<'static> = OperandType::Unknown;
 
 impl<'n> Value<'n> {
     /// The literal the value writes, with its node.
@@ -320,9 +324,12 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
             return Ok(());
         }
         let mut findings = self.operators(expression)?;
-        self.inputs(expression, &mut findings)?;
+        self.arguments(expression, &mut findings)?;
         for finding in findings {
             self.record(expression, finding);
+        }
+        if let Some(application) = self.context.common_type(expression)? {
+            self.met(expression, std::slice::from_ref(&application))?;
         }
         Ok(())
     }
@@ -401,8 +408,8 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
     }
 
     /// Adds to `findings` those of the arguments of the call `expression`
-    /// makes and of the values it brings to one type.
-    fn inputs(
+    /// makes.
+    fn arguments(
         &self,
         expression: &Expr,
         findings: &mut Vec<TypedFinding>,
@@ -435,56 +442,67 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 _ => {}
             }
         }
-        if let Some(application) = self.context.common_type(expression)?
-            && let CommonTypeResolution::Selected { inputs, .. } = application.resolution()
-        {
-            for (input, evidence) in application.inputs().iter().zip(inputs) {
-                if let CommonTypeInput::Expression(node) = input {
-                    findings.extend(self.judge(
-                        site,
-                        Value::Node(node),
-                        evidence.target().name(),
-                        evidence.conversion(),
-                    )?);
-                }
-            }
-        }
         Ok(())
     }
 
-    /// Records the findings of the cells of the `VALUES` lists `body` is
-    /// made of, each column's cells meeting at one type.
-    fn values(&mut self, body: &SetExpr) -> Result<(), LookupError> {
+    /// Records the findings of the cells of the `VALUES` lists and of the
+    /// columns of the set operations `body` is made of, each column's values
+    /// meeting at one type.
+    fn combined(&mut self, body: &SetExpr) -> Result<(), LookupError> {
         match body {
             SetExpr::Values(values) => {
                 let Some(columns) = self.context.values_common_types(values)? else {
                     return Ok(());
                 };
-                for column in &columns {
-                    let CommonTypeResolution::Selected { inputs, .. } = column.resolution() else {
-                        continue;
-                    };
-                    for (input, evidence) in column.inputs().iter().zip(inputs) {
-                        if let CommonTypeInput::Expression(cell) = input
-                            && let Some(finding) = self.judge(
-                                Site::Within(values),
-                                Value::Node(cell),
-                                evidence.target().name(),
-                                evidence.conversion(),
-                            )?
-                        {
-                            self.record(values, finding);
-                        }
-                    }
-                }
-                Ok(())
+                self.met(values, &columns)
             }
             SetExpr::SetOperation { left, right, .. } => {
-                self.values(left)?;
-                self.values(right)
+                if let Some(columns) = self.context.set_operation_common_types(body)? {
+                    self.met(body, &columns)?;
+                }
+                self.combined(left)?;
+                self.combined(right)
             }
             _ => Ok(()),
         }
+    }
+
+    /// Records the findings of the values of `columns`, each column's values
+    /// meeting at one type in `site`.
+    fn met(
+        &mut self,
+        site: &dyn Display,
+        columns: &[CommonTypeApplication<'_, 'db, DB>],
+    ) -> Result<(), LookupError> {
+        for column in columns {
+            let CommonTypeResolution::Selected { inputs, .. } = column.resolution() else {
+                continue;
+            };
+            for (input, evidence) in column.inputs().iter().zip(inputs) {
+                let value = match *input {
+                    CommonTypeInput::Expression(cell) => Value::Node(cell),
+                    CommonTypeInput::SetOperand { operand, column } => projected(operand, column)
+                        .map_or(
+                            Value::Output {
+                                query: operand,
+                                position: column,
+                                value_type: &UNTYPED,
+                            },
+                            Value::Node,
+                        ),
+                    CommonTypeInput::ImplicitElse => continue,
+                };
+                if let Some(finding) = self.judge(
+                    Site::Within(site),
+                    value,
+                    evidence.target().name(),
+                    evidence.conversion(),
+                )? {
+                    self.record(site, finding);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Records the findings of the values `statement` stores in columns.
@@ -501,14 +519,15 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         for assignment in &assignments {
             let value = match assignment.value() {
                 AssignedValue::Expression(node) => Value::Node(node),
-                AssignedValue::Output { query, position } => projected(query, position).map_or(
-                    Value::Output {
-                        query,
-                        position,
-                        value_type: assignment.value_type(),
-                    },
-                    Value::Node,
-                ),
+                AssignedValue::Output { query, position } => projected(&query.body, position)
+                    .map_or(
+                        Value::Output {
+                            query,
+                            position,
+                            value_type: assignment.value_type(),
+                        },
+                        Value::Node,
+                    ),
             };
             let site = Site::Stored(assignment.column().0);
             let finding = match assignment.resolution() {
@@ -661,8 +680,8 @@ fn storage_name(storage: StorageClasses) -> Option<&'static str> {
 
 /// The projection item a plain `SELECT` writes for its output column at
 /// `position`, from 0, unless a wildcard comes first.
-fn projected(query: &Query, position: usize) -> Option<&Expr> {
-    let SetExpr::Select(select) = query.body.as_ref() else {
+fn projected(body: &SetExpr, position: usize) -> Option<&Expr> {
+    let SetExpr::Select(select) = body else {
         return None;
     };
     select
@@ -828,7 +847,7 @@ impl<DB: DatabaseLike, L> Visitor for Conversions<'_, '_, '_, DB, L> {
     }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<LookupError> {
-        flow(self.values(&query.body))
+        flow(self.combined(&query.body))
     }
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<LookupError> {
