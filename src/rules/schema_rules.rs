@@ -31,6 +31,7 @@ mod not_in_nullable_subquery;
 mod not_in_subquery;
 mod null_comparison;
 mod nullable_concatenation;
+mod set_call_spelling;
 pub use nullable_concatenation::NullableConcatenation;
 mod nullable_unique;
 mod owner_rights_view;
@@ -53,6 +54,7 @@ pub use not_in_null_list::NotInNullList;
 pub use not_in_nullable_subquery::NotInNullableSubquery;
 pub use not_in_subquery::NotInSubquery;
 pub use null_comparison::NullComparison;
+pub use set_call_spelling::SetCallSpelling;
 pub use table_hygiene_rules::{
     AutovacuumDisabledTable, MultiplePermissivePolicies, RegColumnType,
     RowLevelSecurityWithoutPolicies,

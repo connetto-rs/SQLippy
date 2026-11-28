@@ -174,6 +174,7 @@ rule_icons! {
     "not_in_subquery" => FaSquareMinus,
     "not_in_null_list" => FaGhost,
     "null_comparison" => FaEquals,
+    "set_call_spelling" => FaSpellCheck,
     "implicit_precedence" => FaEquals,
     "implicit_conversion" => FaArrowRightArrowLeft,
     "nil_uuid_sentinel" => FaWandMagicSparkles,

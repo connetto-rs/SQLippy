@@ -145,6 +145,7 @@ mod policy_support;
 mod row_equality_support;
 pub mod rust_keywords;
 mod script_support;
+mod set_call_support;
 mod statement_support;
 mod trigger_support;
 mod type_support;

@@ -10,7 +10,7 @@ use sql_traits::{
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
-    traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
+    traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::english_list},
 };
 
 schema_rule!(
@@ -182,14 +182,6 @@ fn spell<DB: DatabaseLike>(
         referenced.table_name(),
         column_list(foreign_key.referenced_columns(database)?),
     ))
-}
-
-/// `items` joined as an English list.
-fn english_list(items: &[String]) -> String {
-    match items {
-        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => items.concat(),
-    }
 }
 
 impl<DB: DatabaseLike> SchemaRule for ForeignKeyCycle<DB> {
