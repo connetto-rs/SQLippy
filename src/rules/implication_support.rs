@@ -1290,7 +1290,7 @@ pub(crate) fn keeps_existence(query: &Query) -> bool {
 
 /// Whether every value one expression yields is one another yields, as
 /// [`Columns::is_set_within`] tells.
-type SetWithin<'s> = dyn Fn(&Expr, &Expr) -> Result<bool, LookupError> + 's;
+pub(crate) type SetWithin<'s> = dyn Fn(&Expr, &Expr) -> Result<bool, LookupError> + 's;
 
 /// Whether the renamed `clause` finds a row only where the renamed
 /// `condition` does, both being a non-negated `EXISTS` or `IN` over stored
@@ -1398,7 +1398,7 @@ fn conjunct_implied(
 
 /// The columns of [`flattened`] conditions, each named by its one
 /// identifier, testing sets as the [`Columns`] the conditions came from.
-struct Flattened<'s>(&'s SetWithin<'s>);
+pub(crate) struct Flattened<'s>(pub(crate) &'s SetWithin<'s>);
 
 impl Columns for Flattened<'_> {
     type Tested = String;

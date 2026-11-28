@@ -34,8 +34,8 @@ use sqlparser::{
         Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
         SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance, TableObject,
         TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
-        UnaryOperator, Update, UpdateTableFromKind, Value, Values, Visit, VisitMut, Visitor,
-        VisitorMut, With, helpers::attached_token::AttachedToken, visit_expressions,
+        UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, VisitMut,
+        Visitor, VisitorMut, With, helpers::attached_token::AttachedToken, visit_expressions,
         visit_expressions_mut, visit_relations,
     },
     dialect::PostgreSqlDialect,
@@ -1779,9 +1779,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             table,
             stored: true,
         };
-        let Some(goal) = stated(&row, condition) else {
-            return Ok(false);
-        };
+        let goal = condition.clone();
         let mut sets = Vec::new();
         tested_sets(&goal, &mut sets);
         let mut read = row_columns(&goal);
@@ -1842,10 +1840,9 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             if split.iter().any(|(seen, _)| *seen == name) {
                 continue;
             }
-            let Some(column) = column_named(database, table, &name)? else {
-                continue;
-            };
-            let Some(labels) = enum_labels(database, column) else {
+            let Some((column, labels)) = column_named(database, table, &name)?
+                .and_then(|column| Some((column, enum_labels(database, column)?)))
+            else {
                 continue;
             };
             let fixed = held.iter().find_map(|conjunct| {
@@ -1926,8 +1923,8 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
     /// value wherever it is made. The tests take their values one at a time,
     /// the goal's first, and values that settle the goal or break a
     /// condition of `case` are read no further. A goal that may raise meets
-    /// nothing, nor does a goal the values leave unsettled more than
-    /// [`ENTAILED_CASES`] times.
+    /// nothing, nor does a goal beside a test that takes no value, nor one
+    /// the values leave unsettled more than [`ENTAILED_CASES`] times.
     fn entailed_by_tests(
         &self,
         table: &DB::Table,
@@ -1945,9 +1942,6 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         let mut values: Vec<Vec<Option<bool>>> = Vec::with_capacity(tests.len());
         for (index, test) in tests.iter().enumerate() {
             let truth = self.test_truth(table, test, base)?;
-            if index < in_goal && truth.raising != Raising::Never {
-                return Ok(false);
-            }
             let outcomes = truth.outcomes;
             let taken: Vec<Option<bool>> = [
                 (outcomes.truth, Some(true)),
@@ -1957,7 +1951,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             .into_iter()
             .filter_map(|(may, value)| may.then_some(value))
             .collect();
-            if taken.is_empty() {
+            if (index < in_goal && truth.raising != Raising::Never) || taken.is_empty() {
                 return Ok(false);
             }
             values.push(taken);
@@ -2005,9 +1999,6 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             }
             if !read {
                 unsettled += 1;
-                if unsettled > ENTAILED_CASES {
-                    return Ok(false);
-                }
                 let mut assumptions = base.to_vec();
                 assumptions.extend(held.iter().map(|expression| Assumption::Expression {
                     expression,
@@ -2019,7 +2010,10 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                     IdentifierCase::AsWritten,
                     &assumptions,
                 )?;
-                if truth.raising != Raising::Never || truth.outcomes.falsity || truth.outcomes.null
+                if unsettled > ENTAILED_CASES
+                    || truth.raising != Raising::Never
+                    || truth.outcomes.falsity
+                    || truth.outcomes.null
                 {
                     return Ok(false);
                 }
@@ -3546,6 +3540,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             key,
             kept,
             bound,
+            parent,
         }) = walked_key(database, walk, table, tested)?
         else {
             return Ok(None);
@@ -3585,7 +3580,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     paired_condition::<DB>(condition, &carried)
                         .map(|condition| Expr::Nested(Box::new(condition)))
                 }));
-                for invariant in self.walk_invariants(walked, key, walk, filter, &part)? {
+                for invariant in self.walk_invariants(walked, &parent, filter, &part)? {
                     alternative.extend(
                         paired_condition::<DB>(&invariant, &paired)
                             .map(|condition| Expr::Nested(Box::new(condition))),
@@ -3597,79 +3592,46 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         Ok(Some(alternatives))
     }
 
-    /// The conditions every row `walk` reaches from a row of `table` meeting
+    /// The conditions every row a walk reaches from a row of `table` meeting
     /// `part` meets, stated of its columns by their stored names, when the
-    /// walk steps over rows of `table` itself to their `key` and a foreign
-    /// key binds the column each step starts from onto `key`. Each is a
-    /// conjunct of an arm of a `SELECT` policy of `table` for a caller that
-    /// the rows meeting `part` meet and that each step keeps, as
-    /// [`Body::entails`] reads them: a row meeting `filter`, the conditions
-    /// of a step, whose parent, the row the key binds it to, meets every
-    /// condition kept, meets it too. Conditions naming a column the key
-    /// does not pair are not read. The rows reached then meet each, by
-    /// induction over the steps.
+    /// walk steps over rows of `table` itself, each column of the row a step
+    /// starts from paired in `parent` with the column of the row it reaches
+    /// holding the same value. Each is a conjunct of an arm of a policy of
+    /// `table` that the rows meeting `part` meet and that each step keeps,
+    /// as [`Body::entails`] reads them: a row meeting `filter`, the
+    /// conditions of a step, whose parent, the row the step starts from,
+    /// meets every condition kept, meets it too. Conditions naming a column
+    /// `parent` does not pair are not read. The rows reached then meet each,
+    /// by induction over the steps.
     fn walk_invariants(
         &self,
         table: &'a DB::Table,
-        key: &'a DB::Column,
-        walk: &Walk<'a, DB>,
+        parent: &[(&'a DB::Column, &'a DB::Column)],
         filter: &[Expr],
         part: &[Expr],
     ) -> Result<Vec<Expr>, LookupError> {
-        let confinement = self.body.confinement;
-        let database = confinement.database;
-        if !ptr::eq(walk.edge, table) || walk.to != key {
-            return Ok(Vec::new());
-        }
-        let mut parent: Vec<(&DB::Column, &DB::Column)> = Vec::new();
-        for foreign_key in table.foreign_keys(database)? {
-            if !ptr::eq(foreign_key.referenced_table(database)?, table) {
-                continue;
-            }
-            let pairs = key_pairs(database, foreign_key)?;
-            if !pairs
-                .iter()
-                .any(|&(host, referenced)| host == walk.from && referenced == key)
-                || !binds(database, foreign_key, walk.from)?
-            {
-                continue;
-            }
-            for (host, referenced) in pairs {
-                if !parent.iter().any(|&(held, _)| held == referenced) {
-                    parent.push((referenced, host));
-                }
-            }
-        }
         if parent.is_empty() {
             return Ok(Vec::new());
         }
+        let database = self.body.confinement.database;
         let row = RowOf {
             body: &self.body,
             table,
             stored: true,
         };
         let mut candidates: Vec<Expr> = Vec::new();
-        for caller in &confinement.callers {
-            let security = match table.row_security(RowStatement::Select, acting(*caller), database)
+        for policy in table.policies(database)? {
+            let using = policy.using_clause(database)?;
+            for arm in using
+                .iter()
+                .flat_map(|using| disjuncts(unnested(using.expression())))
             {
-                Ok(security) => security,
-                Err(RowSecurityError::Lookup(error)) => return Err(error),
-                Err(_) => continue,
-            };
-            let Some(gates) = security.gates() else {
-                continue;
-            };
-            for gate in gates {
-                for term in gate.restrictive().iter().chain(gate.permissive()) {
-                    for arm in disjuncts(unnested(term.expression().expression())) {
-                        for conjunct in conjuncts(arm) {
-                            if let Some(candidate) = stated(&row, conjunct)
-                                && !candidates.contains(&candidate)
-                                && paired_condition::<DB>(&candidate, &parent).is_some()
-                            {
-                                candidates.push(candidate);
-                            }
-                        }
+                for conjunct in conjuncts(arm) {
+                    if let Some(candidate) = stated(&row, conjunct)
+                        && !candidates.contains(&candidate)
+                        && paired_condition::<DB>(&candidate, parent).is_some()
+                    {
+                        candidates.push(candidate);
                     }
                 }
             }
@@ -3684,7 +3646,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             let mut stepped = filter.to_vec();
             stepped.extend(
                 kept.iter()
-                    .filter_map(|condition| paired_condition::<DB>(condition, &parent)),
+                    .filter_map(|condition| paired_condition::<DB>(condition, parent)),
             );
             let before = kept.len();
             let mut held = Vec::with_capacity(before);
@@ -6034,18 +5996,21 @@ fn settled(expression: &Expr, taken: &[(&Expr, Option<bool>)]) -> Expr {
 )]
 fn truth_value(expression: &Expr) -> Option<Option<bool>> {
     match expression {
-        Expr::Value(value) => match &value.value {
-            Value::Boolean(held) => Some(Some(*held)),
-            Value::Null => Some(None),
-            _ => None,
-        },
+        Expr::Value(ValueWithSpan {
+            value: Value::Boolean(held),
+            ..
+        }) => Some(Some(*held)),
+        Expr::Value(ValueWithSpan {
+            value: Value::Null, ..
+        }) => Some(None),
         _ => None,
     }
 }
 
 /// Pushes onto `sets` each test of a row against a set `expression` makes
-/// outside any `NOT`, through `AND` and `OR`.
-fn tested_sets<'e>(expression: &'e Expr, sets: &mut Vec<&'e Expr>) {
+/// outside any `NOT`, through `AND` and `OR`, with the row and the set as
+/// [`membership`] reads them.
+fn tested_sets<'e>(expression: &'e Expr, sets: &mut Vec<TestedSet<'e>>) {
     match unnested(expression) {
         Expr::BinaryOp {
             left,
@@ -6055,17 +6020,24 @@ fn tested_sets<'e>(expression: &'e Expr, sets: &mut Vec<&'e Expr>) {
             tested_sets(left, sets);
             tested_sets(right, sets);
         }
-        tested if membership(tested).is_some() => sets.push(tested),
-        _ => {}
+        tested => sets.extend(membership(tested).map(|(row, members)| (tested, row, members))),
     }
 }
+
+/// A test of a row against a set, the row it tests and the set's members,
+/// as [`tested_sets`] finds them.
+type TestedSet<'e> = (&'e Expr, &'e [Expr], Cow<'e, Expr>);
 
 /// `expression` with each test of a row against a set it makes outside any
 /// `NOT`, through `AND` and `OR`, written against the set of one of `sets`
 /// testing a row as wide, of the same form, that holds every value its own
 /// set yields. The rows meeting `expression` then meet what it is written
 /// as.
-fn widened<C: Columns>(columns: &C, expression: Expr, sets: &[&Expr]) -> Result<Expr, LookupError> {
+fn widened<C: Columns>(
+    columns: &C,
+    expression: Expr,
+    sets: &[TestedSet<'_>],
+) -> Result<Expr, LookupError> {
     Ok(match expression {
         Expr::Nested(inner) => Expr::Nested(Box::new(widened(columns, *inner, sets)?)),
         Expr::BinaryOp {
@@ -6081,13 +6053,10 @@ fn widened<C: Columns>(columns: &C, expression: Expr, sets: &[&Expr]) -> Result<
             let Some((row, members)) = membership(&tested) else {
                 return Ok(tested);
             };
-            for set in sets {
-                let Some((wider_row, wider)) = membership(set) else {
-                    continue;
-                };
+            for (set, wider_row, wider) in sets {
                 if row.len() != wider_row.len()
-                    || members == wider
-                    || !is_within(columns, &members, &wider)?
+                    || members == *wider
+                    || !is_within(columns, &members, wider)?
                 {
                     continue;
                 }
@@ -6150,23 +6119,25 @@ fn fixed_in<'e>(condition: &'e Expr, fixed: &[(Cow<'_, str>, &Expr)]) -> Cow<'e,
     }
 }
 
-/// The columns of `table` besides `key` that each step of `walk` keeps, or
-/// `None` unless a key of the edge table binds the column each step starts
-/// from onto `key`, so that each value a step starts from is the `key` of
-/// a row of `table`. A step keeps a column when keys binding the column it
-/// starts from and the column it reaches onto `key` both hold one column
-/// of the edge equal to it. A step reaching `key` of `table` itself reaches
-/// the edge row, which holds each of its columns.
+/// What each step of `walk` keeps of a row of `table`, or `None` unless a
+/// key of the edge table binds the column each step starts from onto `key`,
+/// so that each value a step starts from is the `key` of a row of `table`.
+/// A step keeps a column when keys binding the column it starts from and
+/// the column it reaches onto `key` both hold one column of the edge equal
+/// to it. A step reaching `key` of `table` itself reaches the edge row,
+/// which holds each of its columns.
 fn kept_columns<'a, DB: DatabaseLike>(
     database: &'a DB,
     walk: &Walk<'a, DB>,
     table: &DB::Table,
     key: &DB::Column,
-) -> Result<Option<Vec<&'a DB::Column>>, LookupError> {
+) -> Result<Option<KeptColumns<'a, DB>>, LookupError> {
     let mut started = false;
     let mut starts = Vec::new();
     let mut reaches = Vec::new();
-    if ptr::eq(walk.edge, table) && walk.to == key {
+    let mut parent = Vec::new();
+    let over_table = ptr::eq(walk.edge, table) && walk.to == key;
+    if over_table {
         reaches.extend(walk.edge.columns(database)?.map(|column| (column, column)));
     }
     for foreign_key in walk.edge.foreign_keys(database)? {
@@ -6182,16 +6153,29 @@ fn kept_columns<'a, DB: DatabaseLike>(
             {
                 started |= end == walk.from;
                 held.extend(pairs.iter().copied().filter(|&(host, _)| host != end));
+                if over_table && end == walk.from {
+                    parent.extend(pairs.iter().map(|&(host, referenced)| (referenced, host)));
+                }
             }
         }
     }
-    let mut kept = Vec::new();
+    let mut columns = Vec::new();
     for pair @ (_, column) in reaches {
-        if starts.contains(&pair) && !kept.contains(&column) {
-            kept.push(column);
+        if starts.contains(&pair) && !columns.contains(&column) {
+            columns.push(column);
         }
     }
-    Ok(started.then_some(kept))
+    Ok(started.then_some(KeptColumns { columns, parent }))
+}
+
+/// What each step of a walk keeps of a row, as [`kept_columns`] finds it.
+struct KeptColumns<'a, DB: DatabaseLike> {
+    /// The columns of the row besides its key that each step keeps.
+    columns: Vec<&'a DB::Column>,
+    /// Where the walk steps over rows of the table itself to their key,
+    /// each column of the row a step starts from paired with the column of
+    /// the row it reaches holding the same value, empty otherwise.
+    parent: Vec<(&'a DB::Column, &'a DB::Column)>,
 }
 
 /// `condition`, stated of the columns of one row, stated of another row
@@ -6205,17 +6189,15 @@ fn paired_condition<DB: DatabaseLike>(
     let mut written = condition.clone();
     let mut unpaired = false;
     let _ = visit_expressions_mut(&mut written, |node| {
-        let row = match node {
-            Expr::Identifier(_) => None,
+        let (row, column) = match &*node {
+            Expr::Identifier(column) => (None, column),
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [row, _] if row.value == "0" => Some(row.clone()),
+                [row, column] if row.value == "0" => (Some(row.clone()), column),
                 _ => return ControlFlow::<()>::Continue(()),
             },
             _ => return ControlFlow::Continue(()),
         };
-        let Some(name) = stored_name(node).map(Cow::into_owned) else {
-            return ControlFlow::Continue(());
-        };
+        let name = normalize_identifier(&column.value, column.quote_style.is_some()).into_owned();
         match pairs
             .iter()
             .find(|(from, _)| from.stored_column_name() == name.as_str())
@@ -6252,11 +6234,16 @@ fn walked_key<'a, DB: DatabaseLike>(
         return Ok(Some(KeptRow {
             table,
             key: tested,
-            kept: kept.into_iter().map(|column| (column, column)).collect(),
+            kept: kept
+                .columns
+                .into_iter()
+                .map(|column| (column, column))
+                .collect(),
             bound: table
                 .columns(database)?
                 .map(|column| (column, column))
                 .collect(),
+            parent: kept.parent,
         }));
     }
     for foreign_key in table.foreign_keys(database)? {
@@ -6279,9 +6266,10 @@ fn walked_key<'a, DB: DatabaseLike>(
             kept: pairs
                 .iter()
                 .copied()
-                .filter(|&(host, column)| host != tested && kept.contains(&column))
+                .filter(|&(host, column)| host != tested && kept.columns.contains(&column))
                 .collect(),
             bound: pairs,
+            parent: kept.parent,
         }));
     }
     Ok(None)
@@ -6301,6 +6289,8 @@ struct KeptRow<'a, DB: DatabaseLike> {
     /// Each column of the tested row paired with the column of the walked
     /// row holding the same value.
     bound: Vec<(&'a DB::Column, &'a DB::Column)>,
+    /// The pairs [`KeptColumns::parent`] holds for `table`.
+    parent: Vec<(&'a DB::Column, &'a DB::Column)>,
 }
 
 /// `tested IN (…)`, testing the column `tested` of a row against the values
@@ -8556,13 +8546,18 @@ fn alias_name(relation: &TableFactor) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use sql_traits::errors::LookupError;
     use sqlparser::{
         ast::{BinaryOperator, Expr, Query},
         dialect::PostgreSqlDialect,
         parser::Parser,
     };
 
-    use super::{stepped, walked_test, written_conjunction};
+    use super::{
+        reads_row_in_subquery, row_columns, stepped, tested_sets, walked_test, widened,
+        written_conjunction,
+    };
+    use crate::rules::implication_support::Flattened;
 
     /// `sql`, one PostgreSQL query, parsed.
     fn query(sql: &str) -> Query {
@@ -8721,8 +8716,71 @@ mod tests {
             ),
             (built("a AND b", BinaryOperator::Or, "c"), "(a AND b OR c)"),
             (built("a AND b", BinaryOperator::Eq, "c"), "((a AND b) = c)"),
+            (
+                Expr::IsNull(Box::new(built("a", BinaryOperator::Eq, "b"))),
+                "((a = b) IS NULL)",
+            ),
+            (Expr::IsNull(Box::new(expression("a"))), "(a IS NULL)"),
         ] {
             assert_eq!(written_conjunction(&[condition]), text);
+        }
+    }
+
+    #[test]
+    fn the_tested_row_is_read_bare_or_through_its_name_inside_subqueries() {
+        let reading = expression(
+            "kind = 'folder' AND EXISTS (SELECT 1 FROM public.grants AS \"1.0\" \
+             WHERE \"1.0\".\"resource_id\" = \"0\".\"id\")",
+        );
+        assert_eq!(row_columns(&reading), ["kind", "id"]);
+        assert!(reads_row_in_subquery(&reading));
+        let apart = expression(
+            "kind = 'folder' AND EXISTS (SELECT 1 FROM public.grants AS \"1.0\" \
+             WHERE \"1.0\".\"role\" = 'admin')",
+        );
+        assert_eq!(row_columns(&apart), ["kind"]);
+        assert!(!reads_row_in_subquery(&apart));
+    }
+
+    /// `hypothesis` widened to the sets `goal` tests rows against, each set
+    /// yielding `narrow()` within each set yielding `wide()`.
+    fn widened_to(hypothesis: &str, goal: &str) -> Expr {
+        let goal = expression(goal);
+        let mut sets = Vec::new();
+        tested_sets(&goal, &mut sets);
+        let within = |narrower: &Expr, wider: &Expr| -> Result<bool, LookupError> {
+            Ok(narrower.to_string().contains("narrow()") && wider.to_string().contains("wide()"))
+        };
+        widened(&Flattened(&within), expression(hypothesis), &sets).expect("sets are compared")
+    }
+
+    #[test]
+    fn a_test_against_a_set_within_the_goals_is_written_against_the_goals_set() {
+        for (hypothesis, goal) in [
+            ("x IN (SELECT narrow())", "x IN (SELECT wide()) OR y"),
+            (
+                "x = ANY (ARRAY(SELECT narrow())) AND y",
+                "y AND x = ANY (ARRAY(SELECT wide()))",
+            ),
+        ] {
+            assert_eq!(
+                widened_to(hypothesis, goal),
+                expression(&hypothesis.replace("narrow()", "wide()")),
+                "{hypothesis}"
+            );
+        }
+        for (hypothesis, goal) in [
+            ("x IN (SELECT narrow())", "x = ANY (ARRAY(SELECT wide()))"),
+            ("x = ANY (ARRAY(SELECT narrow()))", "x IN (SELECT wide())"),
+            ("x IN (SELECT narrow())", "x IN (SELECT narrow())"),
+            ("x IN (SELECT wide())", "x IN (SELECT narrow())"),
+            ("NOT x IN (SELECT narrow())", "x IN (SELECT wide())"),
+        ] {
+            assert_eq!(
+                widened_to(hypothesis, goal),
+                expression(hypothesis),
+                "{hypothesis}"
+            );
         }
     }
 }
