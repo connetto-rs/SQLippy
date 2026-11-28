@@ -57,7 +57,7 @@ use crate::{
         RustKeywordForeignKeyName, RustKeywordTableName, ScaledNumeric,
         SecurityBarrierMissingOnFilteringView, SecurityDefinerFunctionExposed,
         SelfAssertedClaimPolicy, SelfComparison, SelfGrantingWrite, SensitiveColumnsExposed,
-        SerialColumn, SessionTimeZoneDependence, SetCallSpelling,
+        SerialColumn, SessionTimeZoneDependence, SetCallAsExists, SetCallSpelling,
         SettableMembershipInBypassingRole, SettingCastThroughModifier,
         SimpleCaseUnderUnsafeSearchPath, SingularTableName, SnapshotBeforeLock,
         SubjectSettableAttribute, SuperkeyPrimaryKey, SurrogatePrimaryKeyInExtension,
@@ -287,7 +287,7 @@ fn register_table_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 
 /// Registers every built-in query rule at its group's default level.
 fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let query_rules: [Box<dyn QueryRule<Database = DB>>; 41] = [
+    let query_rules: [Box<dyn QueryRule<Database = DB>>; 42] = [
         Box::new(NullableConcatenation::default()),
         Box::new(NotInNullableSubquery::default()),
         Box::new(InnerJoinNullableForeignKey::default()),
@@ -295,6 +295,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
         Box::new(NotInNullList::default()),
         Box::new(NullComparison::default()),
         Box::new(SetCallSpelling::default()),
+        Box::new(SetCallAsExists::default()),
         Box::new(ImplicitPrecedence::default()),
         Box::new(ImplicitConversion::default()),
         Box::new(NilUuidSentinel::default()),
@@ -337,7 +338,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 
 /// Registers every built-in schema rule at its group's default level.
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 87] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 88] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -370,6 +371,7 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(NotInNullList::default()),
         Box::new(NullComparison::default()),
         Box::new(SetCallSpelling::default()),
+        Box::new(SetCallAsExists::default()),
         Box::new(ImplicitPrecedence::default()),
         Box::new(ImplicitConversion::default()),
         Box::new(NilUuidSentinel::default()),
