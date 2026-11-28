@@ -109,6 +109,14 @@ pub(crate) fn signature<DB: DatabaseLike>(function: &DB::Function, database: &DB
     format!("{}({})", function.name(), arguments.join(", "))
 }
 
+/// `items` joined as an English list.
+pub(crate) fn english_list(items: &[String]) -> String {
+    match items {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.concat(),
+    }
+}
+
 /// Receives the violations of one rule and stamps them with its identity and
 /// effective level.
 pub struct Reporter<'run, DB: DatabaseLike> {
