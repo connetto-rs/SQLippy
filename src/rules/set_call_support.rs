@@ -12,7 +12,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         Expr, Function, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
-        ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+        ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -185,6 +185,21 @@ impl<'query> SetCall<'query> {
         self.columns
             .iter()
             .position(|(column, quoted)| same(name, column, *quoted))
+    }
+
+    /// Whether `expression` is a value the subquery reads from outside the
+    /// call, a reference to a column of an enclosing query or a non-`NULL`
+    /// literal, under casts and parentheses.
+    pub(crate) fn reads_outside(&self, expression: &Expr) -> bool {
+        match unnested(expression) {
+            Expr::Cast { expr, .. } => self.reads_outside(expr),
+            Expr::Value(literal) => !matches!(literal.value, Value::Null),
+            Expr::Identifier(name) => self.column(expression).is_none() && !self.is_exposed(name),
+            Expr::CompoundIdentifier(parts) => !parts
+                .first()
+                .is_some_and(|qualifier| self.is_exposed(qualifier)),
+            _ => false,
+        }
     }
 
     /// The standard form testing the row `row` against the call.

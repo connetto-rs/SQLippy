@@ -118,6 +118,7 @@ mod self_asserted_claims;
 mod self_granting_writes;
 mod sensitive_columns;
 mod set_call_spellings;
+mod set_calls_as_exists;
 mod setting_casts_through_modifiers;
 mod snapshots_before_locks;
 mod statement_bindings;
