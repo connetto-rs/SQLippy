@@ -1814,14 +1814,6 @@ fn a_key_column_a_definer_helper_draws_from_a_readable_set_is_clean() {
             paired,
             vec!["grants.grants_resource"],
         ),
-        // The key column pairs with the role, which no set confines.
-        (
-            definer,
-            "",
-            writer,
-            "(role, resource_id) IN (SELECT share.resource_id, share.role FROM sharable() share)",
-            vec!["grants.grants_resource"],
-        ),
         (
             definer,
             "",
@@ -1854,6 +1846,27 @@ fn a_key_column_a_definer_helper_draws_from_a_readable_set_is_clean() {
             "{readable} {header} {body} under {check}"
         );
     }
+}
+
+/// The key column paired with the role, which no set confines, leaves the
+/// key unconfined, the role numbered so the swapped comparison is well typed.
+#[test]
+fn a_key_column_paired_with_an_unconfined_column_is_reported() {
+    let deployment = Deployment::default()
+        .with_app_role("app")
+        .with_set_within("readable('writer')", "readable('reader')")
+        .unwrap();
+    let schema = sharable_schema(
+        "SECURITY DEFINER",
+        "",
+        "SELECT resource.id, 2 FROM readable('writer') resource(id)",
+        "(role, resource_id) IN (SELECT share.resource_id, share.role FROM sharable() share)",
+    )
+    .replace("role TEXT", "role INT");
+    assert_eq!(
+        objects_under(deployment, &schema),
+        ["grants.grants_resource"]
+    );
 }
 
 #[test]

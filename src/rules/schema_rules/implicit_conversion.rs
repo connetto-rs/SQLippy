@@ -192,7 +192,7 @@ fn family(name: &str) -> Option<usize> {
 fn known_name<'t>(operand_type: &'t OperandType<'_>) -> Option<&'t str> {
     match operand_type {
         OperandType::Known { type_name, .. } => Some(type_name.name()),
-        OperandType::UntypedLiteral | OperandType::Unknown => None,
+        OperandType::UntypedLiteral | OperandType::Sqlite { .. } | OperandType::Unknown => None,
     }
 }
 
@@ -486,6 +486,7 @@ fn accepted<DB: DatabaseLike>(
             CoercionStep::LiteralInput { .. }
             | CoercionStep::Function(_)
             | CoercionStep::InOut(_)
+            | CoercionStep::AutomaticInOut { .. }
             | CoercionStep::DomainCheck { .. } => return false,
         }
     }

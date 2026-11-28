@@ -899,33 +899,47 @@ fn a_definer_updating_rows_the_caller_may_not_update_alike_is_reported() {
     );
 }
 
+/// The definer updates under a restrictive check whose subquery reads rows.
+fn checked_by_subquery(check: &str) -> Vec<String> {
+    written_exposed(
+        "SELECT, UPDATE",
+        &format!(
+            "{OWN_ROWS}
+             CREATE FUNCTION public.visible_flag() RETURNS BOOLEAN LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS $$ SELECT true $$;
+             CREATE POLICY checked ON resources AS RESTRICTIVE FOR UPDATE TO app
+               WITH CHECK ({check});"
+        ),
+        &[
+            writing_definer(
+                "helper_value()",
+                "UPDATE public.resources resource SET hidden = public.visible_flag()
+                 WHERE resource.owner = current_setting('app.user_id', true)",
+            ),
+            writing_definer(
+                "nested_value()",
+                "UPDATE public.resources resource SET hidden = EXISTS (SELECT 1 FROM public.resources twin
+                   WHERE twin.owner = current_setting('app.user_id', true))
+                 WHERE resource.owner = current_setting('app.user_id', true)",
+            ),
+        ]
+        .concat(),
+    )
+}
+
 #[test]
 fn a_definer_update_with_an_unproved_subquery_check_is_reported() {
     assert_eq!(
-        written_exposed(
-            "SELECT, UPDATE",
-            &format!(
-                "{OWN_ROWS}
-                 CREATE FUNCTION public.visible_flag() RETURNS BOOLEAN LANGUAGE sql STABLE
-                   SET search_path = pg_catalog, pg_temp AS $$ SELECT true $$;
-                 CREATE POLICY checked ON resources AS RESTRICTIVE FOR UPDATE TO app
-                   WITH CHECK (EXISTS (SELECT 1));"
-            ),
-            &[
-                writing_definer(
-                    "helper_value()",
-                    "UPDATE public.resources resource SET hidden = public.visible_flag()
-                     WHERE resource.owner = current_setting('app.user_id', true)",
-                ),
-                writing_definer(
-                    "nested_value()",
-                    "UPDATE public.resources resource SET hidden = EXISTS (SELECT 1 FROM public.resources twin
-                       WHERE twin.owner = current_setting('app.user_id', true))
-                     WHERE resource.owner = current_setting('app.user_id', true)",
-                ),
-            ].concat(),
-        ),
+        checked_by_subquery("EXISTS (SELECT 1 FROM public.resources twin WHERE twin.hidden)"),
         ["helper_value()", "nested_value()"]
+    );
+}
+
+#[test]
+fn a_definer_update_with_an_always_true_subquery_check_is_not_reported() {
+    assert_eq!(
+        checked_by_subquery("EXISTS (SELECT 1)"),
+        Vec::<String>::new()
     );
 }
 
