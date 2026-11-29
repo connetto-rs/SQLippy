@@ -114,6 +114,26 @@ fn comparisons_of_computed_values_are_suspicious() {
             "SELECT s.id FROM (SELECT id, avg(d) AS a FROM m GROUP BY id) AS s WHERE a = 2.5",
             "`a = 2.5`, which compares the computed floating-point value `a` by exact equality",
         ),
+        (
+            "SELECT id FROM m WHERE 0 = d - 1",
+            "`0 = d - 1`, which compares the computed floating-point value `d - 1` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE CASE WHEN i > 0 THEN d * 3 ELSE d END = 0.3",
+            "`CASE WHEN i > 0 THEN d * 3 ELSE d END = 0.3`, which compares the computed floating-point value `CASE WHEN i > 0 THEN d * 3 ELSE d END` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE (SELECT avg(d) FROM m) = 0.3",
+            "`(SELECT avg(d) FROM m) = 0.3`, which compares the computed floating-point value `(SELECT avg(d) FROM m)` by exact equality",
+        ),
+        (
+            "SELECT d * 3 = 0.3 FROM m WHERE d * 3 = 0.3",
+            "`d * 3 = 0.3`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE (d * 3 = 0.3)",
+            "`d * 3 = 0.3`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
     ]);
 }
 
@@ -168,6 +188,30 @@ fn clauses_over_computed_values_are_suspicious() {
             "SELECT d FROM m EXCEPT (SELECT d FROM m UNION ALL SELECT d / 3 FROM m)",
             "output 1 of `SELECT d FROM m EXCEPT (SELECT d FROM m UNION ALL SELECT d / 3 FROM m)`, which matches rows by exact equality of the computed floating-point value `d / 3`",
         ),
+        (
+            "SELECT d * 3 FROM m UNION VALUES (0.5::FLOAT8)",
+            "output 1 of `SELECT d * 3 FROM m UNION VALUES (0.5::FLOAT8)`, which matches rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT rank() OVER (w) FROM m WINDOW w AS (ORDER BY d * 3)",
+            "`rank() OVER (w)`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT rank() OVER b FROM m WINDOW a AS (PARTITION BY i), b AS (ORDER BY d * 3)",
+            "`rank() OVER b`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT sum(i) OVER w FROM m WINDOW w AS (PARTITION BY d * 3)",
+            "`PARTITION BY d * 3`, which partitions rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT rank() OVER w, (SELECT count(*) FROM m) FROM m WINDOW w AS (ORDER BY d * 3)",
+            "`rank() OVER w`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT rank() OVER b FROM m WINDOW a AS (ORDER BY d * 3), b AS (a)",
+            "`rank() OVER b`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
+        ),
     ]);
 }
 
@@ -214,6 +258,26 @@ fn equalities_on_stored_values_are_pedantic() {
             "SELECT d FROM m INTERSECT ALL SELECT d FROM m",
             "output 1 of `SELECT d FROM m INTERSECT ALL SELECT d FROM m`, which matches rows by exact equality of the floating-point value `d`",
         ),
+        (
+            "SELECT id FROM m WHERE i = d",
+            "`i = d`, which compares the floating-point value `d` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE CASE WHEN i > 0 THEN d ELSE 0.5 END = 0.3",
+            "`CASE WHEN i > 0 THEN d ELSE 0.5 END = 0.3`, which compares the floating-point value `CASE WHEN i > 0 THEN d ELSE 0.5 END` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE (SELECT max(d) FROM m) = 0.3",
+            "`(SELECT max(d) FROM m) = 0.3`, which compares the floating-point value `(SELECT max(d) FROM m)` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE (SELECT d FROM m UNION ALL SELECT r FROM m LIMIT 1) = 0.3",
+            "`(SELECT d FROM m UNION ALL SELECT r FROM m LIMIT 1) = 0.3`, which compares the floating-point value `(SELECT d FROM m UNION ALL SELECT r FROM m LIMIT 1)` by exact equality",
+        ),
+        (
+            "SELECT i, d FROM m UNION SELECT 1, 0.5",
+            "output 2 of `SELECT i, d FROM m UNION SELECT 1, 0.5`, which matches rows by exact equality of the floating-point value `d`",
+        ),
     ] {
         assert_eq!(
             statement_messages(&stored(), sql),
@@ -243,6 +307,9 @@ fn exact_comparisons_and_other_types_pass() {
         "SELECT id FROM m WHERE d BETWEEN 0.1 AND 0.3",
         "SELECT d FROM m UNION ALL SELECT d * 3 FROM m",
         "SELECT d FROM m ORDER BY d * 3",
+        "SELECT rank() OVER w FROM m WINDOW w AS (PARTITION BY i)",
+        "SELECT rank() OVER w FROM m WINDOW v AS (ORDER BY d * 3)",
+        "SELECT rank() OVER a FROM m WINDOW a AS (b), b AS (a)",
         "SELECT row_number() OVER (ORDER BY d * 3) FROM m",
         "SELECT avg(i) = 2.5 FROM m",
         "SELECT DISTINCT id, n FROM m",
@@ -327,6 +394,10 @@ fn sqlite_equalities_are_split_by_computed_values() {
             "SELECT id FROM m GROUP BY id HAVING total(i) = 0.5",
             "`total(i) = 0.5`, which compares the computed floating-point value `total(i)` by exact equality",
         ),
+        (
+            "SELECT id FROM m WHERE i = d * 3",
+            "`i = d * 3`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
     ] {
         assert_eq!(
             sqlite_messages(&computed(), sql),
@@ -347,6 +418,10 @@ fn sqlite_equalities_are_split_by_computed_values() {
         (
             "SELECT DISTINCT d FROM m",
             "`DISTINCT` over `d`, which removes duplicate rows by exact equality of the floating-point value `d`",
+        ),
+        (
+            "SELECT id FROM m WHERE i = d",
+            "`i = d`, which compares the floating-point value `d` by exact equality",
         ),
     ] {
         assert_eq!(
@@ -375,5 +450,21 @@ fn sqlite_equalities_are_split_by_computed_values() {
             Vec::<String>::new(),
             "{sql}"
         );
+    }
+}
+
+#[test]
+fn a_lookup_error_is_reported_and_stops_the_statement() {
+    for rule in [computed(), stored()] {
+        for sql in [
+            "SELECT 1 FROM m, m AS n WHERE d * 3 = 0.3",
+            "SELECT count(*) FROM m, m AS n GROUP BY d",
+        ] {
+            let diagnostics = rule.statement_diagnostics(&parse(SCHEMA), &statement(sql));
+            assert!(
+                matches!(diagnostics.as_slice(), [Error::Lookup(_)]),
+                "{sql}: {diagnostics:?}"
+            );
+        }
     }
 }
