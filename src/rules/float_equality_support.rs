@@ -320,7 +320,7 @@ fn window_ordering<'s>(select: &'s Select, name: &str) -> &'s [OrderByExpr] {
 
 /// Whether the set operation `op` with `quantifier` compares rows for
 /// equality, as every one but `UNION ALL` does.
-fn compares_rows(op: SetOperator, quantifier: SetQuantifier) -> bool {
+pub(crate) fn compares_rows(op: SetOperator, quantifier: SetQuantifier) -> bool {
     !matches!(
         (op, quantifier),
         (

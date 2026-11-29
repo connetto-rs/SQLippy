@@ -7,15 +7,14 @@ use sql_traits::{
     traits::{ColumnLike, DataTypeLike, DatabaseLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Statement, TimezoneInfo, Value, ValueWithSpan,
+    BinaryOperator, DataType, Expr, Function, Statement, TimezoneInfo, Value, ValueWithSpan,
 };
 
 use crate::{
-    engine::Engine,
     error::Interruption,
-    lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
+        clock_support::called,
         policy_support::unnested,
         statement_support::{Finding, check_select_expressions, report},
     },
@@ -29,7 +28,6 @@ enum Kind {
     Timestamp,
     TimestampTz,
     Time,
-    Date,
     Other,
 }
 
@@ -41,7 +39,6 @@ impl Kind {
             "timestamp" | "timestamp without time zone" => Self::Timestamp,
             "timestamptz" | "timestamp with time zone" => Self::TimestampTz,
             "time" | "time without time zone" | "timetz" | "time with time zone" => Self::Time,
-            "date" => Self::Date,
             _ => Self::Other,
         }
     }
@@ -61,7 +58,6 @@ impl Kind {
             }
             DataType::Timestamp(..) => Self::Timestamp,
             DataType::Time(..) => Self::Time,
-            DataType::Date => Self::Date,
             _ => Self::Other,
         }
     }
@@ -80,16 +76,6 @@ impl Kind {
             _ => Self::Other,
         }
     }
-}
-
-/// The lowercase name a call names, without its schema.
-fn called(function: &Function) -> Option<String> {
-    function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.to_ascii_lowercase())
 }
 
 /// The family of `expression`, resolved in `scope`.
@@ -124,19 +110,6 @@ fn kind<DB: DatabaseLike>(
         Expr::Function(function) => Kind::clock(function),
         _ => Kind::Other,
     })
-}
-
-/// The second argument of a call that passes exactly two positional ones.
-fn second_of_two(function: &Function) -> Option<&Expr> {
-    if let FunctionArguments::List(list) = &function.args
-        && let [
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(_)),
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(second)),
-        ] = list.args.as_slice()
-    {
-        return Some(second);
-    }
-    None
 }
 
 /// Reports every finding `find` returns for the expressions of `statement`.
@@ -227,120 +200,6 @@ impl<DB: DatabaseLike> QueryRule for TimestampBetween<DB> {
                 Ok(Some(format!(
                     "`{expression}` uses BETWEEN on a {name} value, which includes both ends."
                 )))
-            },
-        )
-    }
-}
-
-rule_definition!(
-    /// Struct defining a rule that reports a time result that depends on the
-    /// session's `TimeZone` setting.
-    ///
-    /// The rule reports a `timestamptz` cast to `date` or `time`, the
-    /// two-argument `date_trunc` over a `timestamptz`, and a comparison of a
-    /// `timestamp` with a `timestamptz`, such as `timestamp_col < now()`.
-    /// Measured on PostgreSQL 17.11 and 18.6, an event at `2026-01-01
-    /// 23:30+00` gave Jan 1 and 23:30 under UTC and Jan 2 and 08:30 under
-    /// Tokyo for `::date`, `::time` and `date_trunc('day', …)`, and
-    /// `TIMESTAMP '2026-01-02 05:00' < TIMESTAMPTZ '2026-01-02 00:00+00'`
-    /// flipped between the two zones. `AT TIME ZONE` and the three-argument
-    /// `date_trunc` gave the same answer under both and are not reported.
-    /// The rule does not run on SQLite, which has no session time zone.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use sqlippy::prelude::*;
-    /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    ///
-    /// let constrainer: GenericConstrainer<ParserDB> = SessionTimeZoneDependence::default().into();
-    /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
-    /// let check = |sql: &str| {
-    ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
-    ///     constrainer.validate_statement(&database, statement)
-    /// };
-    /// assert!(check("SELECT at::date FROM t").is_err());
-    /// assert!(check("SELECT (at AT TIME ZONE 'UTC')::date FROM t").is_ok());
-    /// ```
-    SessionTimeZoneDependence,
-    register_query_rule,
-    LintGroup::Suspicious,
-    "PostgreSQL converts between timestamp with and without time zone in the session's TimeZone, so the result changes with that setting.",
-    Some("https://www.postgresql.org/docs/current/datatype-datetime.html"),
-    RuleExample {
-        bad: "CREATE TABLE events (occurred_at TIMESTAMPTZ);\n\
-SELECT occurred_at::date FROM events;",
-        good: "CREATE TABLE events (occurred_at TIMESTAMPTZ);\n\
-SELECT (occurred_at AT TIME ZONE 'UTC')::date FROM events;",
-    },
-    Basis::Declared,
-    &[Engine::PostgreSql]
-);
-
-impl<DB: DatabaseLike> QueryRule for SessionTimeZoneDependence<DB> {
-    type Database = DB;
-
-    fn check_statement(
-        &self,
-        database: &Self::Database,
-        statement: &Statement,
-        reporter: &mut Reporter<'_, Self::Database>,
-    ) -> Result<(), Interruption> {
-        report_findings(
-            database,
-            statement,
-            reporter,
-            "Name the zone with AT TIME ZONE or the three-argument date_trunc, or compare values of the same type.",
-            |scope, expression| {
-                Ok(match expression {
-                    Expr::Cast {
-                        expr, data_type, ..
-                    } => {
-                        let target = match Kind::written(data_type) {
-                            Kind::Date => "date",
-                            Kind::Time => "time",
-                            _ => return Ok(None),
-                        };
-                        (kind(database, scope, expr)? == Kind::TimestampTz).then(|| {
-                            format!(
-                                "`{expression}` turns a timestamp with time zone into a {target} in the session's TimeZone."
-                            )
-                        })
-                    }
-                    Expr::Function(function)
-                        if called(function).as_deref() == Some("date_trunc")
-                            && let Some(truncated) = second_of_two(function)
-                            && kind(database, scope, truncated)? == Kind::TimestampTz =>
-                    {
-                        Some(format!(
-                            "`{expression}` truncates a timestamp with time zone in the session's TimeZone."
-                        ))
-                    }
-                    // Expression evaluator: a timestamp with time zone
-                    // compared with a literal that names no zone waits on
-                    // the evaluator, which types the literal.
-                    Expr::BinaryOp { left, op, right }
-                        if matches!(
-                            op,
-                            BinaryOperator::Lt
-                                | BinaryOperator::LtEq
-                                | BinaryOperator::Gt
-                                | BinaryOperator::GtEq
-                                | BinaryOperator::Eq
-                                | BinaryOperator::NotEq
-                        ) && matches!(
-                            (kind(database, scope, left)?, kind(database, scope, right)?),
-                            (Kind::Timestamp, Kind::TimestampTz)
-                                | (Kind::TimestampTz, Kind::Timestamp)
-                        ) =>
-                    {
-                        Some(format!(
-                            "`{expression}` compares a timestamp without time zone with a timestamp with time zone, which PostgreSQL converts in the session's TimeZone."
-                        ))
-                    }
-                    _ => None,
-                })
             },
         )
     }

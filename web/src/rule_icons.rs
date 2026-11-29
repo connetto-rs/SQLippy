@@ -147,6 +147,8 @@ rule_icons! {
     "time_dependent_check" => FaCalendarXmark,
     "time_with_time_zone" => FaEarthAmericas,
     "timestamp_between" => FaArrowsLeftRightToLine,
+    "timestamp_date_equality" => FaCalendarDays,
+    "current_time_equality" => FaClockRotateLeft,
     "timestamp_without_time_zone" => FaClock,
     "truncate_granted_to_app_role" => FaEraser,
     "truncated_identifier" => FaScissors,

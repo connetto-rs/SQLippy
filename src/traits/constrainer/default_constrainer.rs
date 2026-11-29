@@ -15,8 +15,8 @@ use crate::{
         ClientWrittenScaledNumeric, ClosedSetAsText, ComputedFloatEquality,
         ConditionalCreationWithoutTrustedSchema, ContradictoryChecks, CopiedColumnThroughSuperkey,
         CorrelatedPolicySubquery, CredentialFreeWrite, CredentialPatternPolicy,
-        CredentialSettingWrite, CrossTenantCap, CteShadowsRelation, DeadBranch,
-        DeadPermissivePolicy, DecidedBranch, DeferredCheckDeletedRow,
+        CredentialSettingWrite, CrossTenantCap, CteShadowsRelation, CurrentTimeEquality,
+        DeadBranch, DeadPermissivePolicy, DecidedBranch, DeferredCheckDeletedRow,
         DefinerMaintainedColumnClientWritable, DefinerPathCreatableSchema,
         DefinerSchemaWithoutDefaultRevoke, DefinerTakesActingUser, DefinerTemporarySchemaNotLast,
         DefinerWithoutSearchPath, DenyListPolicy, DiscardedTypeModifier,
@@ -65,7 +65,7 @@ use crate::{
         SubjectSettableAttribute, SuperkeyPrimaryKey, SurrogatePrimaryKeyInExtension,
         TableInheritance, TableNameDispatch, TautologicalCheck, TautologicalPolicy,
         TautologicalWithCheck, TenantLocalReference, TimeDependentCheck, TimeWithTimeZone,
-        TimestampBetween, TimestampWithoutTimeZone, TriggerFilterInBody,
+        TimestampBetween, TimestampDateEquality, TimestampWithoutTimeZone, TriggerFilterInBody,
         TruncateGrantedToAnonymousRole, TruncateGrantedToAppRole, TruncatedIdentifier,
         TruncatingIntegerDivision, TypeNameCaseCollision, UnauditedAuthorityTable,
         UnboundedTextColumn, UncachedHelperQuery, UncachedPolicyCall,
@@ -289,7 +289,7 @@ fn register_table_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 
 /// Registers every built-in query rule at its group's default level.
 fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let query_rules: [Box<dyn QueryRule<Database = DB>>; 46] = [
+    let query_rules: [Box<dyn QueryRule<Database = DB>>; 48] = [
         Box::new(NullableConcatenation::default()),
         Box::new(NotInNullableSubquery::default()),
         Box::new(InnerJoinNullableForeignKey::default()),
@@ -321,6 +321,8 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
         Box::new(OuterColumnCapture::default()),
         Box::new(TimestampBetween::default()),
         Box::new(SessionTimeZoneDependence::default()),
+        Box::new(TimestampDateEquality::default()),
+        Box::new(CurrentTimeEquality::default()),
         Box::new(TruncatingIntegerDivision::default()),
         Box::new(UnorderedLimit::default()),
         Box::new(UnorderedDistinctOn::default()),
@@ -344,7 +346,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 
 /// Registers every built-in schema rule at its group's default level.
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 92] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 95] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -384,6 +386,9 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(FuzzyGeometricEquality::default()),
         Box::new(ComputedFloatEquality::default()),
         Box::new(FloatEquality::default()),
+        Box::new(SessionTimeZoneDependence::default()),
+        Box::new(TimestampDateEquality::default()),
+        Box::new(CurrentTimeEquality::default()),
         Box::new(NilUuidSentinel::default()),
         Box::new(UnusedCte::default()),
         Box::new(CteShadowsRelation::default()),
