@@ -479,6 +479,10 @@ fn sqlite_equalities_are_split_by_computed_values() {
             "SELECT id FROM m WHERE i = d * 3",
             "`i = d * 3`, which compares the computed floating-point value `d * 3` by exact equality",
         ),
+        (
+            "SELECT 1 FROM (SELECT d * 3 AS t FROM m) AS s JOIN (SELECT d AS t FROM m) AS r USING (t)",
+            "`JOIN (SELECT d AS t FROM m) AS r USING(t)`, which joins rows by exact equality of the computed floating-point value `t`",
+        ),
     ] {
         assert_eq!(
             sqlite_messages(&computed(), sql),
@@ -504,6 +508,10 @@ fn sqlite_equalities_are_split_by_computed_values() {
             "SELECT id FROM m WHERE i = d",
             "`i = d`, which compares the floating-point value `d` by exact equality",
         ),
+        (
+            "SELECT 1 FROM m JOIN m AS o USING (d)",
+            "`JOIN m AS o USING(d)`, which joins rows by exact equality of the floating-point value `d`",
+        ),
     ] {
         assert_eq!(
             sqlite_messages(&stored(), sql),
@@ -520,6 +528,7 @@ fn sqlite_equalities_are_split_by_computed_values() {
         "SELECT id FROM m WHERE d = 0",
         "SELECT id FROM m WHERE d * 3 < 0.3",
         "SELECT id FROM m WHERE i = 3",
+        "SELECT 1 FROM m JOIN m AS o USING (i)",
     ] {
         assert_eq!(
             sqlite_messages(&computed(), sql),
@@ -531,6 +540,92 @@ fn sqlite_equalities_are_split_by_computed_values() {
             Vec::<String>::new(),
             "{sql}"
         );
+    }
+}
+
+/// Asserts that the statement `sql` raises the findings `computed_found`
+/// of `computed_float_equality` and `stored_found` of `float_equality`.
+fn assert_split(sql: &str, computed_found: &[&str], stored_found: &[&str]) {
+    let expected = |found: &[&str], problem: &str| {
+        found
+            .iter()
+            .map(|found| format!("The statement uses {found}, {problem}."))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        statement_messages(&computed(), sql),
+        expected(computed_found, COMPUTED),
+        "{sql}"
+    );
+    assert_eq!(
+        statement_messages(&stored(), sql),
+        expected(stored_found, STORED),
+        "{sql}"
+    );
+}
+
+#[test]
+fn joins_merging_floating_point_columns_compare_them() {
+    assert_split(
+        "SELECT 1 FROM m JOIN m AS o USING (d)",
+        &[],
+        &[
+            "`JOIN m AS o USING(d)`, which joins rows by exact equality of the floating-point value `d`",
+        ],
+    );
+    assert_split(
+        "SELECT 1 FROM m NATURAL JOIN m AS o",
+        &[],
+        &[
+            "`NATURAL JOIN m AS o`, which joins rows by exact equality of the floating-point value `r`",
+            "`NATURAL JOIN m AS o`, which joins rows by exact equality of the floating-point value `d`",
+        ],
+    );
+    assert_split(
+        "SELECT 1 FROM (SELECT d * 3 AS t FROM m) AS s JOIN (SELECT d AS t FROM m) AS r USING (t)",
+        &[
+            "`JOIN (SELECT d AS t FROM m) AS r USING(t)`, which joins rows by exact equality of the computed floating-point value `t`",
+        ],
+        &[],
+    );
+    assert_split(
+        "SELECT 1 FROM m NATURAL JOIN (SELECT id, d / 3 AS d FROM m) AS s",
+        &[
+            "`NATURAL JOIN (SELECT id, d / 3 AS d FROM m) AS s`, which joins rows by exact equality of the computed floating-point value `d`",
+        ],
+        &[],
+    );
+    assert_split(
+        "SELECT 1 FROM (SELECT d * 3 AS t FROM m) AS s JOIN ((SELECT d AS t FROM m) AS r JOIN (SELECT d AS t FROM m) AS q USING (t)) USING (t)",
+        &[
+            "`JOIN ((SELECT d AS t FROM m) AS r JOIN (SELECT d AS t FROM m) AS q USING(t)) USING(t)`, which joins rows by exact equality of the computed floating-point value `t`",
+        ],
+        &[
+            "`JOIN (SELECT d AS t FROM m) AS q USING(t)`, which joins rows by exact equality of the floating-point value `t`",
+        ],
+    );
+    assert_split(
+        "SELECT DISTINCT t FROM (SELECT d * 3 AS t FROM m) AS s JOIN (SELECT 0.5::FLOAT8 AS t) AS r USING (t)",
+        &[
+            "`JOIN (SELECT 0.5::FLOAT8 AS t) AS r USING(t)`, which joins rows by exact equality of the computed floating-point value `t`",
+            "`DISTINCT` over `t`, which removes duplicate rows by exact equality of the computed floating-point value `t`",
+        ],
+        &[],
+    );
+    assert_split(
+        "SELECT 1 FROM (SELECT d * 3 AS t FROM m) AS s JOIN (SELECT 0 AS t) AS r USING (t)",
+        &[
+            "`JOIN (SELECT 0 AS t) AS r USING(t)`, which joins rows by exact equality of the computed floating-point value `t`",
+        ],
+        &[],
+    );
+    for sql in [
+        "SELECT 1 FROM m JOIN m AS o USING (id, n, i)",
+        "SELECT 1 FROM m JOIN (SELECT 0 AS d) AS z USING (d)",
+        "SELECT 1 FROM (SELECT d * 3 AS t FROM m) AS s JOIN (SELECT 'NaN'::FLOAT8 AS t) AS r USING (t)",
+        "SELECT 1 FROM m CROSS JOIN m AS o",
+    ] {
+        assert_split(sql, &[], &[]);
     }
 }
 

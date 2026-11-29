@@ -14,9 +14,9 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, NamedWindowExpr, ObjectName, OrderByExpr,
-    Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, UnaryOperator,
-    Value, Visit, Visitor, WindowSpec, WindowType,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, Join, NamedWindowExpr, ObjectName,
+    OrderByExpr, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableFactor, TableWithJoins, UnaryOperator, Value, Visit, Visitor, WindowSpec, WindowType,
 };
 
 use crate::{
@@ -88,6 +88,9 @@ enum Site<'n> {
         operation: &'n SetExpr,
         position: usize,
     },
+    /// A column the `USING` or `NATURAL` join `join` merges, comparing its
+    /// two sides with `=`.
+    Merge(&'n Join),
 }
 
 impl Site<'_> {
@@ -123,10 +126,16 @@ impl Site<'_> {
                 "output {} of `{operation}`, which matches rows by exact equality of {value}",
                 position + 1
             ),
+            Self::Merge(join) => {
+                format!("`{join}`, which joins rows by exact equality of {value}")
+            }
         };
         let resolution = match self {
             Self::Comparison(_) => {
                 "Compare within a tolerance chosen for the data, as `abs(a - b) < tolerance`, or keep exact values in an exact type such as PostgreSQL's `numeric` or a scaled integer."
+            }
+            Self::Merge(_) => {
+                "Join `ON` a comparison within a tolerance chosen for the data, as `abs(a.x - b.x) < tolerance`, or keep exact values in an exact type such as PostgreSQL's `numeric` or a scaled integer."
             }
             _ => {
                 "Round to the precision the data carries before rows are matched, or keep exact values in an exact type such as PostgreSQL's `numeric` or a scaled integer."
@@ -149,6 +158,7 @@ impl Site<'_> {
             Self::DistinctArgument(call) => *call,
             Self::Ties(call) => *call,
             Self::SetColumn { operation, .. } => *operation,
+            Self::Merge(join) => *join,
         }
     }
 }
@@ -394,8 +404,8 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
             Expr::Value(_) | Expr::TypedString(_) => Ok(false),
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 match self.context.reference(expression) {
-                    Ok(Some((ColumnDefinition::Expression { expression, .. }, _))) => {
-                        self.computes(expression)
+                    Ok(Some((definition, _))) => {
+                        Ok(self.defined(&definition)? == Some(Operands::Computed))
                     }
                     Err(LookupError::ExpressionNotInQuery { .. }) => Ok(false),
                     result => result.map(|_| false),
@@ -607,6 +617,8 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
     }
 
     /// What the column `definition` defines holds, or `None` for a literal.
+    /// A column a join merged holds what the more computed of its two sides
+    /// holds.
     fn defined(
         &self,
         definition: &ColumnDefinition<'_, '_, '_, DB>,
@@ -616,8 +628,88 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
             ColumnDefinition::Expression { expression, .. } => {
                 self.operands_of(expression).map(Some)
             }
+            ColumnDefinition::Merged { left, right, .. } => Ok(self
+                .defined(&left.definition())?
+                .max(self.defined(&right.definition())?)),
             _ => Ok(Some(Operands::Stored)),
         }
+    }
+
+    /// Records the equalities of the `USING` and `NATURAL` joins of `table`,
+    /// those of parenthesized joins included.
+    fn joins(&mut self, table: &TableWithJoins) -> Result<(), LookupError> {
+        self.nested_joins(&table.relation)?;
+        for join in &table.joins {
+            self.nested_joins(&join.relation)?;
+            self.merge(join)?;
+        }
+        Ok(())
+    }
+
+    /// Records the equalities of the joins `factor` parenthesizes.
+    fn nested_joins(&mut self, factor: &TableFactor) -> Result<(), LookupError> {
+        match factor {
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => self.joins(table_with_joins),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records the equality of each floating-point column `join` merges,
+    /// weighed as [`Self::pair`] weighs a comparison written out: computed
+    /// when a floating-point side computes it, exact when a side is NaN or
+    /// an infinity, and exact when a side is zero unless the other computes.
+    fn merge(&mut self, join: &Join) -> Result<(), LookupError> {
+        let Some(comparisons) = self.context.join_comparisons(join)? else {
+            return Ok(());
+        };
+        'columns: for comparison in &comparisons {
+            let floats = match comparison.operator() {
+                OperatorResolution::Selected(selected) => {
+                    selected
+                        .left()
+                        .is_some_and(|evidence| is_float_name(evidence.target().name()))
+                        || is_float_name(selected.right().target().name())
+                }
+                _ => {
+                    is_float_type(comparison.left_type()) || is_float_type(comparison.right_type())
+                }
+            };
+            if !floats {
+                continue;
+            }
+            let (mut computed, mut zero) = (false, false);
+            for (side, side_type) in [
+                (comparison.left(), comparison.left_type()),
+                (comparison.right(), comparison.right_type()),
+            ] {
+                let definition = side.definition();
+                match &definition {
+                    ColumnDefinition::Expression { expression, .. }
+                        if is_non_finite_literal(expression) =>
+                    {
+                        continue 'columns;
+                    }
+                    ColumnDefinition::Expression { expression, .. }
+                        if is_zero_literal(expression) =>
+                    {
+                        zero = true;
+                    }
+                    _ => {
+                        computed |= is_float_type(side_type)
+                            && self.defined(&definition)? == Some(Operands::Computed);
+                    }
+                }
+            }
+            let operands = match (computed, zero) {
+                (true, _) => Operands::Computed,
+                (false, false) => Operands::Stored,
+                (false, true) => continue,
+            };
+            self.record(&Site::Merge(join), operands, &comparison.name().0);
+        }
+        Ok(())
     }
 
     /// Each output of `select` in order, wildcards expanded, and how many
@@ -769,9 +861,13 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         Ok(())
     }
 
-    /// Records the equalities of the clauses of `select`: `GROUP BY`,
-    /// `DISTINCT`, `DISTINCT ON` and the partitions of its named windows.
+    /// Records the equalities of the clauses of `select`: the `USING` and
+    /// `NATURAL` joins of `FROM`, `GROUP BY`, `DISTINCT`, `DISTINCT ON` and
+    /// the partitions of its named windows.
     fn select(&mut self, select: &Select) -> Result<(), LookupError> {
+        for table in &select.from {
+            self.joins(table)?;
+        }
         if let GroupByExpr::Expressions(items, _) = &select.group_by {
             self.groupings(select, items)?;
         }
