@@ -23,7 +23,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         clause_support::{flow, projected},
-        typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
+        typed_site_support::{Findings, Located, TypedFinder, TypedFinding, check_typed_sites},
         walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -222,14 +222,6 @@ fn known_name<'t>(operand_type: &'t OperandType<'_>) -> Option<&'t str> {
     }
 }
 
-/// One implicit conversion, located as `L`.
-struct Conversion<L> {
-    /// Where the conversion sits.
-    location: L,
-    /// The finding, continuing a sentence after "uses".
-    finding: TypedFinding,
-}
-
 /// A value a finding names, an expression or an output column of a query.
 #[derive(Clone, Copy)]
 enum Value<'n> {
@@ -308,26 +300,11 @@ enum Site<'n> {
 /// Collects the implicit conversions of the expressions of one context.
 struct Conversions<'c, 'q, 'db, DB: DatabaseLike, L> {
     context: &'c ExpressionContext<'q, 'db, DB>,
-    /// Locates the node a conversion sits at.
-    locate: fn(&dyn Display) -> L,
-    found: Vec<Conversion<L>>,
+    /// The conversions found, each located at the node it sits at.
+    found: Findings<L>,
 }
 
 impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
-    /// Records `finding` at `location`, unless an equal finding is known.
-    fn record(&mut self, location: &dyn Display, finding: TypedFinding) {
-        if !self
-            .found
-            .iter()
-            .any(|known| known.finding.found == finding.found)
-        {
-            self.found.push(Conversion {
-                location: (self.locate)(location),
-                finding,
-            });
-        }
-    }
-
     /// Records the findings of the operators, the call and the values
     /// meeting at one type that `expression` evaluates itself.
     fn inspect(&mut self, expression: &Expr) -> Result<(), LookupError> {
@@ -337,7 +314,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         let mut findings = self.operators(expression)?;
         self.arguments(expression, &mut findings)?;
         for finding in findings {
-            self.record(expression, finding);
+            self.found.record(expression, finding);
         }
         if let Some(application) = self.context.common_type(expression)? {
             self.met(expression, std::slice::from_ref(&application))?;
@@ -524,7 +501,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                     evidence.target().name(),
                     evidence.conversion(),
                 )? {
-                    self.record(site, finding);
+                    self.found.record(site, finding);
                 }
             }
         }
@@ -568,7 +545,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 | AssignmentResolution::Undetermined => None,
             };
             if let Some(finding) = finding {
-                self.record(value.location(), finding);
+                self.found.record(value.location(), finding);
             }
         }
         Ok(())
@@ -879,16 +856,15 @@ fn conversions<DB: DatabaseLike, V: Visit + ?Sized, L>(
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
     locate: fn(&dyn Display) -> L,
-) -> Result<Vec<Conversion<L>>, LookupError> {
+) -> Result<Vec<Located<L>>, LookupError> {
     let mut conversions = Conversions {
         context,
-        locate,
-        found: Vec::new(),
+        found: Findings::new(locate),
     };
     if let ControlFlow::Break(error) = walk(node, &mut conversions) {
         return Err(error);
     }
-    Ok(conversions.found)
+    Ok(conversions.found.into_found())
 }
 
 /// Finds and explains implicit conversions.
@@ -944,7 +920,7 @@ impl<DB: DatabaseLike> QueryRule for ImplicitConversion<DB> {
             database,
             IdentifierCase::Folded,
         )?;
-        for Conversion { location, finding } in
+        for Located { location, finding } in
             conversions(&context, statement, |node| node.to_string())?
         {
             reporter.statement(

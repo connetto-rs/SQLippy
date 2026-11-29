@@ -34,17 +34,17 @@ use crate::{
         InvokerWithoutSearchPath, JoinOnNonKeyColumns, JsonStoredAsText, JsonType,
         KeyWithoutExactEquality, LatentPolicyReadCycle, LeakproofUserFunction,
         MaterializedViewExposed, MisquotedSearchPath, MissingPrimaryKey, MixedCaseColumnName,
-        MixedCaseForeignKeyName, MixedCaseTableName, MixedMultivaluedFacts, MomentStoredAsText,
-        MoneyType, MonotonicFlagReset, MultiplePermissivePolicies, NarrowIntegerKey,
-        NarrowerReferencingColumn, NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel,
-        NonFiniteNumberAllowed, NonSnakeCaseColumnName, NonSnakeCaseTableName,
-        NonminimalBooleanExpression, NonterminatingRecursiveCte, NotInNullList,
-        NotInNullableSubquery, NotInSubquery, NullComparison, NullCredentialRead, NullOnlyCheck,
-        NullableCompositeForeignKey, NullableConcatenation, NullableTenantKey,
-        NullableUniqueColumn, NumberedColumns, OffsetPaging, OneToManyEdgeTable,
-        OrderedSetAsDisjunction, OuterColumnCapture, OverlyComplexBooleanExpression,
-        OwnerRightsView, OwnerRightsViewExposed, ParallelTables, PlpgsqlAmbiguousName,
-        PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
+        MixedCaseForeignKeyName, MixedCaseTableName, MixedIntervalUnitComparison,
+        MixedMultivaluedFacts, MomentStoredAsText, MoneyType, MonotonicFlagReset,
+        MultiplePermissivePolicies, NarrowIntegerKey, NarrowerReferencingColumn,
+        NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel, NonFiniteNumberAllowed,
+        NonSnakeCaseColumnName, NonSnakeCaseTableName, NonminimalBooleanExpression,
+        NonterminatingRecursiveCte, NotInNullList, NotInNullableSubquery, NotInSubquery,
+        NullComparison, NullCredentialRead, NullOnlyCheck, NullableCompositeForeignKey,
+        NullableConcatenation, NullableTenantKey, NullableUniqueColumn, NumberedColumns,
+        OffsetPaging, OneToManyEdgeTable, OrderedSetAsDisjunction, OuterColumnCapture,
+        OverlyComplexBooleanExpression, OwnerRightsView, OwnerRightsViewExposed, ParallelTables,
+        PlpgsqlAmbiguousName, PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
         PolicyReadsUnprotectedTable, PolicyTargetsBypassRole, PolicyToCreatingRole,
         PolicyWithoutRowLevelSecurity, PolicyWithoutRowReference, PolymorphicReference,
         PrefixRedundantIndex, PrimaryKeyNotNamedId, PublicDefaultPrivilege, PublicSchemaCreate,
@@ -289,7 +289,7 @@ fn register_table_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 
 /// Registers every built-in query rule at its group's default level.
 fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let query_rules: [Box<dyn QueryRule<Database = DB>>; 48] = [
+    let query_rules: [Box<dyn QueryRule<Database = DB>>; 49] = [
         Box::new(NullableConcatenation::default()),
         Box::new(NotInNullableSubquery::default()),
         Box::new(InnerJoinNullableForeignKey::default()),
@@ -304,6 +304,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
         Box::new(FuzzyGeometricEquality::default()),
         Box::new(ComputedFloatEquality::default()),
         Box::new(FloatEquality::default()),
+        Box::new(MixedIntervalUnitComparison::default()),
         Box::new(NilUuidSentinel::default()),
         Box::new(UnusedCte::default()),
         Box::new(CteShadowsRelation::default()),
@@ -350,7 +351,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
     reason = "one registration line per built-in schema rule"
 )]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 96] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 97] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -393,6 +394,7 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(SessionTimeZoneDependence::default()),
         Box::new(TimestampDateEquality::default()),
         Box::new(CurrentTimeEquality::default()),
+        Box::new(MixedIntervalUnitComparison::default()),
         Box::new(UnrestrictedIntervalUnits::default()),
         Box::new(NilUuidSentinel::default()),
         Box::new(UnusedCte::default()),

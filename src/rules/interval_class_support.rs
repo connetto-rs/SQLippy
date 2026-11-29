@@ -10,14 +10,15 @@
 
 use sql_traits::{
     errors::LookupError,
+    structs::{ColumnDefinition, ExpressionContext, OperandType, TargetName},
     traits::{
         CheckConstraintLike, ColumnLike, DataTypeLike, DatabaseLike, DomainLike, IntervalFields,
     },
-    utils::scalar_family::ScalarFamily,
+    utils::{identifier_resolution::stored_ident_name, scalar_family::ScalarFamily},
 };
 use sqlparser::ast::{
-    self, BinaryOperator, CharacterLength, DataType, DateTimeField, Expr, FunctionArg,
-    FunctionArgExpr, FunctionArguments,
+    self, ArrayElemTypeDef, BinaryOperator, CharacterLength, DataType, DateTimeField, Expr,
+    FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
 };
 
 use crate::rules::{
@@ -58,7 +59,7 @@ impl Classes {
     };
 
     /// The classes either holds.
-    const fn union(self, other: Self) -> Self {
+    pub(crate) const fn union(self, other: Self) -> Self {
         Self {
             months: self.months || other.months,
             days: self.days || other.days,
@@ -84,8 +85,19 @@ impl Classes {
         }
     }
 
-    /// Whether no class is held, as by a zero interval.
-    const fn is_empty(self) -> bool {
+    /// The classes a fraction of a value of these classes reaches, as
+    /// multiplying or dividing spills a fraction of a month into days and
+    /// time, and a fraction of a day into time.
+    const fn spilled(self) -> Self {
+        Self {
+            months: self.months,
+            days: self.days || self.months,
+            clock: self.clock || self.days || self.months,
+        }
+    }
+
+    /// Whether no class is held, as by a zero interval or `NULL`.
+    pub(crate) const fn is_empty(self) -> bool {
         !(self.months || self.days || self.clock)
     }
 
@@ -113,6 +125,15 @@ impl Classes {
         match names.split_last() {
             Some((last, init)) if !init.is_empty() => format!("{} and {last}", init.join(", ")),
             _ => names.concat(),
+        }
+    }
+
+    /// The classes held as a comparison sets them against each other, as
+    /// `months with days`.
+    pub(crate) fn compared(self) -> String {
+        match self.names().as_slice() {
+            [first, second] => format!("{first} with {second}"),
+            _ => self.listed(),
         }
     }
 
@@ -966,7 +987,7 @@ struct Pinned {
 
 /// The arguments of a call to the catalog function `name`, unqualified or
 /// in `pg_catalog`, when every argument is a positional expression.
-fn called<'e>(expression: &'e Expr, name: &str) -> Option<Vec<&'e Expr>> {
+pub(crate) fn called<'e>(expression: &'e Expr, name: &str) -> Option<Vec<&'e Expr>> {
     let Expr::Function(
         call @ ast::Function {
             args: FunctionArguments::List(list),
@@ -1103,15 +1124,18 @@ fn zeroed<'e>(
     }
 }
 
-/// The classes a value of `data_type`, a type declared without a domain,
-/// may hold, read through arrays and the qualifier of the interval at the
-/// base, or `None` when the base is no interval.
+/// The classes a value of `data_type` may hold, read through arrays,
+/// domains and their checks and the qualifier of the interval at the base,
+/// or `None` when the base is no interval.
 pub(crate) fn type_classes<'db, DB: DatabaseLike>(
     database: &'db DB,
     mut data_type: &'db DB::DataType,
 ) -> Option<Classes> {
     while let Some(element) = data_type.array_element(database) {
         data_type = element;
+    }
+    if let Some(domain) = data_type.domain(database) {
+        return domain_classes(database, domain);
     }
     if data_type.scalar_family(database) != Some(ScalarFamily::Interval) {
         return None;
@@ -1173,6 +1197,280 @@ pub(crate) fn domain_classes<DB: DatabaseLike>(
         "value",
         Classes::ALL.without(kept),
     )))
+}
+
+/// The domain the folded `name` names, in the folded `schema` when one is
+/// written.
+fn domain_named<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    name: &str,
+    schema: Option<&str>,
+) -> Option<&'db DB::Domain> {
+    database.domains().find(|domain| {
+        domain.stored_name() == name
+            && schema.is_none_or(|schema| {
+                domain.stored_schema().as_deref().unwrap_or("public") == schema
+            })
+    })
+}
+
+/// Reads the unit classes of the expressions one context binds and types.
+pub(crate) struct ClassReader<'c, 'q, 'db, DB: DatabaseLike> {
+    pub(crate) database: &'db DB,
+    pub(crate) context: &'c ExpressionContext<'q, 'db, DB>,
+}
+
+impl<DB: DatabaseLike> ClassReader<'_, '_, '_, DB> {
+    /// The classes a value of the type `operand_type` names may hold,
+    /// `None` for a type that is no interval, an array of them or a domain
+    /// over either.
+    fn named_type(&self, operand_type: &OperandType<'_>) -> Option<Classes> {
+        let OperandType::Known { type_name, typmod } = operand_type else {
+            return None;
+        };
+        self.type_named(type_name, *typmod)
+    }
+
+    /// The classes a value of `type_name` carrying `typmod` may hold, `None`
+    /// for a type that is no interval, an array of them or a domain over
+    /// either.
+    pub(crate) fn type_named(
+        &self,
+        type_name: &TargetName<'_>,
+        typmod: Option<i32>,
+    ) -> Option<Classes> {
+        let name = type_name.name();
+        if matches!(name, "interval" | "_interval") {
+            const MONTH: i32 = 1 << 1;
+            const YEAR: i32 = 1 << 2;
+            const DAY: i32 = 1 << 3;
+            let range = typmod.map(|typmod| (typmod >> 16) & 0x7fff);
+            return Some(match range {
+                Some(range) if range & !(YEAR | MONTH) == 0 => Classes::MONTHS,
+                Some(DAY) => Classes::ALL.without(Classes::CLOCK),
+                _ => Classes::ALL,
+            });
+        }
+        let domain = domain_named(
+            self.database,
+            name.strip_prefix('_').unwrap_or(name),
+            type_name.schema(),
+        )?;
+        domain_classes(self.database, domain)
+    }
+
+    /// Whether `expression` takes an interval, an array of them or a domain
+    /// over either.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error typing `expression` raised.
+    pub(crate) fn is_interval(&self, expression: &Expr) -> Result<bool, LookupError> {
+        Ok(self
+            .named_type(&self.context.type_of(expression)?)
+            .is_some())
+    }
+
+    /// The classes the type of `expression` restricts it to, `None` when
+    /// it restricts it to none, as an unqualified interval does.
+    fn typed(&self, expression: &Expr) -> Result<Option<Classes>, LookupError> {
+        Ok(self
+            .named_type(&self.context.type_of(expression)?)
+            .filter(|classes| *classes != Classes::ALL))
+    }
+
+    /// The classes the values of the column `definition` defines may hold,
+    /// read at `operand_type`, the type the column takes, when the
+    /// definition does not restrict them. `None` when they are not known or
+    /// the column takes no interval.
+    ///
+    /// A column a `USING` or `NATURAL` join merges holds the classes of
+    /// both its sides. A column a view defines by an expression of its
+    /// stored query, which this context does not type, holds what its
+    /// declared type admits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error binding or typing a node raised.
+    pub(crate) fn column(
+        &self,
+        definition: &ColumnDefinition<'_, '_, '_, DB>,
+        operand_type: &OperandType<'_>,
+    ) -> Result<Option<Classes>, LookupError> {
+        let Some(declared) = self.named_type(operand_type) else {
+            return Ok(None);
+        };
+        let defined = match *definition {
+            ColumnDefinition::Base {
+                column, database, ..
+            } => column_classes(database, column)?,
+            ColumnDefinition::Expression { expression, .. } => match self.classes(expression) {
+                Err(LookupError::ExpressionNotInQuery { .. }) => None,
+                result => result?,
+            },
+            ColumnDefinition::Merged { left, right, .. } => {
+                match (
+                    self.column(&left.definition(), operand_type)?,
+                    self.column(&right.definition(), operand_type)?,
+                ) {
+                    (Some(left), Some(right)) => Some(left.union(right)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Ok(Some(defined.unwrap_or(declared)).filter(|classes| *classes != Classes::ALL))
+    }
+
+    /// The classes the values of `expression`, an interval, may hold, or
+    /// `None` when they are not known, as for an unrestricted column or a
+    /// call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error binding or typing a node raised.
+    pub(crate) fn classes(&self, expression: &Expr) -> Result<Option<Classes>, LookupError> {
+        if let Some(literal) = interval_literal(expression, true) {
+            return Ok(literal.classes());
+        }
+        Ok(match expression {
+            Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr: inner,
+            } => self.classes(inner)?,
+            Expr::Value(value) => matches!(value.value, ast::Value::Null).then(Classes::default),
+            Expr::Cast {
+                expr: inner,
+                data_type,
+                ..
+            } => self.cast(inner, data_type)?,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                match self.context.reference(expression)? {
+                    Some((definition, _)) => {
+                        self.column(&definition, &self.context.type_of(expression)?)?
+                    }
+                    None => self.typed(expression)?,
+                }
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Plus | BinaryOperator::Minus,
+                right,
+            } => self.union([left.as_ref(), right.as_ref()])?,
+            Expr::BinaryOp {
+                left,
+                op: op @ (BinaryOperator::Multiply | BinaryOperator::Divide),
+                right,
+            } => {
+                let (interval, factor) = if self.is_interval(left)? {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let whole = *op == BinaryOperator::Multiply
+                    && matches!(
+                        self.context.type_of(factor)?,
+                        OperandType::Known { type_name, .. }
+                            if matches!(type_name.name(), "int2" | "int4" | "int8")
+                    );
+                self.classes(interval)?
+                    .map(|classes| if whole { classes } else { classes.spilled() })
+            }
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => self.union(
+                conditions
+                    .iter()
+                    .map(|condition| &condition.result)
+                    .chain(else_result.as_deref()),
+            )?,
+            Expr::Array(array) => self.union(array.elem.iter())?,
+            _ => {
+                if let Some(arguments) = ["coalesce", "greatest", "least"]
+                    .into_iter()
+                    .find_map(|name| called(expression, name))
+                {
+                    self.union(arguments)?
+                } else if let Some(arguments) = called(expression, "nullif") {
+                    arguments
+                        .first()
+                        .map(|first| self.classes(first))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    self.typed(expression)?
+                }
+            }
+        })
+    }
+
+    /// The classes of `expression` cast to `data_type`.
+    fn cast(
+        &self,
+        expression: &Expr,
+        data_type: &DataType,
+    ) -> Result<Option<Classes>, LookupError> {
+        match data_type {
+            DataType::Interval { fields, .. } => {
+                let classes = self.classes(expression)?;
+                Ok(match fields.map(Qualifier::parsed) {
+                    Some(qualifier) => Some(qualifier.truncated(classes.unwrap_or(Classes::ALL)))
+                        .filter(|classes| *classes != Classes::ALL),
+                    None => classes,
+                })
+            }
+            DataType::Custom(name, _) if names_catalog(name, "interval") => {
+                self.classes(expression)
+            }
+            DataType::Custom(name, _) => {
+                let (schema, domain) = match name.0.as_slice() {
+                    [ObjectNamePart::Identifier(domain)] => (None, stored_ident_name(domain)),
+                    [
+                        ObjectNamePart::Identifier(schema),
+                        ObjectNamePart::Identifier(domain),
+                    ] => (Some(stored_ident_name(schema)), stored_ident_name(domain)),
+                    _ => return Ok(None),
+                };
+                let Some(domain) = domain_named(self.database, &domain, schema.as_deref()) else {
+                    return Ok(None);
+                };
+                let restricted = domain_classes(self.database, domain);
+                Ok(match (restricted, self.classes(expression)?) {
+                    (Some(kept), Some(classes)) => Some(classes.within(kept)),
+                    (Some(kept), None) => Some(kept).filter(|kept| *kept != Classes::ALL),
+                    (None, _) => None,
+                })
+            }
+            DataType::Array(
+                ArrayElemTypeDef::AngleBracket(element)
+                | ArrayElemTypeDef::SquareBracket(element, _)
+                | ArrayElemTypeDef::Parenthesis(element)
+                | ArrayElemTypeDef::ParenthesisNotNull(element)
+                | ArrayElemTypeDef::Qualified(element, _),
+            ) => self.cast(expression, element),
+            DataType::Array(ArrayElemTypeDef::None) => self.classes(expression),
+            _ => Ok(None),
+        }
+    }
+
+    /// The classes any of `expressions` may hold, `None` when one is not
+    /// known.
+    fn union<'e>(
+        &self,
+        expressions: impl IntoIterator<Item = &'e Expr>,
+    ) -> Result<Option<Classes>, LookupError> {
+        let mut union = Classes::default();
+        for expression in expressions {
+            let Some(classes) = self.classes(expression)? else {
+                return Ok(None);
+            };
+            union = union.union(classes);
+        }
+        Ok(Some(union))
+    }
 }
 
 #[cfg(test)]
