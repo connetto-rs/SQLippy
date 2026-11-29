@@ -15,8 +15,8 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Statement,
-        Value, ValueWithSpan, Visit, Visitor,
+        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+        ObjectNamePart, Statement, Value, ValueWithSpan, Visit, Visitor,
     },
     dialect::PostgreSqlDialect,
     tokenizer::{Token, Tokenizer},
@@ -131,6 +131,29 @@ impl<DB: DatabaseLike> Visitor for PolicyCalls<'_, '_, DB> {
 /// Whether a call is unqualified or belongs to `pg_catalog`.
 pub(crate) fn builtin_schema(schema: Option<&str>) -> bool {
     schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
+}
+
+/// Whether `function` calls the catalog function `known`, unqualified or in
+/// `pg_catalog`.
+pub(crate) fn calls_catalog(function: &Function, known: &str) -> bool {
+    let named = match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(named)] => named,
+        [
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(named),
+        ] if spelled(schema, "pg_catalog") => named,
+        _ => return false,
+    };
+    spelled(named, known)
+}
+
+/// Whether `identifier` names the lowercase catalog name `known`.
+fn spelled(identifier: &Ident, known: &str) -> bool {
+    if identifier.quote_style.is_none() {
+        identifier.value.eq_ignore_ascii_case(known)
+    } else {
+        identifier.value == known
+    }
 }
 
 /// The last part of a name and the schema before it, if any.
@@ -394,5 +417,44 @@ impl<DB: DatabaseLike, S: Sought> Visitor for Occurrences<'_, '_, DB, S> {
             self.found.push((expression.to_string(), found));
         }
         ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::{ast::Expr, dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::calls_catalog;
+
+    /// The expression the SQL `sql` writes.
+    fn expression(sql: &str) -> Expr {
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(sql)
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("the expression parses")
+    }
+
+    #[test]
+    fn a_catalog_call_is_matched_as_postgresql_folds_its_name() {
+        for (sql, calls) in [
+            ("strpos(a, b)", true),
+            ("STRPOS(a, b)", true),
+            ("pg_catalog.strpos(a, b)", true),
+            ("PG_CATALOG.strpos(a, b)", true),
+            ("\"pg_catalog\".\"strpos\"(a, b)", true),
+            ("\"STRPOS\"(a, b)", false),
+            ("\"PG_CATALOG\".strpos(a, b)", false),
+            ("public.strpos(a, b)", false),
+            ("db.pg_catalog.strpos(a, b)", false),
+            ("position(a, b)", false),
+        ] {
+            assert!(
+                matches!(
+                    expression(sql),
+                    Expr::Function(function) if calls_catalog(&function, "strpos") == calls
+                ),
+                "{sql}"
+            );
+        }
     }
 }

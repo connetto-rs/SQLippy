@@ -15,14 +15,14 @@ use sql_traits::{
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Join, NamedWindowExpr, ObjectName,
-    OrderByExpr, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableFactor, TableWithJoins, UnaryOperator, Value, Visit, Visitor, WindowSpec, WindowType,
+    OrderByExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, Visitor, WindowSpec, WindowType,
 };
 
 use crate::{
     error::Interruption,
     rules::{
-        clause_support::{flow, projected},
+        clause_support::{compares_rows, flow, ordinal, projected},
         literal_support::{number_literal, text_literal},
         operand_support::right_values,
         trigger_support::last_name,
@@ -285,22 +285,6 @@ fn combined_selects<'b>(body: &'b SetExpr, selects: &mut Vec<&'b Select>) {
     }
 }
 
-/// The projection item of `select` a `GROUP BY` ordinal such as `1`
-/// selects, or `item` itself.
-fn grouped<'s>(select: &'s Select, item: &'s Expr) -> &'s Expr {
-    if let Some(digits) = number_literal(item)
-        && let Ok(position) = digits.parse::<usize>()
-        && let Some(
-            SelectItem::UnnamedExpr(output) | SelectItem::ExprWithAlias { expr: output, .. },
-        ) = position
-            .checked_sub(1)
-            .and_then(|index| select.projection.get(index))
-    {
-        return output;
-    }
-    item
-}
-
 /// The ordering of the window `select` names `name`, read through the
 /// windows it copies, which PostgreSQL lets a definition such as
 /// `b AS (a)` take from an earlier one.
@@ -327,18 +311,6 @@ fn window_ordering<'s>(select: &'s Select, name: &str) -> &'s [OrderByExpr] {
         name = &base.value;
     }
     &[]
-}
-
-/// Whether the set operation `op` with `quantifier` compares rows for
-/// equality, as every one but `UNION ALL` does.
-pub(crate) fn compares_rows(op: SetOperator, quantifier: SetQuantifier) -> bool {
-    !matches!(
-        (op, quantifier),
-        (
-            SetOperator::Union,
-            SetQuantifier::All | SetQuantifier::AllByName
-        )
-    )
 }
 
 /// Collects the exact floating-point equalities of the expressions of one
@@ -838,7 +810,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
                     }
                 }
                 _ => {
-                    let output = grouped(select, item);
+                    let output = ordinal(select, item).unwrap_or(item);
                     self.single(&Site::Grouping(item), output)?;
                 }
             }

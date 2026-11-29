@@ -20,13 +20,12 @@ use crate::{
     engine::Engine,
     error::Interruption,
     rules::{
-        clause_support::{flow, projected},
+        clause_support::{compares_rows, flow, projected},
         clock_support::{
             Reading, SqliteText, called, is_coarse, keeps_midnight, reading, sqlite_text,
             sqlite_values,
         },
         cte_support::join_constraint,
-        float_equality_support::compares_rows,
         ladder_support::listed_arguments,
         literal_support::text_literal,
         operand_support::right_values,

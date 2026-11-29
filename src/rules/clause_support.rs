@@ -5,11 +5,13 @@ use std::ops::ControlFlow;
 
 use sql_traits::errors::LookupError;
 use sqlparser::ast::{
-    Expr, FromTable, JoinConstraint, Select, SelectItem, SetExpr, Statement, TableFactor,
-    TableWithJoins, UpdateTableFromKind, Visit, Visitor,
+    Expr, FromTable, JoinConstraint, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableFactor, TableWithJoins, UpdateTableFromKind, Visit, Visitor,
 };
 
-use crate::rules::{cte_support::join_constraint, walk_support::walk};
+use crate::rules::{
+    cte_support::join_constraint, literal_support::number_literal, walk_support::walk,
+};
 
 /// Where a query or statement reads an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +133,12 @@ pub(crate) fn projected(body: &SetExpr, position: usize) -> Option<&Expr> {
     let SetExpr::Select(select) = body else {
         return None;
     };
+    selected(select, position)
+}
+
+/// The projection item `select` writes for its output column at
+/// `position`, from 0, unless a wildcard comes first.
+pub(crate) fn selected(select: &Select, position: usize) -> Option<&Expr> {
     select
         .projection
         .get(..=position)?
@@ -142,4 +150,23 @@ pub(crate) fn projected(body: &SetExpr, position: usize) -> Option<&Expr> {
             } => Some(Some(expression)),
             _ => None,
         })?
+}
+
+/// The projection item of `select` an output ordinal such as the `1` of
+/// `GROUP BY 1` or `ORDER BY 1` names.
+pub(crate) fn ordinal<'s>(select: &'s Select, item: &Expr) -> Option<&'s Expr> {
+    let position: usize = number_literal(item)?.parse().ok()?;
+    selected(select, position.checked_sub(1)?)
+}
+
+/// Whether the set operation `op` with `quantifier` compares rows for
+/// equality, as every one but `UNION ALL` does.
+pub(crate) const fn compares_rows(op: SetOperator, quantifier: SetQuantifier) -> bool {
+    !matches!(
+        (op, quantifier),
+        (
+            SetOperator::Union,
+            SetQuantifier::All | SetQuantifier::AllByName
+        )
+    )
 }
