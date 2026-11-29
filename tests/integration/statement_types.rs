@@ -116,14 +116,21 @@ fn results_that_depend_on_the_session_time_zone_are_reported() {
             ),
             (
                 "SELECT id FROM events WHERE local_at < local_at::TIMESTAMPTZ",
-                &["local_at < local_at::TIMESTAMPTZ"],
+                &["local_at < local_at::TIMESTAMPTZ", "local_at::TIMESTAMPTZ"],
             ),
             ("SELECT (at AT TIME ZONE 'UTC')::date FROM events", &[]),
             ("SELECT date_trunc('day', at, 'UTC') FROM events", &[]),
             ("SELECT local_at::date FROM events", &[]),
             ("SELECT id FROM events WHERE at < now()", &[]),
             ("SELECT id FROM events WHERE local_at < localtimestamp", &[]),
-            ("SELECT id FROM events WHERE local_at < at::TIMESTAMP", &[]),
+            (
+                "SELECT id FROM events WHERE local_at < at::TIMESTAMP",
+                &["at::TIMESTAMP"],
+            ),
+            (
+                "SELECT id FROM events WHERE local_at < (at AT TIME ZONE 'UTC')",
+                &[],
+            ),
             ("SELECT id FROM events WHERE local_at > $1", &[]),
             ("SELECT id FROM events WHERE score < total", &[]),
             ("SELECT score::NUMERIC FROM events", &[]),
