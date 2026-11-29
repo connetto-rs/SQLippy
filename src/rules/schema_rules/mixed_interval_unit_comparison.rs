@@ -4,10 +4,7 @@ use std::{fmt::Display, iter::successors, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
-    structs::{
-        ArraySource, CommonTypeResolution, ExpressionContext, ExpressionScope, IdentifierCase,
-        Operand,
-    },
+    structs::{CommonTypeResolution, ExpressionContext, ExpressionScope, IdentifierCase, Operand},
     traits::DatabaseLike,
 };
 use sqlparser::ast::{
@@ -27,6 +24,7 @@ use crate::{
         cte_support::same_name,
         function_reach_support::calls_catalog,
         interval_class_support::{ClassReader, Classes, called},
+        operand_support::right_values,
         typed_site_support::{Findings, Located, TypedFinder, TypedFinding, check_typed_sites},
         walk_support::walk,
     },
@@ -286,18 +284,12 @@ impl<DB: DatabaseLike, L> Mixes<'_, '_, '_, DB, L> {
             let Some(left) = application.left() else {
                 continue;
             };
-            match application.right() {
-                Operand::Node(right)
-                | Operand::Any(ArraySource::Node(right))
-                | Operand::All(ArraySource::Node(right)) => add(self.pair(left, right)?),
-                Operand::Any(ArraySource::Built(elements))
-                | Operand::All(ArraySource::Built(elements)) => {
-                    for element in elements {
-                        add(self.pair(left, element)?);
-                    }
-                }
-                Operand::Output { query, column } => add(self.subquery(left, query, *column)?),
-                Operand::Call(_) => {}
+            if let Operand::Output { query, column } = application.right() {
+                add(self.subquery(left, query, *column)?);
+                continue;
+            }
+            for right in right_values(application.right(), |_, _| Vec::new()) {
+                add(self.pair(left, right)?);
             }
         }
         match expression {
