@@ -22,7 +22,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clause_support::projected,
+        clause_support::{flow, projected},
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
         walk_support::walk,
     },
@@ -855,14 +855,6 @@ fn accepted<DB: DatabaseLike>(
         }
     }
     true
-}
-
-/// Continues on `Ok` and breaks with the error otherwise.
-fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
-    match result {
-        Ok(()) => ControlFlow::Continue(()),
-        Err(error) => ControlFlow::Break(error),
-    }
 }
 
 impl<DB: DatabaseLike, L> Visitor for Conversions<'_, '_, '_, DB, L> {

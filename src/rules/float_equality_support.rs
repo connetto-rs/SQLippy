@@ -22,7 +22,7 @@ use sqlparser::ast::{
 use crate::{
     error::Interruption,
     rules::{
-        clause_support::projected,
+        clause_support::{flow, projected},
         literal_support::{number_literal, text_literal},
         trigger_support::last_name,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
@@ -954,14 +954,6 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         let judged = judged || compares;
         self.set_operations(left, judged)?;
         self.set_operations(right, judged)
-    }
-}
-
-/// Continues on `Ok` and breaks with the error otherwise.
-fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
-    match result {
-        Ok(()) => ControlFlow::Continue(()),
-        Err(error) => ControlFlow::Break(error),
     }
 }
 
