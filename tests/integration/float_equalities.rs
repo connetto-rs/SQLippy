@@ -1,0 +1,379 @@
+//! Exact equality on `real` and `double precision` values, reported by
+//! `computed_float_equality` when a compared value is computed and by
+//! `float_equality` when every value is stored, a parameter or a literal.
+
+use crate::{common::parse, rule_findings::statement};
+use sqlippy::prelude::*;
+use sqlparser::dialect::SQLiteDialect;
+
+const SCHEMA: &str = "CREATE TABLE m (
+    id INT PRIMARY KEY, r REAL, d DOUBLE PRECISION, n NUMERIC, i INT
+);";
+
+const COMPUTED: &str =
+    "so values equal in exact arithmetic can compare unequal once rounding has run";
+
+const STORED: &str = "so it holds only for values that match to the last bit";
+
+fn computed() -> GenericConstrainer<ParserDB> {
+    ComputedFloatEquality::default().into()
+}
+
+fn stored() -> GenericConstrainer<ParserDB> {
+    FloatEquality::default().into()
+}
+
+fn messages(diagnostics: Vec<Error<ParserDB>>) -> Vec<String> {
+    diagnostics
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.message().to_owned(),
+            other => panic!("unexpected failure {other}"),
+        })
+        .collect()
+}
+
+/// Messages of the findings `constrainer` raises in the statement `sql`.
+fn statement_messages(constrainer: &GenericConstrainer<ParserDB>, sql: &str) -> Vec<String> {
+    messages(constrainer.statement_diagnostics(&parse(SCHEMA), &statement(sql)))
+}
+
+/// Asserts that each statement of `cases` raises the one computed finding
+/// paired with it and no stored one.
+fn assert_computed(cases: &[(&str, &str)]) {
+    for (sql, found) in cases {
+        assert_eq!(
+            statement_messages(&computed(), sql),
+            [format!("The statement uses {found}, {COMPUTED}.")],
+            "{sql}"
+        );
+        assert_eq!(
+            statement_messages(&stored(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn comparisons_of_computed_values_are_suspicious() {
+    assert_computed(&[
+        (
+            "SELECT id FROM m WHERE d * 3 = 0.3",
+            "`d * 3 = 0.3`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d + 0.1 = 0.3",
+            "`d + 0.1 = 0.3`, which compares the computed floating-point value `d + 0.1` by exact equality",
+        ),
+        (
+            "SELECT avg(d) = 2.5 FROM m",
+            "`avg(d) = 2.5`, which compares the computed floating-point value `avg(d)` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d - 1 = 0",
+            "`d - 1 = 0`, which compares the computed floating-point value `d - 1` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE 0.3 <> sqrt(d)",
+            "`0.3 <> sqrt(d)`, which compares the computed floating-point value `sqrt(d)` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d * 3 IN (0.3, 0.6)",
+            "`d * 3 IN (0.3, 0.6)`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d = ANY(ARRAY[0.1, d / 3])",
+            "`d = ANY(ARRAY[0.1, d / 3])`, which compares the computed floating-point value `d / 3` by exact equality",
+        ),
+        (
+            "SELECT nullif(d * 3, 0.3) FROM m",
+            "`nullif(d * 3, 0.3)`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT CASE d * 3 WHEN 0.3 THEN 1 END FROM m",
+            "`CASE d * 3 WHEN 0.3 THEN 1 END`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d * 3 IS NOT DISTINCT FROM 0.3",
+            "`d * 3 IS NOT DISTINCT FROM 0.3`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d = n::FLOAT8",
+            "`d = n::FLOAT8`, which compares the computed floating-point value `n::FLOAT8` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE r = d::REAL",
+            "`r = d::REAL`, which compares the computed floating-point value `d::REAL` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE coalesce(d * 3, r) = 0.3",
+            "`coalesce(d * 3, r) = 0.3`, which compares the computed floating-point value `coalesce(d * 3, r)` by exact equality",
+        ),
+        (
+            "SELECT s.id FROM (SELECT id, avg(d) AS a FROM m GROUP BY id) AS s WHERE a = 2.5",
+            "`a = 2.5`, which compares the computed floating-point value `a` by exact equality",
+        ),
+    ]);
+}
+
+#[test]
+fn clauses_over_computed_values_are_suspicious() {
+    assert_computed(&[
+        (
+            "SELECT DISTINCT d * 3 FROM m",
+            "`DISTINCT` over `d * 3`, which removes duplicate rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT d * 3 AS t, count(*) FROM m GROUP BY d * 3",
+            "`GROUP BY d * 3`, which groups rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT d * 3 AS t, count(*) FROM m GROUP BY 1",
+            "`GROUP BY 1`, which groups rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT d * 3 AS t, count(*) FROM m GROUP BY t",
+            "`GROUP BY t`, which groups rows by exact equality of the computed floating-point value `t`",
+        ),
+        (
+            "SELECT count(*) FROM m GROUP BY ROLLUP (d * 3)",
+            "`GROUP BY d * 3`, which groups rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT count(DISTINCT d / 3) FROM m",
+            "`count(DISTINCT d / 3)`, which removes duplicate arguments by exact equality of the computed floating-point value `d / 3`",
+        ),
+        (
+            "SELECT DISTINCT ON (d * 3) id FROM m",
+            "`DISTINCT ON (d * 3)`, which removes duplicate rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT sum(i) OVER (PARTITION BY d * 3) FROM m",
+            "`PARTITION BY d * 3`, which partitions rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT rank() OVER (ORDER BY d * 3) FROM m",
+            "`rank() OVER (ORDER BY d * 3)`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT dense_rank() OVER w FROM m WINDOW w AS (ORDER BY d * 3)",
+            "`dense_rank() OVER w`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT d * 3 FROM m UNION SELECT d FROM m",
+            "output 1 of `SELECT d * 3 FROM m UNION SELECT d FROM m`, which matches rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
+            "SELECT d FROM m EXCEPT (SELECT d FROM m UNION ALL SELECT d / 3 FROM m)",
+            "output 1 of `SELECT d FROM m EXCEPT (SELECT d FROM m UNION ALL SELECT d / 3 FROM m)`, which matches rows by exact equality of the computed floating-point value `d / 3`",
+        ),
+    ]);
+}
+
+#[test]
+fn equalities_on_stored_values_are_pedantic() {
+    for (sql, found) in [
+        (
+            "SELECT id FROM m WHERE d = 0.3",
+            "`d = 0.3`, which compares the floating-point value `d` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE 0.1 = r",
+            "`0.1 = r`, which compares the floating-point value `r` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE r = d",
+            "`r = d`, which compares the floating-point value `r` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d = $1",
+            "`d = $1`, which compares the floating-point value `d` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE -d IN (0.3, 0.6)",
+            "`-d IN (0.3, 0.6)`, which compares the floating-point value `-d` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE coalesce(d, r) = 0.5::FLOAT8",
+            "`coalesce(d, r) = 0.5::FLOAT8`, which compares the floating-point value `coalesce(d, r)` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE r::FLOAT8 = d",
+            "`r::FLOAT8 = d`, which compares the floating-point value `r::FLOAT8` by exact equality",
+        ),
+        (
+            "SELECT d, count(*) FROM m GROUP BY d",
+            "`GROUP BY d`, which groups rows by exact equality of the floating-point value `d`",
+        ),
+        (
+            "SELECT DISTINCT d FROM m",
+            "`DISTINCT` over `d`, which removes duplicate rows by exact equality of the floating-point value `d`",
+        ),
+        (
+            "SELECT d FROM m INTERSECT ALL SELECT d FROM m",
+            "output 1 of `SELECT d FROM m INTERSECT ALL SELECT d FROM m`, which matches rows by exact equality of the floating-point value `d`",
+        ),
+    ] {
+        assert_eq!(
+            statement_messages(&stored(), sql),
+            [format!("The statement uses {found}, {STORED}.")],
+            "{sql}"
+        );
+        assert_eq!(
+            statement_messages(&computed(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn exact_comparisons_and_other_types_pass() {
+    for sql in [
+        "SELECT id FROM m WHERE d = 0",
+        "SELECT id FROM m WHERE d <> -0.0",
+        "SELECT id FROM m WHERE d = 'NaN'",
+        "SELECT id FROM m WHERE d * 3 = 'Infinity'::FLOAT8",
+        "SELECT id FROM m WHERE d IN ('NaN', 0)",
+        "SELECT id FROM m WHERE n * 3 = 0.3",
+        "SELECT id FROM m WHERE i = 3",
+        "SELECT id FROM m WHERE abs(d * 3 - 0.3) < 1e-9",
+        "SELECT id FROM m WHERE d * 3 < 0.3",
+        "SELECT id FROM m WHERE d BETWEEN 0.1 AND 0.3",
+        "SELECT d FROM m UNION ALL SELECT d * 3 FROM m",
+        "SELECT d FROM m ORDER BY d * 3",
+        "SELECT row_number() OVER (ORDER BY d * 3) FROM m",
+        "SELECT avg(i) = 2.5 FROM m",
+        "SELECT DISTINCT id, n FROM m",
+    ] {
+        assert_eq!(
+            statement_messages(&computed(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+        assert_eq!(
+            statement_messages(&stored(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn schema_objects_are_read() {
+    let database = parse(&format!(
+        "{SCHEMA}
+        CREATE VIEW v AS SELECT id FROM m WHERE d * 3 = 0.3;
+        CREATE TABLE c (x DOUBLE PRECISION CHECK (x / 2 <> 0.5));
+        CREATE FUNCTION f(p DOUBLE PRECISION) RETURNS BIGINT LANGUAGE sql
+            RETURN (SELECT count(*) FROM m WHERE d = p);"
+    ));
+    assert_eq!(
+        messages(computed().diagnostics(&database)),
+        [
+            format!(
+                "View 'v' uses `d * 3 = 0.3`, which compares the computed floating-point value `d * 3` by exact equality, {COMPUTED}."
+            ),
+            format!(
+                "Check `x / 2 <> 0.5` on 'c' uses `x / 2 <> 0.5`, which compares the computed floating-point value `x / 2` by exact equality, {COMPUTED}."
+            ),
+        ]
+    );
+    assert_eq!(
+        messages(stored().diagnostics(&database)),
+        [format!(
+            "Function 'f(DOUBLE PRECISION)' uses `d = p`, which compares the floating-point value `d` by exact equality, {STORED}."
+        )]
+    );
+}
+
+const SQLITE_SCHEMA: &str =
+    "CREATE TABLE m (id INTEGER PRIMARY KEY, d REAL, n NUMERIC, i INTEGER);";
+
+/// Messages of the findings `constrainer` raises in a SQLite view
+/// selecting `sql` over `SQLITE_SCHEMA`.
+fn sqlite_messages(constrainer: &GenericConstrainer<ParserDB>, sql: &str) -> Vec<String> {
+    let database =
+        ParserDB::parse::<SQLiteDialect>(&format!("{SQLITE_SCHEMA} CREATE VIEW v AS {sql};"))
+            .unwrap();
+    messages(constrainer.diagnostics(&database))
+}
+
+#[test]
+fn sqlite_equalities_are_split_by_computed_values() {
+    for (sql, found) in [
+        (
+            "SELECT id FROM m WHERE d * 3 = 0.3",
+            "`d * 3 = 0.3`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE sqrt(d) IN (0.3, 0.6)",
+            "`sqrt(d) IN (0.3, 0.6)`, which compares the computed floating-point value `sqrt(d)` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE CAST(i AS REAL) = 0.5",
+            "`CAST(i AS REAL) = 0.5`, which compares the computed floating-point value `CAST(i AS REAL)` by exact equality",
+        ),
+        (
+            "SELECT d / 3, count(*) FROM m GROUP BY d / 3",
+            "`GROUP BY d / 3`, which groups rows by exact equality of the computed floating-point value `d / 3`",
+        ),
+        (
+            "SELECT avg(d) = 0.7 FROM m",
+            "`avg(d) = 0.7`, which compares the computed floating-point value `avg(d)` by exact equality",
+        ),
+        (
+            "SELECT id FROM m GROUP BY id HAVING total(i) = 0.5",
+            "`total(i) = 0.5`, which compares the computed floating-point value `total(i)` by exact equality",
+        ),
+    ] {
+        assert_eq!(
+            sqlite_messages(&computed(), sql),
+            [format!("View 'v' uses {found}, {COMPUTED}.")],
+            "{sql}"
+        );
+        assert_eq!(
+            sqlite_messages(&stored(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+    for (sql, found) in [
+        (
+            "SELECT id FROM m WHERE d = 0.3",
+            "`d = 0.3`, which compares the floating-point value `d` by exact equality",
+        ),
+        (
+            "SELECT DISTINCT d FROM m",
+            "`DISTINCT` over `d`, which removes duplicate rows by exact equality of the floating-point value `d`",
+        ),
+    ] {
+        assert_eq!(
+            sqlite_messages(&stored(), sql),
+            [format!("View 'v' uses {found}, {STORED}.")],
+            "{sql}"
+        );
+        assert_eq!(
+            sqlite_messages(&computed(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT id FROM m WHERE d = 0",
+        "SELECT id FROM m WHERE d * 3 < 0.3",
+        "SELECT id FROM m WHERE i = 3",
+    ] {
+        assert_eq!(
+            sqlite_messages(&computed(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+        assert_eq!(
+            sqlite_messages(&stored(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+}

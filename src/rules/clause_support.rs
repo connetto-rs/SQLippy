@@ -5,8 +5,8 @@ use std::ops::ControlFlow;
 
 use sql_traits::errors::LookupError;
 use sqlparser::ast::{
-    Expr, FromTable, JoinConstraint, Select, SelectItem, Statement, TableFactor, TableWithJoins,
-    UpdateTableFromKind, Visit, Visitor,
+    Expr, FromTable, JoinConstraint, Select, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, UpdateTableFromKind, Visit, Visitor,
 };
 
 use crate::rules::{cte_support::join_constraint, walk_support::walk};
@@ -123,4 +123,23 @@ impl<F: FnMut(Clause, &Expr) -> Result<(), LookupError>> Visitor for Clauses<F> 
             _ => ControlFlow::Continue(()),
         }
     }
+}
+
+/// The projection item a plain `SELECT` writes for its output column at
+/// `position`, from 0, unless a wildcard comes first.
+pub(crate) fn projected(body: &SetExpr, position: usize) -> Option<&Expr> {
+    let SetExpr::Select(select) = body else {
+        return None;
+    };
+    select
+        .projection
+        .get(..=position)?
+        .iter()
+        .try_fold(None, |_, item| match item {
+            SelectItem::UnnamedExpr(expression)
+            | SelectItem::ExprWithAlias {
+                expr: expression, ..
+            } => Some(Some(expression)),
+            _ => None,
+        })?
 }

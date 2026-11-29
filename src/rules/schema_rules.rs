@@ -22,6 +22,8 @@ mod catalogue_rules;
 mod exposure_rules;
 mod extension_without_version;
 pub use extension_without_version::ExtensionWithoutVersion;
+mod computed_float_equality;
+mod float_equality;
 mod geometric_comparisons;
 pub use geometric_comparisons::{FuzzyGeometricEquality, GeometricMeasureComparison};
 mod implicit_conversion;
@@ -49,6 +51,8 @@ pub use catalogue_rules::{
     PublicSchemaCreate, QueryRewriteRule, ReservedKeywordIdentifier, TableInheritance,
     TruncatedIdentifier, UnloggedTable, UnvalidatedConstraint, WildcardView,
 };
+pub use computed_float_equality::ComputedFloatEquality;
+pub use float_equality::FloatEquality;
 pub use implicit_conversion::ImplicitConversion;
 pub use implicit_precedence::ImplicitPrecedence;
 pub use inner_join_nullable_foreign_key::InnerJoinNullableForeignKey;
