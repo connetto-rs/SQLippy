@@ -37,6 +37,7 @@ mod null_comparison;
 mod nullable_concatenation;
 mod set_call_as_exists;
 mod set_call_spelling;
+mod unrestricted_interval_units;
 pub use nullable_concatenation::NullableConcatenation;
 mod nullable_unique;
 mod owner_rights_view;
@@ -67,6 +68,7 @@ pub use table_hygiene_rules::{
     AutovacuumDisabledTable, MultiplePermissivePolicies, RegColumnType,
     RowLevelSecurityWithoutPolicies,
 };
+pub use unrestricted_interval_units::UnrestrictedIntervalUnits;
 mod type_rules;
 pub use owner_rights_view::OwnerRightsView;
 pub use type_rules::{

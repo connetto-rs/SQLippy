@@ -136,7 +136,13 @@ pub(crate) fn builtin_schema(schema: Option<&str>) -> bool {
 /// Whether `function` calls the catalog function `known`, unqualified or in
 /// `pg_catalog`.
 pub(crate) fn calls_catalog(function: &Function, known: &str) -> bool {
-    let named = match function.name.0.as_slice() {
+    names_catalog(&function.name, known)
+}
+
+/// Whether `name` names the catalog object `known`, unqualified or in
+/// `pg_catalog`.
+pub(crate) fn names_catalog(name: &ObjectName, known: &str) -> bool {
+    let named = match name.0.as_slice() {
         [ObjectNamePart::Identifier(named)] => named,
         [
             ObjectNamePart::Identifier(schema),

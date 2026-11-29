@@ -131,6 +131,7 @@ mod helper_set_support;
 mod implication_support;
 mod index_support;
 mod inline_support;
+mod interval_class_support;
 mod json_support;
 mod key_check_guard_support;
 mod key_support;
