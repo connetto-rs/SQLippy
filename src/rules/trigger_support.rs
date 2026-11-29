@@ -59,10 +59,16 @@ pub(crate) fn names_record(expression: &Expr, record: &str) -> bool {
 /// The stored name of the field of `NEW` the expression, under parentheses,
 /// names.
 pub(crate) fn new_field(expression: &Expr) -> Option<Cow<'_, str>> {
+    record_field(expression, "new")
+}
+
+/// The stored name of the field of the trigger row `record`, `new` or `old`,
+/// the expression, under parentheses, names.
+pub(crate) fn record_field<'e>(expression: &'e Expr, record: &str) -> Option<Cow<'e, str>> {
     match expression {
-        Expr::Nested(inner) => new_field(inner),
+        Expr::Nested(inner) => record_field(inner, record),
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [record, field] if stored(record) == "new" => Some(stored(field)),
+            [named, field] if stored(named) == record => Some(stored(field)),
             _ => None,
         },
         _ => None,
@@ -140,10 +146,16 @@ pub(crate) fn new_field_write(target: &Target, column: &str) -> Written {
 /// Whether `block` declares a variable or an alias that hides the trigger's
 /// `NEW` row.
 pub(crate) fn shadows_new(block: &Block) -> bool {
+    shadows_record(block, "new")
+}
+
+/// Whether `block` declares a variable or an alias that hides the trigger
+/// row `record`, `new` or `old`.
+pub(crate) fn shadows_record(block: &Block, record: &str) -> bool {
     block.declarations.iter().any(|declaration| {
-        declaration.name == "new"
+        declaration.name == record
             || matches!(&declaration.kind, DeclarationKind::Alias(AliasTarget::Name(name))
-                if stored_parts(name).iter().any(|part| part == "new"))
+                if stored_parts(name).iter().any(|part| part == record))
     })
 }
 
