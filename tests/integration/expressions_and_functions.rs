@@ -148,6 +148,22 @@ fn upper_bounds_by_the_current_time_and_immutable_checks_pass() {
 }
 
 #[test]
+fn immutable_user_clocks_do_not_make_checks_time_dependent() {
+    let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
+    for name in ["public.now", "\"NOW\"", "\"PG_CATALOG\".now"] {
+        let schema = format!(
+            "CREATE SCHEMA \"PG_CATALOG\";
+             CREATE FUNCTION {name}() RETURNS timestamptz LANGUAGE sql IMMUTABLE AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
+             CREATE TABLE events (at timestamptz CHECK (at > {name}()));"
+        );
+        assert!(
+            findings(&constrainer, "time_dependent_check", &schema).is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn immutable_functions_reading_what_can_change_are_reported() {
     let constrainer: GenericConstrainer<ParserDB> = ImpureImmutableFunction::default().into();
     let found = findings(
