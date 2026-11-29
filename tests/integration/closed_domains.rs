@@ -376,7 +376,7 @@ fn the_subtype_discriminator_copy_is_silent_and_inside_the_key_reported() {
 }
 
 #[test]
-fn only_the_exact_subtype_discriminator_copy_is_silent() {
+fn only_a_discriminator_copy_pinning_one_key_is_silent() {
     let subtype = |table: &str, kind: &str, extra: &str| {
         format!(
             "CREATE TABLE {table} (
@@ -428,13 +428,94 @@ fn only_the_exact_subtype_discriminator_copy_is_silent() {
             "checked.kind",
             "excluded.kind",
             "filtered.kind",
-            "handled.kind",
             "indexed.kind",
             "only_kind.kind",
             "only_users.kind",
             "unenforced.kind",
-            "unique_kind.kind",
-            "unkeyed.kind"
+            "unique_kind.kind"
+        ]
+    );
+}
+
+#[test]
+fn a_discriminator_copy_is_silent_whatever_other_columns_its_key_carries() {
+    let sql = "CREATE TABLE templates (id INT PRIMARY KEY, organization_id INT NOT NULL);
+               CREATE TABLE slots (
+                   id INT PRIMARY KEY,
+                   template_id INT NOT NULL REFERENCES templates (id),
+                   model_id INT NOT NULL,
+                   role_id TEXT NOT NULL,
+                   organization_id INT NOT NULL,
+                   UNIQUE (id, template_id, model_id, role_id, organization_id)
+               );
+               CREATE TABLE weighing_templates (
+                   id INT PRIMARY KEY REFERENCES templates (id),
+                   organization_id INT NOT NULL,
+                   sample_slot_id INT NOT NULL,
+                   sample_model_id INT NOT NULL,
+                   sample_slot_role_id TEXT GENERATED ALWAYS AS ('input') STORED NOT NULL,
+                   scale_slot_id INT NOT NULL,
+                   scale_model_id INT NOT NULL,
+                   scale_slot_role_id TEXT GENERATED ALWAYS AS ('instrument') STORED NOT NULL,
+                   FOREIGN KEY (sample_slot_id, id, sample_model_id, sample_slot_role_id, organization_id)
+                       REFERENCES slots (id, template_id, model_id, role_id, organization_id),
+                   FOREIGN KEY (scale_slot_id, id, scale_model_id, scale_slot_role_id, organization_id)
+                       REFERENCES slots (id, template_id, model_id, role_id, organization_id)
+               );
+               CREATE TABLE resources (
+                   organization_id INT NOT NULL,
+                   id INT PRIMARY KEY,
+                   kind TEXT NOT NULL,
+                   archived BOOLEAN NOT NULL,
+                   UNIQUE (organization_id, id, kind, archived)
+               );
+               CREATE TABLE assets (
+                   organization_id INT NOT NULL,
+                   id INT PRIMARY KEY,
+                   kind TEXT NOT NULL DEFAULT 'ownable' CHECK (kind = 'ownable'),
+                   archived BOOLEAN NOT NULL DEFAULT FALSE,
+                   FOREIGN KEY (organization_id, id, kind, archived) REFERENCES resources (organization_id, id, kind, archived)
+               );
+               CREATE TABLE fully_matched (
+                   organization_id INT,
+                   id INT PRIMARY KEY,
+                   kind TEXT GENERATED ALWAYS AS ('ownable') STORED NOT NULL,
+                   archived BOOLEAN NOT NULL,
+                   FOREIGN KEY (organization_id, id, kind, archived) REFERENCES resources (organization_id, id, kind, archived) MATCH FULL
+               );
+               CREATE TABLE loosely_matched (
+                   organization_id INT,
+                   id INT PRIMARY KEY,
+                   kind TEXT GENERATED ALWAYS AS ('ownable') STORED NOT NULL,
+                   archived BOOLEAN NOT NULL,
+                   FOREIGN KEY (organization_id, id, kind, archived) REFERENCES resources (organization_id, id, kind, archived)
+               );
+               CREATE TABLE twice_keyed (
+                   organization_id INT NOT NULL,
+                   id INT PRIMARY KEY,
+                   kind TEXT GENERATED ALWAYS AS ('ownable') STORED NOT NULL,
+                   archived BOOLEAN NOT NULL,
+                   slot_id INT NOT NULL,
+                   template_id INT NOT NULL,
+                   model_id INT NOT NULL,
+                   FOREIGN KEY (organization_id, id, kind, archived) REFERENCES resources (organization_id, id, kind, archived),
+                   FOREIGN KEY (slot_id, template_id, model_id, kind, organization_id)
+                       REFERENCES slots (id, template_id, model_id, role_id, organization_id)
+               );
+               CREATE TABLE nodes (
+                   id INT PRIMARY KEY,
+                   kind TEXT NOT NULL,
+                   parent_id INT NOT NULL,
+                   parent_kind TEXT GENERATED ALWAYS AS ('folder') STORED NOT NULL,
+                   UNIQUE (id, kind),
+                   FOREIGN KEY (parent_id, parent_kind) REFERENCES nodes (id, kind)
+               );";
+    assert_eq!(
+        objects(HomogeneousColumn::default(), Deployment::default(), sql),
+        [
+            "loosely_matched.kind",
+            "nodes.parent_kind",
+            "twice_keyed.kind"
         ]
     );
 }
