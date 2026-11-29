@@ -131,12 +131,6 @@ pub(crate) fn projected(body: &SetExpr, position: usize) -> Option<&Expr> {
     let SetExpr::Select(select) = body else {
         return None;
     };
-    selected(select, position)
-}
-
-/// The projection item `select` writes for its output column at
-/// `position`, from 0, unless a wildcard comes first.
-pub(crate) fn selected(select: &Select, position: usize) -> Option<&Expr> {
     select
         .projection
         .get(..=position)?

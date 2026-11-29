@@ -220,6 +220,26 @@ fn clauses_over_computed_values_are_suspicious() {
             "SELECT rank() OVER b FROM m WINDOW a AS (ORDER BY d * 3), b AS (a)",
             "`rank() OVER b`, which ranks rows as tied by exact equality of the computed floating-point value `d * 3`",
         ),
+        (
+            "SELECT DISTINCT * FROM (SELECT d * 3 AS t FROM m) AS s",
+            "`DISTINCT` over `t`, which removes duplicate rows by exact equality of the computed floating-point value `t`",
+        ),
+        (
+            "SELECT count(DISTINCT s.*) FROM (SELECT id, d * 3 AS t, d FROM m) AS s",
+            "`count(DISTINCT s.*)`, which removes duplicate arguments by exact equality of the computed floating-point value `t`",
+        ),
+        (
+            "SELECT * FROM (SELECT id, d FROM m) AS s UNION SELECT id, d / 3 FROM m",
+            "output 2 of `SELECT * FROM (SELECT id, d FROM m) AS s UNION SELECT id, d / 3 FROM m`, which matches rows by exact equality of the computed floating-point value `d / 3`",
+        ),
+        (
+            "SELECT DISTINCT * FROM (SELECT d * 3 FROM m) AS s",
+            "`DISTINCT` over `?column?`, which removes duplicate rows by exact equality of the computed floating-point value `?column?`",
+        ),
+        (
+            "SELECT DISTINCT *, m.d * 3 FROM (TABLE m) AS s, m",
+            "`DISTINCT` over `m.d * 3`, which removes duplicate rows by exact equality of the computed floating-point value `m.d * 3`",
+        ),
     ]);
 }
 
@@ -290,6 +310,18 @@ fn equalities_on_stored_values_are_pedantic() {
             "SELECT id FROM m WHERE 0.5 NOT IN (SELECT d FROM m)",
             "`0.5 NOT IN (SELECT d FROM m)`, which compares the floating-point value `d` by exact equality",
         ),
+        (
+            "SELECT DISTINCT * FROM (SELECT id, d FROM m) AS s",
+            "`DISTINCT` over `d`, which removes duplicate rows by exact equality of the floating-point value `d`",
+        ),
+        (
+            "SELECT count(DISTINCT s.*) FROM (SELECT id, d FROM m) AS s",
+            "`count(DISTINCT s.*)`, which removes duplicate arguments by exact equality of the floating-point value `d`",
+        ),
+        (
+            "SELECT * FROM (SELECT id, d FROM m) AS s INTERSECT SELECT * FROM (SELECT id, d FROM m) AS s",
+            "output 2 of `SELECT * FROM (SELECT id, d FROM m) AS s INTERSECT SELECT * FROM (SELECT id, d FROM m) AS s`, which matches rows by exact equality of the floating-point value `d`",
+        ),
     ] {
         assert_eq!(
             statement_messages(&stored(), sql),
@@ -325,6 +357,11 @@ fn exact_comparisons_and_other_types_pass() {
         "SELECT row_number() OVER (ORDER BY d * 3) FROM m",
         "SELECT avg(i) = 2.5 FROM m",
         "SELECT DISTINCT id, n FROM m",
+        "SELECT DISTINCT * FROM (SELECT id, n FROM m) AS s",
+        "SELECT DISTINCT 0.5::FLOAT8, * FROM (SELECT 0.5::FLOAT8 AS c) AS s",
+        "SELECT count(DISTINCT s.*) FROM (SELECT id, n, 0.5::FLOAT8 AS c FROM m) AS s",
+        "SELECT * FROM (SELECT id, n FROM m) AS s EXCEPT SELECT id, n FROM m",
+        "SELECT * FROM (TABLE m) AS s, m UNION SELECT *, d * 3 FROM (TABLE m) AS s, m",
     ] {
         assert_eq!(
             statement_messages(&computed(), sql),
@@ -503,6 +540,7 @@ fn a_lookup_error_is_reported_and_stops_the_statement() {
         for sql in [
             "SELECT 1 FROM m, m AS n WHERE d * 3 = 0.3",
             "SELECT count(*) FROM m, m AS n GROUP BY d",
+            "SELECT d FROM m UNION SELECT d * 3 FROM m, m AS n",
         ] {
             let diagnostics = rule.statement_diagnostics(&parse(SCHEMA), &statement(sql));
             assert!(
