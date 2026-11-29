@@ -15,8 +15,9 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clock_support::{called, is_coarse},
+        clock_support::is_coarse,
         datetime_support::{Finder, Findings, Judge, Temporal, check_statement, set_operations},
+        function_reach_support::calls_catalog,
         ladder_support::listed_arguments,
         literal_support::text_literal,
         typed_site_support::{TypedFinding, check_typed_sites},
@@ -197,7 +198,7 @@ fn local_instant<'n, DB: DatabaseLike>(
     }
     let inner = match expression {
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => inner.as_ref(),
-        Expr::Function(call) if called(call).as_deref() == Some("date_trunc") => {
+        Expr::Function(call) if calls_catalog(call, "date_trunc") => {
             match listed_arguments(call).unwrap_or_default().as_slice() {
                 [unit, truncated] if is_coarse(unit) => *truncated,
                 _ => return Ok(None),
@@ -237,16 +238,18 @@ fn read_back<'n, DB: DatabaseLike>(
         }
         Expr::Function(call) => {
             arguments = listed_arguments(call).unwrap_or_default();
-            match (called(call).as_deref(), arguments.as_slice()) {
-                (Some("to_char"), [value, format])
-                    if text_literal(format).is_some_and(writes_date_alone) =>
+            match arguments.as_slice() {
+                [value, format]
+                    if calls_catalog(call, "to_char")
+                        && text_literal(format).is_some_and(writes_date_alone) =>
                 {
                     *value
                 }
-                (Some("date_part"), [field, value])
-                    if text_literal(field).is_some_and(|field| {
-                        DATE_FIELDS.contains(&field.to_ascii_lowercase().as_str())
-                    }) =>
+                [field, value]
+                    if calls_catalog(call, "date_part")
+                        && text_literal(field).is_some_and(|field| {
+                            DATE_FIELDS.contains(&field.to_ascii_lowercase().as_str())
+                        }) =>
                 {
                     *value
                 }
@@ -375,7 +378,7 @@ impl Zone {
                 let target = Temporal::of(&context.type_of(expression)?);
                 crosses(source, target).then(|| converts(expression, source, target))
             }
-            Expr::Function(call) if called(call).as_deref() == Some("date_trunc") => {
+            Expr::Function(call) if calls_catalog(call, "date_trunc") => {
                 match listed_arguments(call).unwrap_or_default().as_slice() {
                     [_, truncated]
                         if Temporal::of(&context.type_of(truncated)?) == Temporal::TimestampTz =>

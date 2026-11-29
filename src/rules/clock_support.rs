@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, Visitor};
 
 use crate::engine::Engine;
+use crate::rules::function_reach_support::calls_catalog;
 use crate::rules::ladder_support::listed_arguments;
 use crate::rules::literal_support::text_literal;
 use crate::rules::policy_support::is_column_reference;
@@ -12,8 +13,8 @@ use crate::rules::walk_support::walk;
 
 /// Whether the expression calls a function reading the current time.
 pub(crate) fn is_clock(expression: &Expr) -> bool {
-    matches!(expression, Expr::Function(call) if called(call)
-        .is_some_and(|name| name == "current_date" || POSTGRESQL_MOVING.contains(&name.as_str())))
+    matches!(expression, Expr::Function(call) if calls_catalog(call, "current_date")
+        || POSTGRESQL_MOVING.iter().any(|name| calls_catalog(call, name)))
 }
 
 /// Whether the expression reads no column and calls nothing.
@@ -149,21 +150,22 @@ pub(crate) fn reading(expression: &Expr, engine: Engine) -> Reading {
 
 /// How the PostgreSQL call `call` reads the current time.
 fn postgresql_reading(call: &Function) -> Reading {
-    let name = called(call).unwrap_or_default();
-    if name == "current_date" {
+    if calls_catalog(call, "current_date") {
         return Reading::Day;
     }
-    if POSTGRESQL_MOVING.contains(&name.as_str()) {
+    if POSTGRESQL_MOVING
+        .iter()
+        .any(|name| calls_catalog(call, name))
+    {
         return Reading::Moving;
     }
-    match (
-        name.as_str(),
-        listed_arguments(call).unwrap_or_default().as_slice(),
-    ) {
-        ("date_trunc", [unit, truncated, ..]) => match reading(truncated, Engine::PostgreSql) {
-            Reading::Moving if is_coarse(unit) => Reading::Day,
-            read => read,
-        },
+    match listed_arguments(call).unwrap_or_default().as_slice() {
+        [unit, truncated, ..] if calls_catalog(call, "date_trunc") => {
+            match reading(truncated, Engine::PostgreSql) {
+                Reading::Moving if is_coarse(unit) => Reading::Day,
+                read => read,
+            }
+        }
         _ => Reading::Unread,
     }
 }

@@ -26,6 +26,7 @@ use crate::{
             sqlite_values,
         },
         cte_support::join_constraint,
+        function_reach_support::calls_catalog,
         ladder_support::listed_arguments,
         literal_support::text_literal,
         operand_support::right_values,
@@ -507,7 +508,7 @@ pub(crate) fn is_midnight<DB: DatabaseLike>(
         } => is_midnight(context, expr)?,
         Expr::Value(_) | Expr::TypedString(_) => text_literal(expression).is_some_and(is_date_only),
         Expr::Function(call)
-            if called(call).as_deref() == Some("date_trunc")
+            if calls_catalog(call, "date_trunc")
                 && listed_arguments(call)
                     .unwrap_or_default()
                     .first()
