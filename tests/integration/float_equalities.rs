@@ -363,8 +363,8 @@ fn exact_comparisons_and_other_types_pass() {
         "SELECT * FROM (SELECT id, n FROM m) AS s EXCEPT SELECT id, n FROM m",
         "SELECT * FROM (TABLE m) AS s, m UNION SELECT *, d * 3 FROM (TABLE m) AS s, m",
         "SELECT *, 0.5::FLOAT8 * i FROM (SELECT i, n FROM m) AS s GROUP BY 1, 2",
-        "SELECT d * 3 AS t, count(*) FROM m GROUP BY 1::INT",
-        "SELECT d * 3 AS t, count(*) FROM m GROUP BY +1",
+        "SELECT max(d) * 3 AS t, count(*) FROM m GROUP BY 1::INT",
+        "SELECT max(d) * 3 AS t, count(*) FROM m GROUP BY +1",
     ] {
         assert_eq!(
             statement_messages(&computed(), sql),
@@ -471,6 +471,10 @@ fn sqlite_equalities_are_split_by_computed_values() {
             "`GROUP BY d / 3`, which groups rows by exact equality of the computed floating-point value `d / 3`",
         ),
         (
+            "SELECT d / 3, count(*) FROM m GROUP BY +1",
+            "`GROUP BY +1`, which groups rows by exact equality of the computed floating-point value `d / 3`",
+        ),
+        (
             "SELECT avg(d) = 0.7 FROM m",
             "`avg(d) = 0.7`, which compares the computed floating-point value `avg(d)` by exact equality",
         ),
@@ -532,6 +536,8 @@ fn sqlite_equalities_are_split_by_computed_values() {
         "SELECT id FROM m WHERE d * 3 < 0.3",
         "SELECT id FROM m WHERE i = 3",
         "SELECT 1 FROM m JOIN m AS o USING (i)",
+        "SELECT d / 3, count(*) FROM m GROUP BY CAST(1 AS INTEGER)",
+        "SELECT d / 3, count(*) FROM m GROUP BY 'a'",
     ] {
         assert_eq!(
             sqlite_messages(&computed(), sql),

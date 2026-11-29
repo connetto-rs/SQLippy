@@ -606,7 +606,10 @@ impl<DB: DatabaseLike, L> Mixes<'_, '_, '_, DB, L> {
                     .flatten()
                     .chain(sets.is_empty().then_some(expression));
                 for item in items {
-                    self.met(ordinal(select, item).unwrap_or(item), "GROUP BY")?;
+                    self.met(
+                        ordinal(select, item, Engine::PostgreSql).unwrap_or(item),
+                        "GROUP BY",
+                    )?;
                 }
             }
         }
@@ -670,7 +673,7 @@ const fn is_comparison(operator: &BinaryOperator) -> bool {
 /// The projection item an `ORDER BY` item names by its output position or
 /// by its alias.
 fn output_named<'s>(select: &'s Select, expression: &Expr) -> Option<&'s Expr> {
-    if let Some(projected) = ordinal(select, expression) {
+    if let Some(projected) = ordinal(select, expression, Engine::PostgreSql) {
         return Some(projected);
     }
     let Expr::Identifier(name) = expression else {
