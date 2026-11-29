@@ -13,15 +13,16 @@ use sql_traits::{
     traits::DatabaseLike,
 };
 use sqlparser::ast::{
-    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, NamedWindowExpr, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, UnaryOperator, Value, Visit, Visitor, WindowSpec, WindowType,
+    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, NamedWindowExpr, OrderByExpr, Query,
+    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, UnaryOperator, Value,
+    Visit, Visitor, WindowSpec, WindowType,
 };
 
 use crate::{
     error::Interruption,
     rules::{
-        clause_support::projected,
+        clause_support::{projected, selected},
         literal_support::{number_literal, text_literal},
         trigger_support::last_name,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
@@ -236,11 +237,8 @@ fn ranks_ties(name: &str) -> bool {
     matches!(name, "rank" | "dense_rank" | "percent_rank" | "cume_dist")
 }
 
-/// The plain expressions `function` passes, wildcards aside.
-fn plain_arguments(function: &Function) -> Vec<&Expr> {
-    let FunctionArguments::List(list) = &function.args else {
-        return Vec::new();
-    };
+/// The plain expressions the argument list `list` passes, wildcards aside.
+fn plain_arguments(list: &FunctionArgumentList) -> Vec<&Expr> {
     list.args
         .iter()
         .filter_map(|argument| match argument {
@@ -258,11 +256,11 @@ fn plain_arguments(function: &Function) -> Vec<&Expr> {
         .collect()
 }
 
-/// The `SELECT` bodies whose rows the set operation `body` combines,
-/// through nested set operations and parenthesized queries.
-fn combined_selects<'b>(body: &'b SetExpr, selects: &mut Vec<&'b SetExpr>) {
+/// The `SELECT`s whose rows the set operation `body` combines, through
+/// nested set operations and parenthesized queries.
+fn combined_selects<'b>(body: &'b SetExpr, selects: &mut Vec<&'b Select>) {
     match body {
-        SetExpr::Select(_) => selects.push(body),
+        SetExpr::Select(select) => selects.push(select),
         SetExpr::Query(query) => combined_selects(&query.body, selects),
         SetExpr::SetOperation { left, right, .. } => {
             combined_selects(left, selects);
@@ -288,6 +286,34 @@ fn grouped<'s>(select: &'s Select, item: &'s Expr) -> &'s Expr {
     item
 }
 
+/// The ordering of the window `select` names `name`, read through the
+/// windows it copies, which PostgreSQL lets a definition such as
+/// `b AS (a)` take from an earlier one.
+fn window_ordering<'s>(select: &'s Select, name: &str) -> &'s [OrderByExpr] {
+    let mut name = name;
+    for _ in &select.named_window {
+        let Some(definition) = select
+            .named_window
+            .iter()
+            .find(|definition| definition.0.value == name)
+        else {
+            break;
+        };
+        let base = match &definition.1 {
+            NamedWindowExpr::WindowSpec(window) if !window.order_by.is_empty() => {
+                return &window.order_by;
+            }
+            NamedWindowExpr::WindowSpec(window) => window.window_name.as_ref(),
+            NamedWindowExpr::NamedWindow(base) => Some(base),
+        };
+        let Some(base) = base else {
+            break;
+        };
+        name = &base.value;
+    }
+    &[]
+}
+
 /// Whether the set operation `op` with `quantifier` compares rows for
 /// equality, as every one but `UNION ALL` does.
 fn compares_rows(op: SetOperator, quantifier: SetQuantifier) -> bool {
@@ -306,9 +332,11 @@ struct Equalities<'c, 'q, 'db, DB: DatabaseLike, L> {
     context: &'c ExpressionContext<'q, 'db, DB>,
     /// Locates the node an equality sits at.
     locate: fn(&dyn Display) -> L,
-    /// Each ranking call over a window a `SELECT` names, with that name,
-    /// for every `SELECT` being walked, innermost last.
-    rankings: Vec<Vec<(String, String)>>,
+    /// Each ranking call over a window the innermost `SELECT` names, with
+    /// that name.
+    rankings: Vec<(String, String)>,
+    /// The rankings of the `SELECT`s enclosing the innermost one.
+    enclosing_rankings: Vec<Vec<(String, String)>>,
     found: Vec<Equality<L>>,
 }
 
@@ -334,9 +362,8 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
     /// such as the expression defining a view column the query reads.
     fn type_in_context(&self, expression: &Expr) -> Result<Option<OperandType<'_>>, LookupError> {
         match self.context.type_of(expression) {
-            Ok(operand_type) => Ok(Some(operand_type)),
             Err(LookupError::ExpressionNotInQuery { .. }) => Ok(None),
-            Err(error) => Err(error),
+            result => result.map(Some),
         }
     }
 
@@ -366,22 +393,24 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
                     Ok(Some((ColumnDefinition::Expression { expression, .. }, _))) => {
                         self.computes(expression)
                     }
-                    Ok(_) | Err(LookupError::ExpressionNotInQuery { .. }) => Ok(false),
-                    Err(error) => Err(error),
+                    Err(LookupError::ExpressionNotInQuery { .. }) => Ok(false),
+                    result => result.map(|_| false),
                 }
             }
             Expr::Cast { expr: inner, .. } => self.casts(expression, inner),
-            Expr::Function(function) => {
-                if !last_name(&function.name).is_some_and(|name| selects_argument(&name)) {
-                    return Ok(true);
-                }
-                for argument in plain_arguments(function) {
-                    if self.computes(argument)? {
-                        return Ok(true);
+            Expr::Function(function) => match &function.args {
+                FunctionArguments::List(list)
+                    if last_name(&function.name).is_some_and(|name| selects_argument(&name)) =>
+                {
+                    for argument in plain_arguments(list) {
+                        if self.computes(argument)? {
+                            return Ok(true);
+                        }
                     }
+                    Ok(false)
                 }
-                Ok(false)
-            }
+                _ => Ok(true),
+            },
             Expr::Case {
                 conditions,
                 else_result,
@@ -435,14 +464,10 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         self.computes(inner)
     }
 
-    /// Whether `expression` is a computed floating-point value.
-    fn computed_float(&self, expression: &Expr) -> Result<bool, LookupError> {
-        Ok(self.is_float(expression)? && self.computes(expression)?)
-    }
-
     /// What the values `left` and `right`, compared by exact equality, hold,
     /// with the value a finding names, or `None` for a comparison exact
-    /// whatever rounding ran.
+    /// whatever rounding ran. A finding on stored values names the
+    /// floating-point one that is no literal.
     fn pair<'e>(
         &self,
         left: &'e Expr,
@@ -451,7 +476,8 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         if is_non_finite_literal(left) || is_non_finite_literal(right) {
             return Ok(None);
         }
-        let left_computed = self.computed_float(left)?;
+        let left_float = self.is_float(left)?;
+        let left_computed = left_float && self.computes(left)?;
         let right_computed = self.computed_float(right)?;
         if is_zero_literal(left) {
             return Ok(right_computed.then_some((Operands::Computed, right)));
@@ -463,11 +489,16 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
             (Operands::Computed, left)
         } else if right_computed {
             (Operands::Computed, right)
-        } else if is_literal(left) {
-            (Operands::Stored, right)
-        } else {
+        } else if left_float && !is_literal(left) || is_literal(right) {
             (Operands::Stored, left)
+        } else {
+            (Operands::Stored, right)
         }))
+    }
+
+    /// Whether `expression` is a computed floating-point value.
+    fn computed_float(&self, expression: &Expr) -> Result<bool, LookupError> {
+        Ok(self.is_float(expression)? && self.computes(expression)?)
     }
 
     /// Whether `application`, comparing `left` with each of `rights`,
@@ -506,10 +537,10 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         };
         let mut strongest: Option<(Operands, &Expr)> = None;
         for application in &applications {
-            if !matches!(application.name().name(), "=" | "<>" | "==" | "!=") {
-                continue;
-            }
-            let Some(left) = application.left() else {
+            let Some(left) = application
+                .left()
+                .filter(|_| matches!(application.name().name(), "=" | "<>" | "==" | "!="))
+            else {
                 continue;
             };
             let elements: Vec<&Expr>;
@@ -582,9 +613,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
     /// Notes that `call` ranks over the window named `name` of the
     /// innermost `SELECT`, whose ordering is read once the `SELECT` ends.
     fn named_ranking(&mut self, call: &Function, name: &str) {
-        if let Some(rankings) = self.rankings.last_mut() {
-            rankings.push((call.to_string(), name.to_owned()));
-        }
+        self.rankings.push((call.to_string(), name.to_owned()));
     }
 
     /// Records the equalities of the call `expression` makes, an aggregate
@@ -596,7 +625,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         if let FunctionArguments::List(list) = &function.args
             && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
         {
-            for argument in plain_arguments(function) {
+            for argument in plain_arguments(list) {
                 self.single(&Site::DistinctArgument(function), argument)?;
             }
         }
@@ -672,20 +701,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         rankings: Vec<(String, String)>,
     ) -> Result<(), LookupError> {
         for (call, name) in rankings {
-            let Some(window) =
-                select
-                    .named_window
-                    .iter()
-                    .find_map(|definition| match &definition.1 {
-                        NamedWindowExpr::WindowSpec(window) if definition.0.value == name => {
-                            Some(window)
-                        }
-                        _ => None,
-                    })
-            else {
-                continue;
-            };
-            for item in &window.order_by {
+            for item in window_ordering(select, &name) {
                 self.single(&Site::Ties(&call), &item.expr)?;
             }
         }
@@ -710,13 +726,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         if compares && !judged {
             let mut selects = Vec::new();
             combined_selects(body, &mut selects);
-            let width = selects
-                .first()
-                .and_then(|select| match select {
-                    SetExpr::Select(select) => Some(select.projection.len()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let width = selects.first().map_or(0, |select| select.projection.len());
             for position in 0..width {
                 let site = Site::SetColumn {
                     operation: body,
@@ -724,7 +734,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
                 };
                 let mut strongest: Option<(Operands, &Expr)> = None;
                 for select in &selects {
-                    let Some(output) = projected(select, position) else {
+                    let Some(output) = selected(select, position) else {
                         continue;
                     };
                     if is_literal(output) || !self.is_float(output)? {
@@ -773,14 +783,14 @@ impl<DB: DatabaseLike, L> Visitor for Equalities<'_, '_, '_, DB, L> {
     }
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<LookupError> {
-        self.rankings.push(Vec::new());
+        let enclosing = std::mem::take(&mut self.rankings);
+        self.enclosing_rankings.push(enclosing);
         flow(self.select(select))
     }
 
     fn post_visit_select(&mut self, select: &Select) -> ControlFlow<LookupError> {
-        let Some(rankings) = self.rankings.pop() else {
-            return ControlFlow::Continue(());
-        };
+        let enclosing = self.enclosing_rankings.pop().unwrap_or_default();
+        let rankings = std::mem::replace(&mut self.rankings, enclosing);
         flow(self.named_ties(select, rankings))
     }
 }
@@ -796,6 +806,7 @@ fn equalities<DB: DatabaseLike, V: Visit + ?Sized, L>(
         context,
         locate,
         rankings: Vec::new(),
+        enclosing_rankings: Vec::new(),
         found: Vec::new(),
     };
     if let ControlFlow::Break(error) = walk(node, &mut equalities) {
