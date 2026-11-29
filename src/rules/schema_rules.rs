@@ -22,6 +22,8 @@ mod catalogue_rules;
 mod exposure_rules;
 mod extension_without_version;
 pub use extension_without_version::ExtensionWithoutVersion;
+mod geometric_comparisons;
+pub use geometric_comparisons::{FuzzyGeometricEquality, GeometricMeasureComparison};
 mod implicit_conversion;
 mod implicit_precedence;
 mod inner_join_nullable_foreign_key;
