@@ -69,6 +69,14 @@ fn between_on_a_time_column_is_reported() {
                 "SELECT id FROM events WHERE at BETWEEN $1 AND $2 UNION SELECT id FROM events WHERE slot BETWEEN $3 AND $4",
                 &["at BETWEEN $1 AND $2", "slot BETWEEN $3 AND $4"],
             ),
+            (
+                "SELECT id FROM events WHERE at + INTERVAL '1 hour' BETWEEN $1 AND $2",
+                &["at + INTERVAL '1 hour' BETWEEN $1 AND $2"],
+            ),
+            (
+                "SELECT id FROM events WHERE COALESCE(local_at, LOCALTIMESTAMP) BETWEEN $1 AND $2",
+                &["COALESCE(local_at, LOCALTIMESTAMP) BETWEEN $1 AND $2"],
+            ),
             ("SELECT id FROM events WHERE day BETWEEN $1 AND $2", &[]),
             ("SELECT id FROM events WHERE score BETWEEN 1 AND 10", &[]),
             (
