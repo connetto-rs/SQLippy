@@ -6,10 +6,14 @@ use std::ops::ControlFlow;
 use sql_traits::errors::LookupError;
 use sqlparser::ast::{
     Expr, FromTable, JoinConstraint, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableFactor, TableWithJoins, UpdateTableFromKind, Value, Visit, Visitor,
+    Statement, TableFactor, TableWithJoins, UnaryOperator, UpdateTableFromKind, Value, Visit,
+    Visitor,
 };
 
-use crate::rules::{cte_support::join_constraint, walk_support::walk};
+use crate::{
+    engine::Engine,
+    rules::{cte_support::join_constraint, walk_support::walk},
+};
 
 /// Where a query or statement reads an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,11 +170,19 @@ pub(crate) fn selected(select: &Select, position: usize) -> Option<&Expr> {
 }
 
 /// The projection item of `select` an output ordinal such as the `1` of
-/// `GROUP BY 1` or `ORDER BY (1)` names. A cast or a sign makes the item a
-/// constant, as in `GROUP BY 1::INT` or `GROUP BY +1`.
-pub(crate) fn ordinal<'s>(select: &'s Select, mut item: &Expr) -> Option<&'s Expr> {
-    while let Expr::Nested(inner) = item {
-        item = inner;
+/// `GROUP BY 1` or `ORDER BY (1)` names on `engine`. A cast makes the item a
+/// constant, as in `GROUP BY 1::INT`, and so does a sign on PostgreSQL, as
+/// in `GROUP BY +1`, which SQLite reads as column 1.
+pub(crate) fn ordinal<'s>(select: &'s Select, mut item: &Expr, engine: Engine) -> Option<&'s Expr> {
+    loop {
+        match item {
+            Expr::Nested(inner) => item = inner,
+            Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } if engine == Engine::Sqlite => item = expr,
+            _ => break,
+        }
     }
     let Expr::Value(literal) = item else {
         return None;

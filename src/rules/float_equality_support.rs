@@ -20,6 +20,7 @@ use sqlparser::ast::{
 };
 
 use crate::{
+    engine::Engine,
     error::Interruption,
     rules::{
         clause_support::{compares_rows, flow, ordinal, projected},
@@ -317,6 +318,9 @@ fn window_ordering<'s>(select: &'s Select, name: &str) -> &'s [OrderByExpr] {
 /// context.
 struct Equalities<'c, 'q, 'db, DB: DatabaseLike, L> {
     context: &'c ExpressionContext<'q, 'db, DB>,
+    /// The engine the expressions run on, which decides what an output
+    /// ordinal is.
+    engine: Engine,
     /// Locates the node an equality sits at.
     locate: fn(&dyn Display) -> L,
     /// Each ranking call over a window the innermost `SELECT` names, with
@@ -810,7 +814,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
                     }
                 }
                 _ => {
-                    let output = ordinal(select, item).unwrap_or(item);
+                    let output = ordinal(select, item, self.engine).unwrap_or(item);
                     self.single(&Site::Grouping(item), output)?;
                 }
             }
@@ -942,14 +946,16 @@ impl<DB: DatabaseLike, L> Visitor for Equalities<'_, '_, '_, DB, L> {
 }
 
 /// The exact floating-point equalities of `node`, whose expressions
-/// `context` binds and types, each located by `locate`.
+/// `context` binds and types for `engine`, each located by `locate`.
 fn equalities<DB: DatabaseLike, V: Visit + ?Sized, L>(
     context: &ExpressionContext<'_, '_, DB>,
+    engine: Engine,
     node: &V,
     locate: fn(&dyn Display) -> L,
 ) -> Result<Vec<Equality<L>>, LookupError> {
     let mut equalities = Equalities {
         context,
+        engine,
         locate,
         rankings: Vec::new(),
         enclosing_rankings: Vec::new(),
@@ -968,12 +974,12 @@ impl TypedFinder for Operands {
 
     fn find<DB: DatabaseLike, V: Visit + ?Sized>(
         &self,
-        _database: &DB,
+        database: &DB,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
-        Ok(equalities(context, node, |_| ())?
+        Ok(equalities(context, Engine::of(database), node, |_| ())?
             .into_iter()
             .filter(|equality| equality.operands == *self)
             .map(|equality| equality.finding)
@@ -1008,7 +1014,9 @@ pub(crate) fn check_statement<DB: DatabaseLike>(
         database,
         IdentifierCase::Folded,
     )?;
-    for equality in equalities(&context, statement, |node| node.to_string())? {
+    for equality in equalities(&context, Engine::of(database), statement, |node| {
+        node.to_string()
+    })? {
         if equality.operands == operands {
             reporter.statement(
                 statement,
