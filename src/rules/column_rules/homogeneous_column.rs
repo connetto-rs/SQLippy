@@ -47,29 +47,31 @@ rule_definition!(
     /// A column that may hold `NULL` is reported as holding the value or
     /// `NULL`, a nullness its other columns state already.
     ///
-    /// # The subtype discriminator copy
+    /// # The discriminator copy
     ///
-    /// One homogeneous column is left silent, the copy `d` of a supertype's
-    /// discriminator `t` through which a subtype `S` keys itself to the rows
-    /// of one kind in its supertype `T`, as in
+    /// One homogeneous column is left silent, the copy `d` of a varying
+    /// column `t` through which a table `S` keys itself to the rows of `T`
+    /// whose `t` holds the value of `d`, as in
     /// `FOREIGN KEY (id, kind) REFERENCES grantees (id, kind)` with `kind`
-    /// generated as `'user'`. It is skipped only when all of these hold.
+    /// generated as `'user'`, or a slot reference
+    /// `FOREIGN KEY (slot_id, template_id, slot_role_id) REFERENCES slots (id, template_id, role_id)`
+    /// with `slot_role_id` generated as `'input'`. The key may carry any
+    /// other columns. It is skipped only when all of these hold.
     ///
     /// - `d` cannot hold `NULL`, and exactly one foreign key of `S` holds it,
-    ///   enforced and validated, whose referencing columns are the primary
-    ///   key of `S` plus `d`.
-    /// - That key references the primary key of `T` plus `t`, which `T`
-    ///   declares unique without a predicate as every referenced key must
-    ///   be, and `t` is not homogeneous in `T`.
+    ///   enforced, validated and not self-referential. The key is
+    ///   `MATCH FULL` or none of its other referencing columns may hold
+    ///   `NULL`, so it checks every row.
+    /// - `t` is not homogeneous in `T`.
     /// - `d` is in no key, index or index predicate of `S`, and every
     ///   conjunct of a check of `S` that names it fixes it to its value.
     ///
-    /// Every other homogeneous column of `S` is still reported, one inside
-    /// its primary key included.
+    /// A table may hold several copies, one per key. Every other homogeneous
+    /// column of `S` is still reported, one inside its primary key included.
     ///
     /// The copy exists because PostgreSQL offers no declarative way to say
-    /// that a subtype row references a supertype row of one kind. A foreign
-    /// key compares stored columns only, so it cannot hold a literal, and its
+    /// that a row references a row of one kind. A foreign key compares
+    /// stored columns only, so it cannot hold a literal, and its
     /// referenced columns must be a non-deferrable unique or primary key
     /// constraint or a non-partial unique index, so it cannot target
     /// `UNIQUE (id) WHERE kind = 'user'`. PostgreSQL 18 refuses virtual
@@ -230,6 +232,23 @@ fn homogeneous<'db, DB: DatabaseLike>(
     found
 }
 
+/// Whether `foreign_key` is enforced and validated and checks every row
+/// where `column` holds a value, being `MATCH FULL` or leaving no other
+/// referencing column able to hold `NULL`, since `MATCH SIMPLE` checks
+/// nothing on a row with a `NULL` in the key.
+fn checks_every_row<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    foreign_key: &'db DB::ForeignKey,
+    column: &DB::Column,
+) -> Result<bool, LookupError> {
+    Ok(foreign_key.is_enforced(database)
+        && foreign_key.is_validated(database)?
+        && (foreign_key.match_full(database)
+            || nullable_host_columns(database, foreign_key)?
+                .into_iter()
+                .all(|host| host == column)))
+}
+
 /// How `column` holds one value through an enforced and validated foreign
 /// key checking every row where it holds a value, pairing it with a
 /// homogeneous column.
@@ -240,13 +259,7 @@ fn referenced<'db, DB: DatabaseLike>(
     visiting: &mut Vec<&'db DB::Column>,
 ) -> Result<Option<Homogeneous<'db, DB::Column>>, LookupError> {
     for foreign_key in column.foreign_keys(database)? {
-        if !foreign_key.is_enforced(database)
-            || !foreign_key.is_validated(database)?
-            || !(foreign_key.match_full(database)
-                || nullable_host_columns(database, foreign_key)?
-                    .into_iter()
-                    .all(|host| host == column))
-        {
+        if !checks_every_row(database, foreign_key, column)? {
             continue;
         }
         for (host, target) in foreign_key
@@ -283,17 +296,19 @@ fn indexes<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
             .is_some_and(|predicate| mentions(predicate, stored)))
 }
 
-/// Whether `column`, holding `value` on every row and never `NULL`, is the
-/// copy of a supertype's discriminator its table keys itself to the
-/// supertype through, as [`HomogeneousColumn`] lays the pattern out.
+/// Whether `column`, holding `value` on every row and never `NULL`, is a
+/// discriminator copy its table keys a reference through, as
+/// [`HomogeneousColumn`] lays the pattern out.
 fn discriminator_copy<'db, DB: DatabaseLike>(
     database: &'db DB,
     column: &'db DB::Column,
     value: &Expr,
 ) -> Result<bool, LookupError> {
     let table = column.table(database);
-    let primary_key: Vec<_> = table.primary_key_columns(database)?.collect();
-    if primary_key.is_empty() || primary_key.contains(&column) {
+    if table
+        .primary_key_columns(database)?
+        .any(|key| key == column)
+    {
         return Ok(false);
     }
     let mut pairings = Vec::new();
@@ -310,32 +325,10 @@ fn discriminator_copy<'db, DB: DatabaseLike>(
     let &[(foreign_key, discriminator)] = pairings.as_slice() else {
         return Ok(false);
     };
-    if !foreign_key.is_enforced(database)
-        || !foreign_key.is_validated(database)?
+    if !checks_every_row(database, foreign_key, column)?
         || foreign_key.is_self_referential(database)?
+        || homogeneous(database, discriminator, &mut Vec::new())?.is_some()
     {
-        return Ok(false);
-    }
-    let hosts: Vec<_> = foreign_key.host_columns(database)?.collect();
-    let targets: Vec<_> = foreign_key.referenced_columns(database)?.collect();
-    if hosts.len() != primary_key.len() + 1
-        || hosts
-            .iter()
-            .any(|host| *host != column && !primary_key.contains(host))
-    {
-        return Ok(false);
-    }
-    let supertype = foreign_key.referenced_table(database)?;
-    let supertype_key: Vec<_> = supertype.primary_key_columns(database)?.collect();
-    if targets.len() != supertype_key.len() + 1
-        || supertype_key.contains(&discriminator)
-        || targets
-            .iter()
-            .any(|target| *target != discriminator && !supertype_key.contains(target))
-    {
-        return Ok(false);
-    }
-    if homogeneous(database, discriminator, &mut Vec::new())?.is_some() {
         return Ok(false);
     }
     let stored = column.stored_column_name();
