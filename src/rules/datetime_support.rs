@@ -6,8 +6,8 @@ use std::{fmt::Display, ops::ControlFlow};
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ArraySource, ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase,
-        JoinComparison, Operand, OperandType, OperatorResolution,
+        ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, JoinComparison,
+        OperandType, OperatorResolution,
     },
     traits::{ColumnLike, DatabaseLike},
 };
@@ -29,6 +29,7 @@ use crate::{
         float_equality_support::compares_rows,
         ladder_support::listed_arguments,
         literal_support::text_literal,
+        operand_support::right_values,
         typed_site_support::{TypedFinder, TypedFinding},
         walk_support::walk,
     },
@@ -393,17 +394,10 @@ pub(crate) fn equalities<'n, DB: DatabaseLike>(
             }),
             _ => None,
         };
-        let rights: Vec<&Expr> = match application.right() {
-            Operand::Any(ArraySource::Node(Expr::Array(array)))
-            | Operand::All(ArraySource::Node(Expr::Array(array))) => array.elem.iter().collect(),
-            Operand::Node(node)
-            | Operand::Any(ArraySource::Node(node))
-            | Operand::All(ArraySource::Node(node)) => vec![*node],
-            Operand::Any(ArraySource::Built(elements))
-            | Operand::All(ArraySource::Built(elements)) => elements.clone(),
-            Operand::Output { query, column } => operand_values(&query.body, *column),
-            Operand::Call(_) => Vec::new(),
-        };
+        let rights = right_values(application.right(), |query, column| {
+            operand_values(&query.body, column)
+        })
+        .unwrap_or_default();
         found.extend(
             rights
                 .into_iter()
