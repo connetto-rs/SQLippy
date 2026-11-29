@@ -23,7 +23,7 @@ use crate::{
     rules::{
         cte_support::stored_table,
         expression_site_support::body_statements,
-        function_reach_support::{literal_key, split},
+        function_reach_support::{calls_catalog, literal_key},
         literal_support::text_literal,
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         trigger_support::evaluated,
@@ -157,17 +157,6 @@ impl FlowState for Snapshot {
     }
 }
 
-/// Whether `expression` calls one of `names` in `pg_catalog`.
-fn calls_catalog(expression: &Expr, names: &[&str]) -> bool {
-    let Expr::Function(function) = expression else {
-        return false;
-    };
-    split(&function.name).is_some_and(|(schema, name)| {
-        schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
-            && names.iter().any(|sought| sought.eq_ignore_ascii_case(name))
-    })
-}
-
 /// Whether `expression` reads the transaction's isolation level, directly
 /// or through a variable assigned it.
 fn reads_isolation(expression: &Expr, variables: &HashSet<String>) -> bool {
@@ -175,7 +164,7 @@ fn reads_isolation(expression: &Expr, variables: &HashSet<String>) -> bool {
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => reads_isolation(inner, variables),
         Expr::Identifier(ident) => variables.contains(&ident.value.to_lowercase()),
         Expr::Function(function) => {
-            calls_catalog(expression, &["current_setting"])
+            calls_catalog(function, "current_setting")
                 && literal_key(function)
                     .is_some_and(|key| key.eq_ignore_ascii_case("transaction_isolation"))
         }
@@ -358,10 +347,12 @@ impl<DB: DatabaseLike> Visitor for Fragment<'_, DB> {
     }
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
-        if calls_catalog(expression, &ADVISORY_LOCKS) {
-            self.locks.push(Held::Advisory(expression.to_string()));
-        } else if let Expr::Function(call) = expression {
-            self.called(call.into());
+        if let Expr::Function(call) = expression {
+            if ADVISORY_LOCKS.iter().any(|name| calls_catalog(call, name)) {
+                self.locks.push(Held::Advisory(expression.to_string()));
+            } else {
+                self.called(call.into());
+            }
         }
         ControlFlow::Continue(())
     }

@@ -58,6 +58,8 @@ fn reads_before_the_lock_and_functions_without_locks_are_not_reported() {
         format!("BEGIN {CHECK} PERFORM pg_advisory_xact_lock(1); END"),
         "BEGIN PERFORM pg_advisory_xact_lock(1); INSERT INTO slots VALUES (slot, true); END"
             .to_owned(),
+        format!("BEGIN PERFORM \"PG_ADVISORY_XACT_LOCK\"(1); {CHECK} END"),
+        format!("BEGIN PERFORM \"PG_CATALOG\".pg_advisory_xact_lock(1); {CHECK} END"),
     ] {
         assert!(findings(&plpgsql(&body)).is_empty(), "{body}");
     }
@@ -107,6 +109,12 @@ fn guards_that_let_repeatable_read_through_or_follow_the_lock_do_not_count() {
         ),
         format!(
             "BEGIN IF current_setting('search_path') NOT IN ('read committed', 'serializable') THEN RAISE EXCEPTION 'path'; END IF; PERFORM pg_advisory_xact_lock(1); {CHECK} END"
+        ),
+        format!(
+            "BEGIN IF \"PG_CATALOG\".current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION 'rc'; END IF; PERFORM pg_advisory_xact_lock(1); {CHECK} END"
+        ),
+        format!(
+            "BEGIN IF \"CURRENT_SETTING\"('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION 'rc'; END IF; PERFORM pg_advisory_xact_lock(1); {CHECK} END"
         ),
     ] {
         assert_eq!(findings(&plpgsql(&body)).len(), 1, "{body}");
