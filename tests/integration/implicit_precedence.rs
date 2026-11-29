@@ -168,13 +168,15 @@ fn schema_expression_sites_require_grouping() {
     assert_eq!(constrainer.diagnostics(&database).len(), 5);
 }
 
-/// SQLite pattern operators share the comparison exemptions.
+/// SQLite pattern operators and binary `IS` share the comparison exemptions.
 #[test]
 fn sqlite_pattern_operators_follow_comparison_layers() {
     let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
     let database = ParserDB::parse::<SQLiteDialect>(SCHEMA).unwrap();
     for comparison in [
         "GLOB",
+        "IS",
+        "IS NOT",
         "MATCH",
         "REGEXP",
         "NOT REGEXP",
@@ -186,6 +188,7 @@ fn sqlite_pattern_operators_follow_comparison_layers() {
             (format!("a + b {comparison} 'x'"), 0),
             (format!("a {comparison} 'x' AND b = c"), 0),
             (format!("a || b {comparison} 'x'"), 1),
+            (format!("a {comparison} b = c"), 1),
         ] {
             let query = format!("SELECT a FROM t WHERE {expression}");
             let statements =
