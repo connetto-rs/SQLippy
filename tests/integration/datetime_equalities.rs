@@ -327,6 +327,130 @@ fn values_compared_for_equality_with_the_current_time_are_reported() {
 }
 
 #[test]
+fn catalog_clock_names_respect_function_qualification() {
+    let schema = format!(
+        "{EVENTS}
+         CREATE SCHEMA \"PG_CATALOG\";
+         CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
+         CREATE FUNCTION \"NOW\"() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
+         CREATE FUNCTION \"PG_CATALOG\".now() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
+         CREATE FUNCTION public.date_trunc(text, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT $2';
+         CREATE FUNCTION \"DATE_TRUNC\"(text, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT $2';"
+    );
+    check_query_rule(
+        &schema,
+        CurrentTimeEquality::default(),
+        &[
+            ("SELECT at = public.now() FROM events", &[]),
+            ("SELECT at = \"NOW\"() FROM events", &[]),
+            ("SELECT at = \"PG_CATALOG\".now() FROM events", &[]),
+            (
+                "SELECT at = public.date_trunc('minute', now()) FROM events",
+                &[],
+            ),
+            (
+                "SELECT at = \"DATE_TRUNC\"('minute', now()) FROM events",
+                &[],
+            ),
+            (
+                "SELECT at = pg_catalog.now() FROM events",
+                &["at = pg_catalog.now()"],
+            ),
+            (
+                "SELECT at = \"pg_catalog\".\"now\"() FROM events",
+                &["at = \"pg_catalog\".\"now\"()"],
+            ),
+            ("SELECT at = now() FROM events", &["at = now()"]),
+        ],
+    );
+    check_query_rule(
+        &schema,
+        TimestampDateEquality::default(),
+        &[
+            ("SELECT at = public.date_trunc('day', at) FROM events", &[]),
+            ("SELECT at = \"DATE_TRUNC\"('day', at) FROM events", &[]),
+            (
+                "SELECT at = pg_catalog.date_trunc('day', at) FROM events",
+                &["at = pg_catalog.date_trunc('day', at)"],
+            ),
+            (
+                "SELECT at = date_trunc('day', at) FROM events",
+                &["at = date_trunc('day', at)"],
+            ),
+        ],
+    );
+    check_query_rule(
+        &schema,
+        SessionTimeZoneDependence::default(),
+        &[
+            ("SELECT public.date_trunc('day', at) FROM events", &[]),
+            ("SELECT \"DATE_TRUNC\"('day', at) FROM events", &[]),
+            (
+                "SELECT pg_catalog.date_trunc('day', at) FROM events",
+                &["pg_catalog.date_trunc('day', at)"],
+            ),
+            (
+                "SELECT date_trunc('day', at) FROM events",
+                &["date_trunc('day', at)"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn user_functions_do_not_cancel_session_zone_conversions() {
+    let schema = format!(
+        "{EVENTS}
+         CREATE FUNCTION public.to_char(timestamptz, text) RETURNS text LANGUAGE sql AS 'SELECT $1::text';
+         CREATE FUNCTION \"TO_CHAR\"(timestamptz, text) RETURNS text LANGUAGE sql AS 'SELECT $1::text';
+         CREATE FUNCTION public.date_part(text, timestamptz) RETURNS double precision LANGUAGE sql AS 'SELECT extract(epoch FROM $2)';
+         CREATE FUNCTION \"DATE_PART\"(text, timestamptz) RETURNS double precision LANGUAGE sql AS 'SELECT extract(epoch FROM $2)';
+         CREATE FUNCTION public.date_trunc(text, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT $2 + INTERVAL ''12 hours''';"
+    );
+    check_query_rule(
+        &schema,
+        SessionTimeZoneDependence::default(),
+        &[
+            (
+                "SELECT public.to_char(day::timestamptz, 'YYYY') FROM events",
+                &["day::TIMESTAMPTZ"],
+            ),
+            (
+                "SELECT \"TO_CHAR\"(day::timestamptz, 'YYYY') FROM events",
+                &["day::TIMESTAMPTZ"],
+            ),
+            (
+                "SELECT public.date_part('year', day::timestamptz) FROM events",
+                &["day::TIMESTAMPTZ"],
+            ),
+            (
+                "SELECT \"DATE_PART\"('year', day::timestamptz) FROM events",
+                &["day::TIMESTAMPTZ"],
+            ),
+            (
+                "SELECT public.date_trunc('day', day::timestamptz)::date FROM events",
+                &[
+                    "public.date_trunc('day', day::TIMESTAMPTZ)::DATE",
+                    "day::TIMESTAMPTZ",
+                ],
+            ),
+            (
+                "SELECT pg_catalog.to_char(day::timestamptz, 'YYYY') FROM events",
+                &[],
+            ),
+            (
+                "SELECT pg_catalog.date_part('year', day::timestamptz) FROM events",
+                &[],
+            ),
+            (
+                "SELECT pg_catalog.date_trunc('day', day::timestamptz)::date FROM events",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn sqlite_values_compared_with_the_current_time_are_reported() {
     let check = |sql: &str| sqlite_objects(CurrentTimeEquality::default(), SQLITE_EVENTS, sql);
     for (sql, object) in [
@@ -661,5 +785,21 @@ fn columns_a_join_merges_are_compared_for_equality() {
         ),
     ] {
         assert_eq!(check(sql), objects, "{sql}");
+    }
+}
+
+#[test]
+fn immutable_user_clocks_do_not_make_checks_time_dependent() {
+    let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
+    for name in ["public.now", "\"NOW\"", "\"PG_CATALOG\".now"] {
+        let schema = format!(
+            "CREATE SCHEMA \"PG_CATALOG\";
+             CREATE FUNCTION {name}() RETURNS timestamptz LANGUAGE sql IMMUTABLE AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
+             CREATE TABLE events (at timestamptz CHECK (at > {name}()));"
+        );
+        assert!(
+            findings(&constrainer, "time_dependent_check", &schema).is_empty(),
+            "{name}"
+        );
     }
 }
