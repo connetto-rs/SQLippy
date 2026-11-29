@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use sql_traits::{errors::LookupError, traits::DatabaseLike};
 use sqlparser::ast::{
     BinaryOperator, Cte, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectNamePart, Query, Statement, Value, Visit, Visitor,
+    Ident, Query, Statement, Value, Visit, Visitor,
 };
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
     rules::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
+        function_reach_support::calls_catalog,
         policy_support::{conjuncts, unnested},
         walk_support::walk,
     },
@@ -192,7 +193,7 @@ fn searches(recursive: &RecursiveItem<'_>, column: &Ident, found: &Expr) -> bool
             },
         ) if ["instr", "strpos"]
             .iter()
-            .any(|known| called(function, known)) =>
+            .any(|known| calls_catalog(function, known)) =>
         {
             let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(text)),
@@ -269,30 +270,7 @@ fn accumulates(function: &Function) -> bool {
         "concat_ws",
     ]
     .iter()
-    .any(|known| called(function, known))
-}
-
-/// Whether `function` calls the catalog function `known`, unqualified or in
-/// `pg_catalog`.
-fn called(function: &Function, known: &str) -> bool {
-    let named = match function.name.0.as_slice() {
-        [ObjectNamePart::Identifier(named)] => named,
-        [
-            ObjectNamePart::Identifier(schema),
-            ObjectNamePart::Identifier(named),
-        ] if spelled(schema, "pg_catalog") => named,
-        _ => return false,
-    };
-    spelled(named, known)
-}
-
-/// Whether `identifier` names the lowercase catalog name `known`.
-fn spelled(identifier: &Ident, known: &str) -> bool {
-    if identifier.quote_style.is_none() {
-        identifier.value.eq_ignore_ascii_case(known)
-    } else {
-        identifier.value == known
-    }
+    .any(|known| calls_catalog(function, known))
 }
 
 /// Whether no working table column `limit` reads grows, so the cap cannot
