@@ -132,6 +132,10 @@ fn mixed_operands_are_reported() {
             "mailed('a@b.c')",
             "`mailed('a@b.c')`, which reads the string `'a@b.c'` as `email`",
         ),
+        (
+            "padded IN (SELECT label FROM t)",
+            "`padded IN (SELECT label FROM t)`, which converts `padded` from `bpchar` to `text`",
+        ),
     ] {
         let sql = format!("SELECT 1 FROM t WHERE {expression}");
         assert_eq!(

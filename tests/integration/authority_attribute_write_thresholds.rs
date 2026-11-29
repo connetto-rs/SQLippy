@@ -222,7 +222,7 @@ fn membership_requires_a_literal_bound_from_a_scalar_helper_projection() {
 #[test]
 fn authority_arm_requires_stored_columns_and_matching_write_key() {
     for predicate in [
-        "d.writers_can_share AND (d.id || '') IN (SELECT docs_with('writer'))",
+        "d.writers_can_share AND (d.id || '')::UUID IN (SELECT docs_with('writer'))",
         "true AND d.id IN (SELECT docs_with('writer'))",
     ] {
         assert_eq!(
@@ -236,7 +236,7 @@ fn authority_arm_requires_stored_columns_and_matching_write_key() {
     }
     for predicate in [
         "true",
-        "(id || '') IN (SELECT docs_with('writer'))",
+        "(id || '')::UUID IN (SELECT docs_with('writer'))",
         "other_id IN (SELECT docs_with('writer'))",
     ] {
         let sql = format!("{SCHEMA} CREATE POLICY docs_update ON docs FOR UPDATE TO authenticated USING ({predicate});").replace("id UUID PRIMARY KEY", "id UUID PRIMARY KEY, other_id UUID");

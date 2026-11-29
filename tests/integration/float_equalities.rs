@@ -134,6 +134,14 @@ fn comparisons_of_computed_values_are_suspicious() {
             "SELECT id FROM m WHERE (d * 3 = 0.3)",
             "`d * 3 = 0.3`, which compares the computed floating-point value `d * 3` by exact equality",
         ),
+        (
+            "SELECT id FROM m WHERE 0.3 IN (SELECT d * 3 FROM m)",
+            "`0.3 IN (SELECT d * 3 FROM m)`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
+        (
+            "SELECT id FROM m WHERE d * 3 = ANY (SELECT d FROM m UNION ALL SELECT r FROM m)",
+            "`d * 3 = ANY(SELECT d FROM m UNION ALL SELECT r FROM m)`, which compares the computed floating-point value `d * 3` by exact equality",
+        ),
     ]);
 }
 
@@ -278,6 +286,10 @@ fn equalities_on_stored_values_are_pedantic() {
             "SELECT i, d FROM m UNION SELECT 1, 0.5",
             "output 2 of `SELECT i, d FROM m UNION SELECT 1, 0.5`, which matches rows by exact equality of the floating-point value `d`",
         ),
+        (
+            "SELECT id FROM m WHERE 0.5 NOT IN (SELECT d FROM m)",
+            "`0.5 NOT IN (SELECT d FROM m)`, which compares the floating-point value `d` by exact equality",
+        ),
     ] {
         assert_eq!(
             statement_messages(&stored(), sql),
@@ -325,6 +337,38 @@ fn exact_comparisons_and_other_types_pass() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn view_columns_answer_for_their_definitions() {
+    let database = parse(&format!(
+        "{SCHEMA}
+        CREATE VIEW vc AS SELECT CAST(i AS DOUBLE PRECISION) AS x, d * 3 AS y,
+            CAST(d AS REAL) AS z, coalesce(d, r) AS c FROM m;"
+    ));
+    let found = |constrainer: GenericConstrainer<ParserDB>, sql: &str| {
+        messages(constrainer.statement_diagnostics(&database, &statement(sql)))
+    };
+    for (sql, column) in [
+        ("SELECT 1 FROM vc WHERE x = 0.3", "x"),
+        ("SELECT 1 FROM vc WHERE y = 0.3", "y"),
+        ("SELECT 1 FROM vc WHERE z = 0.3::REAL", "z"),
+    ] {
+        assert_eq!(
+            found(computed(), sql),
+            [format!(
+                "The statement uses `{}`, which compares the computed floating-point value `{column}` by exact equality, {COMPUTED}.",
+                &sql[23..]
+            )],
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        found(stored(), "SELECT 1 FROM vc WHERE c = 0.3"),
+        [format!(
+            "The statement uses `c = 0.3`, which compares the floating-point value `c` by exact equality, {STORED}."
+        )]
+    );
 }
 
 #[test]

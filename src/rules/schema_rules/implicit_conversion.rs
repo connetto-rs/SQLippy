@@ -423,7 +423,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                         findings.extend(self.judge(site, Value::Node(node), element, &[])?);
                     }
                 }
-                Operand::Call(_) => {
+                Operand::Call(_) | Operand::Output { .. } => {
                     if let Some((left, left_evidence)) = left {
                         findings.extend(self.operand(expression, left, left_evidence, None)?);
                     }

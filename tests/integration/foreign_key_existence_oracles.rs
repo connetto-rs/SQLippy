@@ -880,7 +880,7 @@ fn a_key_confined_to_the_seed_of_a_recursive_helper_the_referenced_rows_are_read
 #[test]
 fn a_key_a_recursive_helper_may_not_reach_is_reported() {
     let seed = "SELECT readable('reader')";
-    let pairs = "id IN (SELECT readable_pairs('reader'))";
+    let pairs = "id IN (SELECT (readable_pairs('reader')).template)";
     for (readable, body, check) in [
         (
             WALKED,
@@ -2128,12 +2128,12 @@ fn a_key_pair_a_policy_row_value_reads_from_one_readable_row_is_clean() {
         // A projection the reading cannot pair with the tested columns leaves the read unproven.
         (
             caller,
-            "(namespace_id, id) IN (SELECT * FROM invitations)",
+            "(namespace_id, id) IN (SELECT * FROM (SELECT organization_namespace_id, organization_id FROM invitations) invitation)",
             reported.clone(),
         ),
         (
             caller,
-            "id IN (SELECT * FROM invitations)",
+            "id IN (SELECT * FROM (SELECT organization_id FROM invitations) invitation)",
             reported.clone(),
         ),
         (

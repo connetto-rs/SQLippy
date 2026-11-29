@@ -52,7 +52,7 @@ fn not_in_over_non_null_or_filtered_columns_and_other_forms_pass() {
         "SELECT id FROM a WHERE team NOT IN (SELECT team FROM b)",
         "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b WHERE (a_id IS NOT NULL AND team > 0))",
         "SELECT id FROM a WHERE id IN (SELECT a_id FROM b)",
-        "SELECT id FROM a WHERE id NOT IN (SELECT a_id, team FROM b)",
+        "SELECT id FROM a WHERE (id, team) NOT IN (SELECT a_id, team FROM b)",
         "SELECT id FROM a WHERE id NOT IN (1, 2)",
         "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)",
         "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b WHERE (a_id::text || 'x') IS NOT NULL)",

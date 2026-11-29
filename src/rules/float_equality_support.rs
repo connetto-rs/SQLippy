@@ -438,7 +438,9 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
     /// Whether the cast `cast` of `inner` computes a value. A literal cast
     /// stays a literal, a cast from another type or narrowing `double
     /// precision` to `real` rounds, and a cast between values of one width,
-    /// or widening `real`, passes its operand's answer through.
+    /// or widening `real`, passes its operand's answer through. A cast in a
+    /// stored query the context does not type, such as the one defining a
+    /// view column, counts as a conversion.
     fn casts(&self, cast: &Expr, inner: &Expr) -> Result<bool, LookupError> {
         if is_literal(inner) {
             return Ok(false);
@@ -446,7 +448,7 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         let (Some(source), Some(target)) =
             (self.type_in_context(inner)?, self.type_in_context(cast)?)
         else {
-            return self.computes(inner);
+            return Ok(true);
         };
         if !is_float_type(&source) {
             return Ok(true);
@@ -556,6 +558,11 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
                 },
                 Operand::Any(ArraySource::Built(built))
                 | Operand::All(ArraySource::Built(built)) => built,
+                Operand::Output { query, column } => {
+                    // An output no plain item writes, as a set operation's, answers through the left value.
+                    elements = vec![projected(&query.body, *column).unwrap_or(left)];
+                    &elements
+                }
                 Operand::Call(_) => continue,
             };
             if !self.compares_floats(application, left, rights)? {
