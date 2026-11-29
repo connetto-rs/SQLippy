@@ -8,13 +8,13 @@ use sqlparser::ast::{Expr, Query};
 
 /// The values the right operand `right` of an operator brings, an array
 /// constructor and a built array element by element and a subquery's output
-/// column as `output` reads it, or `None` for a call PostgreSQL's grammar
-/// inserts.
+/// column as `output` reads it. A call PostgreSQL's grammar inserts brings
+/// none.
 pub(crate) fn right_values<'n, DB: DatabaseLike>(
     right: &Operand<'n, '_, DB>,
     output: impl FnOnce(&'n Query, usize) -> Vec<&'n Expr>,
-) -> Option<Vec<&'n Expr>> {
-    Some(match right {
+) -> Vec<&'n Expr> {
+    match right {
         Operand::Node(Expr::Array(array))
         | Operand::Any(ArraySource::Node(Expr::Array(array)))
         | Operand::All(ArraySource::Node(Expr::Array(array))) => array.elem.iter().collect(),
@@ -25,6 +25,6 @@ pub(crate) fn right_values<'n, DB: DatabaseLike>(
             elements.clone()
         }
         Operand::Output { query, column } => output(query, *column),
-        Operand::Call(_) => return None,
-    })
+        Operand::Call(_) => Vec::new(),
+    }
 }

@@ -396,8 +396,7 @@ pub(crate) fn equalities<'n, DB: DatabaseLike>(
         };
         let rights = right_values(application.right(), |query, column| {
             operand_values(&query.body, column)
-        })
-        .unwrap_or_default();
+        });
         found.extend(
             rights
                 .into_iter()
