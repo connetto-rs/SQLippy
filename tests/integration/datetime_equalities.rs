@@ -12,7 +12,8 @@ const EVENTS: &str = "CREATE TABLE events (
     at TIMESTAMPTZ,
     local_at TIMESTAMP,
     day DATE,
-    slot TIME
+    slot TIME,
+    ats TIMESTAMPTZ[]
 );";
 
 const SQLITE_EVENTS: &str = "CREATE TABLE events (
@@ -21,6 +22,7 @@ const SQLITE_EVENTS: &str = "CREATE TABLE events (
     stamped TEXT DEFAULT CURRENT_TIMESTAMP,
     day DATE,
     opened TEXT DEFAULT (date('now')),
+    due TEXT DEFAULT ('soon'),
     note TEXT
 );";
 
@@ -123,6 +125,24 @@ fn timestamps_compared_for_equality_with_dates_are_reported() {
                 &["local_at = date_trunc('day', now()) AT TIME ZONE 'UTC'"],
             ),
             (
+                "SELECT id FROM events WHERE local_at = ('2026-01-01')",
+                &["local_at = ('2026-01-01')"],
+            ),
+            (
+                "SELECT id FROM events WHERE local_at IN (VALUES (day))",
+                &["local_at IN (VALUES (day))"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn same_day_tests_and_ordering_are_not_reported() {
+    check_query_rule(
+        EVENTS,
+        TimestampDateEquality::default(),
+        &[
+            (
                 "SELECT id FROM events WHERE local_at = CURRENT_DATE + TIME '09:00'",
                 &[],
             ),
@@ -173,10 +193,38 @@ fn sqlite_dates_compared_with_dates_and_times_are_reported() {
         check("SELECT id FROM events WHERE at = datetime('now', 'start of day')"),
         ["at = datetime('now', 'start of day')"]
     );
-    assert_eq!(
-        check("SELECT id FROM events WHERE at = datetime(day, 'start of month', '+1 month')"),
-        ["at = datetime(day, 'start of month', '+1 month')"]
-    );
+    for (sql, object) in [
+        (
+            "SELECT id FROM events WHERE at = datetime(day, 'start of month', '+1 month')",
+            "at = datetime(day, 'start of month', '+1 month')",
+        ),
+        (
+            "SELECT id FROM events WHERE datetime('now', 'start of day') = at",
+            "datetime('now', 'start of day') = at",
+        ),
+        (
+            "SELECT id FROM events WHERE at = datetime('now', 'start of day', 'weekday 1')",
+            "at = datetime('now', 'start of day', 'weekday 1')",
+        ),
+        (
+            "SELECT id FROM events WHERE at = datetime(day)",
+            "at = datetime(day)",
+        ),
+        (
+            "SELECT id FROM events WHERE at = datetime('2026-01-01', '+1 day')",
+            "at = datetime('2026-01-01', '+1 day')",
+        ),
+        (
+            "SELECT id FROM events WHERE at = (date('now'))",
+            "at = (date('now'))",
+        ),
+        (
+            "SELECT id FROM events WHERE at = strftime('%Y-%m-%d %%H', 'now')",
+            "at = strftime('%Y-%m-%d %%H', 'now')",
+        ),
+    ] {
+        assert_eq!(check(sql), [object], "{sql}");
+    }
     assert_eq!(
         check("SELECT id FROM events WHERE strftime('%Y-%m-%d', at) IN (stamped)"),
         ["strftime('%Y-%m-%d', at) IN (stamped)"]
@@ -188,6 +236,13 @@ fn sqlite_dates_compared_with_dates_and_times_are_reported() {
         "SELECT id FROM events WHERE day = date('now')",
         "SELECT id FROM events WHERE note = day",
         "SELECT id FROM events WHERE at = datetime(day, 'start of day', '+9 hours')",
+        "SELECT id FROM events WHERE at = datetime('now', 'start of day', 'utc')",
+        "SELECT id FROM events WHERE at = note || ''",
+        "SELECT id FROM events WHERE at = due",
+        "SELECT 1 FROM (SELECT note AS t FROM events) AS s WHERE s.t = date('now')",
+        "WITH s AS (SELECT note AS t FROM events) SELECT 1 FROM s WHERE t = date('now')",
+        "SELECT note AS t FROM events WHERE t = date('now')",
+        "SELECT 1 FROM json_each('[]') AS j WHERE j.value = date('now')",
     ] {
         assert_eq!(check(silent), Vec::<String>::new(), "{silent}");
     }
@@ -245,6 +300,10 @@ fn values_compared_for_equality_with_the_current_time_are_reported() {
                 &["CASE at WHEN statement_timestamp() THEN 1 END"],
             ),
             (
+                "SELECT id FROM events WHERE at = INTERVAL '1 hour' + now()",
+                &["at = INTERVAL '1 hour' + now()"],
+            ),
+            (
                 "SELECT id FROM events WHERE at > now() - INTERVAL '1 hour'",
                 &[],
             ),
@@ -292,8 +351,12 @@ fn sqlite_values_compared_with_the_current_time_are_reported() {
             "at IS julianday('now')",
         ),
         (
-            "SELECT id FROM events WHERE note = strftime('%H:%M', 'now')",
-            "note = strftime('%H:%M', 'now')",
+            "SELECT id FROM events WHERE note = strftime('%H:%M:%S', 'now')",
+            "note = strftime('%H:%M:%S', 'now')",
+        ),
+        (
+            "SELECT id FROM events WHERE at = datetime('now', 'start of day', 'utc')",
+            "at = datetime('now', 'start of day', 'utc')",
         ),
         (
             "SELECT NULLIF(at, unixepoch()) FROM events",
@@ -318,6 +381,9 @@ fn sqlite_values_compared_with_the_current_time_are_reported() {
         "SELECT id FROM events WHERE at = datetime('now', 'start of month', '+1 day')",
         "SELECT id FROM events WHERE at = datetime(day)",
         "SELECT id FROM events WHERE at > datetime('now', '-1 hour')",
+        "SELECT id FROM events WHERE note = strftime('%H:%M', 'now')",
+        "SELECT id FROM events WHERE strftime('%H', 'now') = '09'",
+        "SELECT id FROM events WHERE at = lower(note)",
     ] {
         assert_eq!(check(silent), Vec::<String>::new(), "{silent}");
     }
@@ -421,6 +487,72 @@ fn conversions_that_read_the_session_time_zone_are_reported() {
             "SELECT (local_at AT TIME ZONE 'UTC') FROM events WHERE at > now()",
             &[],
         ),
+        ("SELECT local_at - at FROM events", &["local_at - at"]),
+        ("SELECT at - local_at FROM events", &["at - local_at"]),
+        (
+            "SELECT id FROM events WHERE at = ANY (ARRAY[local_at])",
+            &["at = ANY(ARRAY[local_at])"],
+        ),
+        ("SELECT COALESCE(at, id) FROM events", &[]),
+        (
+            "SELECT date_trunc('month', day) FROM events",
+            &["date_trunc('month', day)"],
+        ),
+        ("SELECT to_char(day, 'YYYY-MM-DD') FROM events", &[]),
+        (
+            "SELECT to_char(day, 'Day \"at\" HH24') FROM events",
+            &["to_char(day, 'Day \"at\" HH24')"],
+        ),
+        (
+            "SELECT to_char(date_trunc('week', day), 'IYYY-IW \"of\" Mon') FROM events",
+            &[],
+        ),
+        ("SELECT date_trunc('month', day)::DATE FROM events", &[]),
+        ("SELECT (local_at::TIMESTAMPTZ)::DATE FROM events", &[]),
+        ("SELECT extract(DAY FROM day::TIMESTAMPTZ) FROM events", &[]),
+        (
+            "SELECT date_part('dow', local_at::TIMESTAMPTZ) FROM events",
+            &[],
+        ),
+        ("SELECT at::DATE FROM events", &["at::DATE"]),
+        ("SELECT CAST('2026-01-01' AS DATE) FROM events", &[]),
+        (
+            "SELECT date_trunc('hour', day)::DATE FROM events",
+            &["date_trunc('hour', day)::DATE", "date_trunc('hour', day)"],
+        ),
+        ("UPDATE events SET ats = ARRAY[local_at]", &["ats"]),
+    ] {
+        assert_eq!(
+            statement_objects(&constrainer, &database, sql),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// Under America/Santiago `DATE '2026-09-06'::timestamptz` is `01:00-03`,
+/// so a time of day read back from a converted date depends on the zone.
+#[test]
+fn times_of_day_read_back_from_converted_dates_are_reported() {
+    let constrainer = query_rule(SessionTimeZoneDependence::default());
+    let database = crate::common::parse(EVENTS);
+    for (sql, expected) in [
+        (
+            "SELECT extract(HOUR FROM day::TIMESTAMPTZ) FROM events",
+            &["day::TIMESTAMPTZ"][..],
+        ),
+        (
+            "SELECT to_char(day, 'YYYY-MM-DD HH24:MI') FROM events",
+            &["to_char(day, 'YYYY-MM-DD HH24:MI')"],
+        ),
+        (
+            "SELECT date_part('epoch', day::TIMESTAMPTZ) FROM events",
+            &["day::TIMESTAMPTZ"],
+        ),
+        (
+            "SELECT (day::TIMESTAMPTZ)::TIMESTAMP FROM events",
+            &["(day::TIMESTAMPTZ)::TIMESTAMP", "day::TIMESTAMPTZ"],
+        ),
     ] {
         assert_eq!(
             statement_objects(&constrainer, &database, sql),
@@ -432,8 +564,9 @@ fn conversions_that_read_the_session_time_zone_are_reported() {
 
 #[test]
 fn columns_a_join_merges_are_compared_for_equality() {
-    let schema = "CREATE TABLE events (id INT PRIMARY KEY, at TIMESTAMPTZ, local_at TIMESTAMP, day DATE);
-                  CREATE TABLE shifts (id INT PRIMARY KEY, at TIMESTAMP, local_at TIMESTAMP, day TIMESTAMP);";
+    let schema = "CREATE TABLE events (id INT PRIMARY KEY, at TIMESTAMPTZ, local_at TIMESTAMP, day DATE, doc JSON);
+                  CREATE TABLE shifts (id INT PRIMARY KEY, at TIMESTAMP, local_at TIMESTAMP, day TIMESTAMP);
+                  CREATE TABLE rotas (id INT PRIMARY KEY, at DATE, doc JSON);";
     let database = crate::common::parse(schema);
     let midnight = query_rule(TimestampDateEquality::default());
     let zone = query_rule(SessionTimeZoneDependence::default());
@@ -448,6 +581,17 @@ fn columns_a_join_merges_are_compared_for_equality() {
             &[],
             &["JOIN shifts USING(at)"],
         ),
+        (
+            "SELECT 1 FROM shifts JOIN events USING (day)",
+            &["JOIN events USING(day)"],
+            &[],
+        ),
+        (
+            "SELECT 1 FROM events JOIN rotas USING (at)",
+            &["JOIN rotas USING(at)"],
+            &["JOIN rotas USING(at)"],
+        ),
+        ("SELECT 1 FROM events JOIN rotas USING (doc)", &[], &[]),
         (
             "SELECT 1 FROM events NATURAL JOIN shifts",
             &["NATURAL JOIN shifts"],
@@ -498,15 +642,24 @@ fn columns_a_join_merges_are_compared_for_equality() {
         assert_eq!(statement_objects(&zone, &database, sql), zones, "{sql}");
     }
 
-    let sqlite_schema = "CREATE TABLE events (id INTEGER PRIMARY KEY, at TIMESTAMP, day DATE);
-                         CREATE TABLE shifts (id INTEGER PRIMARY KEY, at DATETIME, day DATETIME);";
+    let sqlite_schema = "CREATE TABLE events (id INTEGER PRIMARY KEY, at TIMESTAMP, day DATE, opened DATETIME);
+                         CREATE TABLE shifts (id INTEGER PRIMARY KEY, at DATETIME, day DATETIME, opened TEXT DEFAULT (datetime('now', 'start of day')));";
     let check = |sql: &str| sqlite_objects(TimestampDateEquality::default(), sqlite_schema, sql);
-    assert_eq!(
-        check("SELECT 1 FROM events JOIN shifts USING (day)"),
-        ["JOIN shifts USING(day)"]
-    );
-    assert_eq!(
-        check("SELECT 1 FROM events JOIN shifts USING (at)"),
-        Vec::<String>::new()
-    );
+    for (sql, objects) in [
+        (
+            "SELECT 1 FROM events JOIN shifts USING (day)",
+            &["JOIN shifts USING(day)"][..],
+        ),
+        (
+            "SELECT 1 FROM events JOIN shifts USING (opened)",
+            &["JOIN shifts USING(opened)"],
+        ),
+        ("SELECT 1 FROM events JOIN shifts USING (at)", &[]),
+        (
+            "SELECT 1 FROM events JOIN shifts USING (at) WHERE at = date('now')",
+            &["at = date('now')"],
+        ),
+    ] {
+        assert_eq!(check(sql), objects, "{sql}");
+    }
 }

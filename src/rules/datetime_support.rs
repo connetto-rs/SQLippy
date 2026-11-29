@@ -20,8 +20,11 @@ use crate::{
     engine::Engine,
     error::Interruption,
     rules::{
-        clause_support::projected,
-        clock_support::{Reading, SqliteText, called, is_coarse, reading, sqlite_text},
+        clause_support::{flow, projected},
+        clock_support::{
+            Reading, SqliteText, called, is_coarse, keeps_midnight, reading, sqlite_text,
+            sqlite_values,
+        },
         cte_support::join_constraint,
         float_equality_support::compares_rows,
         ladder_support::listed_arguments,
@@ -36,18 +39,28 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Findings {
     found: Vec<(String, TypedFinding)>,
+    /// The locations a judge found nothing to report at, whatever it meets
+    /// there later in the walk.
+    silenced: Vec<String>,
 }
 
 impl Findings {
-    /// Records `finding` at `location`, unless the location or an equal
-    /// finding is known.
+    /// Records `finding` at `location`, unless the location is silenced or
+    /// the location or an equal finding is known.
     pub(crate) fn record(&mut self, location: &dyn Display, finding: TypedFinding) {
         let location = location.to_string();
-        if !self.found.iter().any(|(known_location, known)| {
-            *known_location == location || known.found == finding.found
-        }) {
+        if !self.silenced.contains(&location)
+            && !self.found.iter().any(|(known_location, known)| {
+                *known_location == location || known.found == finding.found
+            })
+        {
             self.found.push((location, finding));
         }
+    }
+
+    /// Records nothing at `location` from now on.
+    pub(crate) fn silence(&mut self, location: &dyn Display) {
+        self.silenced.push(location.to_string());
     }
 }
 
@@ -119,14 +132,6 @@ pub(crate) trait Judge {
     }
 }
 
-/// Continues on `Ok` and breaks with the error otherwise.
-fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
-    match result {
-        Ok(()) => ControlFlow::Continue(()),
-        Err(error) => ControlFlow::Break(error),
-    }
-}
-
 /// Hands each node of a walk to a judge.
 struct Walker<'j, 'c, 'q, 'db, J, DB: DatabaseLike> {
     judge: &'j J,
@@ -153,14 +158,14 @@ impl<J: Judge, DB: DatabaseLike> Walker<'_, '_, '_, '_, J, DB> {
             ) {
                 continue;
             }
-            let comparisons = match self.context.join_comparisons(join) {
-                Ok(comparisons) => comparisons.unwrap_or_default(),
-                Err(error) => return ControlFlow::Break(error),
-            };
-            flow(
-                self.judge
-                    .join(self.database, join, &comparisons, &mut self.findings),
-            )?;
+            flow(self.context.join_comparisons(join).and_then(|comparisons| {
+                self.judge.join(
+                    self.database,
+                    join,
+                    &comparisons.unwrap_or_default(),
+                    &mut self.findings,
+                )
+            }))?;
         }
         ControlFlow::Continue(())
     }
@@ -238,10 +243,9 @@ fn located<J: Judge, DB: DatabaseLike, V: Visit + ?Sized>(
         context,
         findings: Findings::default(),
     };
-    if let ControlFlow::Break(error) = walk(node, &mut walker) {
-        return Err(error);
-    }
-    Ok(walker.findings.found)
+    walk(node, &mut walker)
+        .break_value()
+        .map_or(Ok(walker.findings.found), Err)
 }
 
 /// Runs a judge over the stored expressions [`TypedFinder`] reaches.
@@ -372,13 +376,12 @@ pub(crate) fn equalities<'n, DB: DatabaseLike>(
         });
     }
     for application in context.operators(expression)?.unwrap_or_default() {
-        if !matches!(
-            application.name().name(),
-            "=" | "<>" | "!=" | "IS" | "IS NOT"
-        ) {
-            continue;
-        }
-        let Some(left) = application.left() else {
+        let Some(left) = application.left().filter(|_| {
+            matches!(
+                application.name().name(),
+                "=" | "<>" | "!=" | "IS" | "IS NOT"
+            )
+        }) else {
             continue;
         };
         let types = match application.resolution() {
@@ -459,12 +462,9 @@ fn operand_values(body: &SetExpr, position: usize) -> Vec<&Expr> {
 pub(crate) fn compared_columns(body: &SetExpr) -> Vec<(&SetExpr, &Expr, &Expr)> {
     let mut found = Vec::new();
     for (operation, compares) in set_operations(body) {
-        let SetExpr::SetOperation { left, right, .. } = operation else {
+        let (SetExpr::SetOperation { left, right, .. }, true) = (operation, compares) else {
             continue;
         };
-        if !compares {
-            continue;
-        }
         for position in 0.. {
             let (lefts, rights) = (
                 operand_values(left, position),
@@ -537,7 +537,15 @@ pub(crate) fn sqlite_date<DB: DatabaseLike>(
 ) -> Result<Option<SqliteText>, LookupError> {
     Ok(match expression {
         Expr::Nested(inner) => sqlite_date(context, inner)?,
-        Expr::Function(call) => sqlite_text(call),
+        Expr::Function(call) => match (sqlite_text(call), sqlite_values(call).split_first()) {
+            (Some(SqliteText::DateTime), Some((value, modifiers)))
+                if keeps_midnight(modifiers)
+                    && sqlite_date(context, value)? == Some(SqliteText::Date) =>
+            {
+                Some(SqliteText::StartOfPeriod)
+            }
+            (text, _) => text,
+        },
         Expr::Value(_) => text_literal(expression)
             .is_some_and(is_date_only)
             .then_some(SqliteText::Date),

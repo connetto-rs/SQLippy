@@ -20,24 +20,27 @@ use crate::{
 /// Struct defining a rule that reports a value compared for equality with
 /// the current time.
 ///
-/// How long the current time stays fixed depends on the engine. PostgreSQL
-/// fixes `now()` and `CURRENT_TIMESTAMP` for the transaction, SQLite fixes
-/// `'now'` for one step of a statement, and MySQL fixes `NOW()` for one
-/// statement. Measured on PostgreSQL 18.7, `at = now()` counted the row the
-/// same transaction wrote and none after it committed, and on SQLite 3.51.1
-/// `at = CURRENT_TIMESTAMP` counted none a second later in the same
-/// transaction.
+/// How long the current time stays fixed depends on the engine and the
+/// clock. PostgreSQL fixes `now()` and `CURRENT_TIMESTAMP` for the
+/// transaction, `statement_timestamp()` for the statement and
+/// `clock_timestamp()` not at all, SQLite fixes `'now'` for one step of a
+/// statement, and MySQL fixes `NOW()` for one statement. Measured on
+/// PostgreSQL 18.7, `at = now()` counted the row the same transaction wrote
+/// and none after it committed, and on SQLite 3.51.1 `at = CURRENT_TIMESTAMP`
+/// counted none a second later in the same transaction.
 ///
 /// The current time is read on PostgreSQL by `now()`,
 /// `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `transaction_timestamp()`,
 /// `statement_timestamp()`, `clock_timestamp()`, `timeofday()`,
 /// `CURRENT_TIME` and `LOCALTIME`, and on SQLite by `CURRENT_TIMESTAMP`,
 /// `CURRENT_TIME` and `datetime`, `time`, `julianday`, `unixepoch` and a
-/// `strftime` writing a time field, called with `'now'` or with no time
+/// `strftime` writing seconds or finer, called with `'now'` or with no time
 /// value. A cast, a constant added or subtracted and a truncation finer than
 /// a day keep it the current time. A current time reduced to a day, such as
 /// `CURRENT_DATE`, `now()::date`, `date_trunc('day', now())` or
-/// `date('now')`, stays fixed for the day and is not reported.
+/// `date('now')`, stays fixed for the day and is not reported, and neither
+/// is a SQLite `strftime` kept to the hour or the minute, as `strftime('%H',
+/// 'now') = '09'`.
 ///
 /// Equality means `=`, `<>`, `IN`, `ANY`, a simple `CASE`, `NULLIF`, `IS
 /// [NOT] DISTINCT FROM` and the set operations that compare rows. Ordering,
@@ -84,7 +87,7 @@ impl<DB> Rule for CurrentTimeEquality<DB> {
         static METADATA: RuleMetadata = RuleMetadata {
             name: rule_name!(CurrentTimeEquality),
             group: LintGroup::Suspicious,
-            rationale: "The current time stays fixed for a transaction on PostgreSQL and for one statement step on SQLite, so a value equal to it is one written in that same moment, and the same SQL matches different rows on each engine.",
+            rationale: "The current time stays fixed at most for one transaction on PostgreSQL and for one statement step on SQLite, so a value equal to it is one written in that same moment, and the same SQL matches different rows on each engine.",
             source: Some(
                 "https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT",
             ),
@@ -108,14 +111,22 @@ fn finding(
     clock: &Expr,
     engine: Engine,
 ) -> TypedFinding {
-    let range = match engine {
-        Engine::PostgreSql => format!("`{other} > {clock} - INTERVAL '1 hour'`"),
-        Engine::Sqlite => format!("`{other} > datetime('now', '-1 hour')`"),
+    let (fixed, range) = match engine {
+        Engine::PostgreSql => (
+            "fixed at most for one transaction",
+            format!("as `{other} > {clock} - INTERVAL '1 hour'`"),
+        ),
+        Engine::Sqlite => (
+            "fixed for one step of the statement",
+            format!("such as `{other}` greater than `{clock}` with a `'-1 hour'` modifier"),
+        ),
     };
     TypedFinding {
-        found: format!("`{site}`, which compares `{other}` with the current time `{clock}`"),
+        found: format!(
+            "`{site}`, which compares `{other}` with the current time `{clock}`, {fixed}"
+        ),
         resolution: format!(
-            "Bound the value by a range ending at the current time, as {range}, or compare with the value the writing statement returned."
+            "Bound the value by a range ending at the current time, {range}, or compare with the value the writing statement returned."
         ),
     }
 }
@@ -140,7 +151,7 @@ impl Judge for Clock {
     }
 
     fn problem(&self) -> &'static str {
-        "which PostgreSQL fixes for the transaction and SQLite for one statement step, so only values written in that same moment match"
+        "so only a value written in that same moment matches"
     }
 
     fn expression<DB: DatabaseLike>(
@@ -169,7 +180,9 @@ impl Judge for Clock {
         let engine = Engine::of(database);
         for (operation, first, second) in compared_columns(&query.body) {
             if let Some((other, clock)) = clocked(first, second, engine) {
-                findings.record(operation, finding(operation, other, clock, engine));
+                let mut found = finding(operation, other, clock, engine);
+                "Filter by a range ending at the current time in a `WHERE` clause instead of matching the current time in a set operation.".clone_into(&mut found.resolution);
+                findings.record(operation, found);
             }
         }
         Ok(())

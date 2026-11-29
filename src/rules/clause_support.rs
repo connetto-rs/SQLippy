@@ -64,7 +64,7 @@ impl<F: FnMut(Clause, &Expr) -> Result<(), LookupError>> Clauses<F> {
 }
 
 /// Continues a walk on `Ok`, and breaks it with the error otherwise.
-fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
+pub(crate) fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
     match result {
         Ok(()) => ControlFlow::Continue(()),
         Err(error) => ControlFlow::Break(error),
