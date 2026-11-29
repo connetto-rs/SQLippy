@@ -174,20 +174,27 @@ enum Compared {
     Tolerance,
 }
 
-/// What the `pg_catalog` function implementing a geometric operator
-/// compares, or `None` for any other function.
-fn compared(function: &str) -> Option<Compared> {
+/// The type a `pg_catalog` function implementing a geometric operator
+/// compares and what it compares, or `None` for any other function.
+fn compared(function: &str) -> Option<(&'static str, Compared)> {
+    let areas = Compared::Measure("compares areas");
     Some(match function {
-        "box_eq" | "box_lt" | "box_le" | "box_gt" | "box_ge" | "circle_eq" | "circle_ne"
-        | "circle_lt" | "circle_le" | "circle_gt" | "circle_ge" => {
-            Compared::Measure("compares areas")
+        "box_eq" | "box_lt" | "box_le" | "box_gt" | "box_ge" => ("box", areas),
+        "circle_eq" | "circle_ne" | "circle_lt" | "circle_le" | "circle_gt" | "circle_ge" => {
+            ("circle", areas)
         }
         "path_n_eq" | "path_n_lt" | "path_n_le" | "path_n_gt" | "path_n_ge" => {
-            Compared::Measure("compares point counts")
+            ("path", Compared::Measure("compares point counts"))
         }
-        "lseg_lt" | "lseg_le" | "lseg_gt" | "lseg_ge" => Compared::Measure("compares lengths"),
-        "point_eq" | "point_ne" | "box_same" | "circle_same" | "poly_same" | "lseg_eq"
-        | "lseg_ne" | "line_eq" => Compared::Tolerance,
+        "lseg_lt" | "lseg_le" | "lseg_gt" | "lseg_ge" => {
+            ("lseg", Compared::Measure("compares lengths"))
+        }
+        "point_eq" | "point_ne" => ("point", Compared::Tolerance),
+        "box_same" => ("box", Compared::Tolerance),
+        "circle_same" => ("circle", Compared::Tolerance),
+        "poly_same" => ("polygon", Compared::Tolerance),
+        "lseg_eq" | "lseg_ne" => ("lseg", Compared::Tolerance),
+        "line_eq" => ("line", Compared::Tolerance),
         _ => return None,
     })
 }
@@ -235,32 +242,27 @@ impl<DB: DatabaseLike> Comparisons<'_, '_, '_, DB> {
                 continue;
             };
             let operator = selected.operator();
-            let Some(function) = operator.implementation(self.database) else {
-                continue;
-            };
-            let name = function.target_name();
-            if name.schema() != Some("pg_catalog") {
-                continue;
-            }
-            let Some(description) =
-                compared(name.name()).and_then(|compared| self.judged.describe(compared))
+            let Some(function) = operator
+                .implementation(self.database)
+                .map(FunctionLike::target_name)
+                .filter(|name| name.schema() == Some("pg_catalog"))
             else {
                 continue;
             };
-            let (Some(left), Some(right)) = (
-                operator.left_type(self.database),
-                operator.right_type(self.database),
-            ) else {
+            let Some((compared_type, description)) =
+                compared(function.name()).and_then(|(compared_type, compared)| {
+                    Some((compared_type, self.judged.describe(compared)?))
+                })
+            else {
                 continue;
             };
+            let symbol = operator.target_name();
             return Ok(Some(TypedFinding {
                 found: format!(
-                    "`{expression}`, whose `{} {} {}` {description}",
-                    left.name(),
-                    operator.target_name().name(),
-                    right.name()
+                    "`{expression}`, whose `{compared_type} {} {compared_type}` {description}",
+                    symbol.name()
                 ),
-                resolution: self.resolution(name.name()).to_owned(),
+                resolution: self.resolution(function.name()).to_owned(),
             }));
         }
         Ok(None)

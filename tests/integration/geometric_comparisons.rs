@@ -223,3 +223,44 @@ fn schema_sites_are_reported() {
         ]
     );
 }
+
+#[test]
+fn only_the_catalog_operators_are_reported() {
+    let database = parse(&format!(
+        "{SCHEMA}
+CREATE FUNCTION box_eq(left_box BOX, right_box BOX) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE
+    RETURN area(left_box) = area(right_box);
+CREATE OPERATOR public.= (LEFTARG = BOX, RIGHTARG = BOX, FUNCTION = public.box_eq);"
+    ));
+    let constrainer: GenericConstrainer<ParserDB> = GeometricMeasureComparison::default().into();
+    let count = |sql: &str| {
+        constrainer
+            .statement_diagnostics(&database, &statement(sql))
+            .len()
+    };
+    assert_eq!(
+        count("SELECT id FROM m WHERE b OPERATOR(pg_catalog.=) box '(1,1),(0,0)'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT id FROM m WHERE b OPERATOR(public.=) box '(1,1),(0,0)'"),
+        0
+    );
+}
+
+#[test]
+fn a_lookup_error_is_reported_and_stops_the_statement() {
+    for rule in [
+        GenericConstrainer::from(GeometricMeasureComparison::default()),
+        GenericConstrainer::from(FuzzyGeometricEquality::default()),
+    ] {
+        let diagnostics = rule.statement_diagnostics(
+            &parse(SCHEMA),
+            &statement("SELECT 1 FROM m, m AS n WHERE b = box '(1,1),(0,0)'"),
+        );
+        assert!(
+            matches!(diagnostics.as_slice(), [Error::Lookup(_)]),
+            "{diagnostics:?}"
+        );
+    }
+}
