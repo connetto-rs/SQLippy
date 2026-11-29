@@ -222,6 +222,8 @@ impl Operator<'_> {
                         | BinaryOperator::Gt
                         | BinaryOperator::GtEq
                         | BinaryOperator::Glob
+                        | BinaryOperator::Is
+                        | BinaryOperator::IsNot
                         | BinaryOperator::Regexp
                         | BinaryOperator::Match
                 )
