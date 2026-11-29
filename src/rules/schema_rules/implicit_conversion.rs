@@ -15,15 +15,14 @@ use sql_traits::{
     },
     traits::DatabaseLike,
 };
-use sqlparser::ast::{
-    self, Expr, Query, SelectItem, SetExpr, Statement, UnaryOperator, Visit, Visitor,
-};
+use sqlparser::ast::{self, Expr, Query, SetExpr, Statement, UnaryOperator, Visit, Visitor};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
+        clause_support::projected,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
         walk_support::walk,
     },
@@ -710,25 +709,6 @@ fn storage_name(storage: StorageClasses) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(class, name)| (class == storage).then_some(name))
-}
-
-/// The projection item a plain `SELECT` writes for its output column at
-/// `position`, from 0, unless a wildcard comes first.
-fn projected(body: &SetExpr, position: usize) -> Option<&Expr> {
-    let SetExpr::Select(select) = body else {
-        return None;
-    };
-    select
-        .projection
-        .get(..=position)?
-        .iter()
-        .try_fold(None, |_, item| match item {
-            SelectItem::UnnamedExpr(expression)
-            | SelectItem::ExprWithAlias {
-                expr: expression, ..
-            } => Some(Some(expression)),
-            _ => None,
-        })?
 }
 
 /// The finding of `value`, used at `site` and of the type named `source`

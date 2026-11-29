@@ -64,12 +64,12 @@ fn membership_of_the_caller_in_an_array_column_is_reported() {
             "current_setting('app.user_id', true) = ANY(editors)",
         ),
         (
-            "CREATE POLICY p ON docs FOR UPDATE USING (true) WITH CHECK (editors @> ARRAY[current_user]);",
-            "editors @> ARRAY[current_user]",
+            "CREATE POLICY p ON docs FOR UPDATE USING (true) WITH CHECK (editors @> ARRAY[current_user::TEXT]);",
+            "editors @> ARRAY[current_user::TEXT]",
         ),
         (
-            "CREATE POLICY p ON docs USING (ARRAY[session_user] <@ docs.editors);",
-            "ARRAY[session_user] <@ docs.editors",
+            "CREATE POLICY p ON docs USING (ARRAY[session_user::TEXT] <@ docs.editors);",
+            "ARRAY[session_user::TEXT] <@ docs.editors",
         ),
     ] {
         assert_eq!(arrays(policy), [site], "{policy}");

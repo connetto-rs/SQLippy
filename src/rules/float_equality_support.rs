@@ -1,0 +1,869 @@
+//! Exact equality on floating-point values, shared by the
+//! `ComputedFloatEquality` and `FloatEquality` rules, which split it by
+//! whether a compared value is computed.
+
+use std::{fmt::Display, ops::ControlFlow};
+
+use sql_traits::{
+    errors::LookupError,
+    structs::{
+        ArraySource, ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, Operand,
+        OperandType, OperatorApplication, OperatorResolution, StorageClasses,
+    },
+    traits::DatabaseLike,
+};
+use sqlparser::ast::{
+    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, NamedWindowExpr, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    Statement, UnaryOperator, Value, Visit, Visitor, WindowSpec, WindowType,
+};
+
+use crate::{
+    error::Interruption,
+    rules::{
+        clause_support::projected,
+        literal_support::{number_literal, text_literal},
+        trigger_support::last_name,
+        typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
+        walk_support::walk,
+    },
+    traits::Reporter,
+};
+
+/// Which compared values an exact floating-point equality holds, and so
+/// which of the two rules reports it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Operands {
+    /// Stored columns, parameters and literals alone.
+    Stored,
+    /// At least one value computed by arithmetic, a call or a cast.
+    Computed,
+}
+
+impl Operands {
+    /// Why the equality is a problem, continuing its sentence.
+    const fn problem(self) -> &'static str {
+        match self {
+            Self::Computed => {
+                "so values equal in exact arithmetic can compare unequal once rounding has run"
+            }
+            Self::Stored => "so it holds only for values that match to the last bit",
+        }
+    }
+
+    /// How the operand `value` reads in a finding.
+    fn value(self, value: &Expr) -> String {
+        match self {
+            Self::Computed => format!("the computed floating-point value `{value}`"),
+            Self::Stored => format!("the floating-point value `{value}`"),
+        }
+    }
+}
+
+/// Where values meet by exact equality.
+enum Site<'n> {
+    /// An equality operator `expression` applies, as `=`, `<>`, `IN`,
+    /// `NULLIF`, `IS DISTINCT FROM` and a simple `CASE` do.
+    Comparison(&'n Expr),
+    /// An item of `GROUP BY`.
+    Grouping(&'n Expr),
+    /// An output of `SELECT DISTINCT`.
+    Distinct(&'n Expr),
+    /// An item of `DISTINCT ON`.
+    DistinctOn(&'n Expr),
+    /// An argument of an aggregate called with `DISTINCT`.
+    DistinctArgument(&'n Function),
+    /// An item of a window's `PARTITION BY`.
+    Partition(&'n Expr),
+    /// An ordering item of the window a ranking call ranks over.
+    Ties(&'n dyn Display),
+    /// The output column at `position`, from 0, of a set operation that
+    /// removes or matches duplicate rows.
+    SetColumn {
+        operation: &'n SetExpr,
+        position: usize,
+    },
+}
+
+impl Site<'_> {
+    /// The finding of `value`, holding `operands`, met at the site.
+    fn finding(&self, operands: Operands, value: &Expr) -> TypedFinding {
+        let value = operands.value(value);
+        let found = match self {
+            Self::Comparison(expression) => {
+                format!("`{expression}`, which compares {value} by exact equality")
+            }
+            Self::Grouping(item) => {
+                format!("`GROUP BY {item}`, which groups rows by exact equality of {value}")
+            }
+            Self::Distinct(item) => format!(
+                "`DISTINCT` over `{item}`, which removes duplicate rows by exact equality of {value}"
+            ),
+            Self::DistinctOn(item) => format!(
+                "`DISTINCT ON ({item})`, which removes duplicate rows by exact equality of {value}"
+            ),
+            Self::DistinctArgument(call) => {
+                format!("`{call}`, which removes duplicate arguments by exact equality of {value}")
+            }
+            Self::Partition(item) => {
+                format!("`PARTITION BY {item}`, which partitions rows by exact equality of {value}")
+            }
+            Self::Ties(call) => {
+                format!("`{call}`, which ranks rows as tied by exact equality of {value}")
+            }
+            Self::SetColumn {
+                operation,
+                position,
+            } => format!(
+                "output {} of `{operation}`, which matches rows by exact equality of {value}",
+                position + 1
+            ),
+        };
+        let resolution = match self {
+            Self::Comparison(_) => {
+                "Compare within a tolerance chosen for the data, as `abs(a - b) < tolerance`, or keep exact values in an exact type such as PostgreSQL's `numeric` or a scaled integer."
+            }
+            _ => {
+                "Round to the precision the data carries before rows are matched, or keep exact values in an exact type such as PostgreSQL's `numeric` or a scaled integer."
+            }
+        };
+        TypedFinding {
+            found,
+            resolution: resolution.to_owned(),
+        }
+    }
+
+    /// The node a finding at the site is located at.
+    fn location(&self) -> &dyn Display {
+        match self {
+            Self::Comparison(node)
+            | Self::Grouping(node)
+            | Self::Distinct(node)
+            | Self::DistinctOn(node)
+            | Self::Partition(node) => *node,
+            Self::DistinctArgument(call) => *call,
+            Self::Ties(call) => *call,
+            Self::SetColumn { operation, .. } => *operation,
+        }
+    }
+}
+
+/// One exact floating-point equality, located as `L`.
+struct Equality<L> {
+    location: L,
+    operands: Operands,
+    finding: TypedFinding,
+}
+
+/// Whether `operand_type` is `real` or `double precision`, or on SQLite a
+/// value held in the `REAL` storage class alone.
+fn is_float_type(operand_type: &OperandType<'_>) -> bool {
+    match operand_type {
+        OperandType::Known { type_name, .. } => is_float_name(type_name.name()),
+        OperandType::Sqlite { storage, .. } => *storage == StorageClasses::REAL,
+        OperandType::UntypedLiteral | OperandType::Unknown => false,
+    }
+}
+
+/// Whether the PostgreSQL type named `name` is `real` or `double precision`.
+fn is_float_name(name: &str) -> bool {
+    matches!(name, "float4" | "float8")
+}
+
+/// Whether `expression` is a literal, under parentheses, signs and casts.
+fn is_literal(mut expression: &Expr) -> bool {
+    loop {
+        match expression {
+            Expr::Nested(inner)
+            | Expr::Cast { expr: inner, .. }
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr: inner,
+            } => expression = inner,
+            Expr::Value(_) | Expr::TypedString(_) => {
+                return !matches!(
+                    expression,
+                    Expr::Value(value) if matches!(value.value, Value::Placeholder(_))
+                );
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `expression` is a literal standing for a value that equality
+/// meets exactly whatever rounding ran, NaN or an infinity.
+fn is_non_finite_literal(expression: &Expr) -> bool {
+    text_literal(expression).is_some_and(|text| {
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "nan" | "infinity" | "+infinity" | "-infinity" | "inf" | "+inf" | "-inf"
+        )
+    })
+}
+
+/// Whether `expression` is a numeric literal of value zero.
+fn is_zero_literal(expression: &Expr) -> bool {
+    number_literal(expression)
+        .and_then(|digits| digits.parse::<f64>().ok())
+        .is_some_and(|number| number == 0.0)
+}
+
+/// Whether the function named `name` returns one of its arguments
+/// unchanged rather than computing a value.
+fn selects_argument(name: &str) -> bool {
+    matches!(
+        name,
+        "coalesce"
+            | "ifnull"
+            | "nullif"
+            | "greatest"
+            | "least"
+            | "min"
+            | "max"
+            | "abs"
+            | "first_value"
+            | "last_value"
+            | "nth_value"
+            | "lag"
+            | "lead"
+    )
+}
+
+/// Whether the window function named `name` ranks rows tied by the
+/// ordering of its window.
+fn ranks_ties(name: &str) -> bool {
+    matches!(name, "rank" | "dense_rank" | "percent_rank" | "cume_dist")
+}
+
+/// The plain expressions `function` passes, wildcards aside.
+fn plain_arguments(function: &Function) -> Vec<&Expr> {
+    let FunctionArguments::List(list) = &function.args else {
+        return Vec::new();
+    };
+    list.args
+        .iter()
+        .filter_map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expression))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(expression),
+                ..
+            }
+            | FunctionArg::ExprNamed {
+                arg: FunctionArgExpr::Expr(expression),
+                ..
+            } => Some(expression),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `SELECT` bodies whose rows the set operation `body` combines,
+/// through nested set operations and parenthesized queries.
+fn combined_selects<'b>(body: &'b SetExpr, selects: &mut Vec<&'b SetExpr>) {
+    match body {
+        SetExpr::Select(_) => selects.push(body),
+        SetExpr::Query(query) => combined_selects(&query.body, selects),
+        SetExpr::SetOperation { left, right, .. } => {
+            combined_selects(left, selects);
+            combined_selects(right, selects);
+        }
+        _ => {}
+    }
+}
+
+/// The projection item of `select` a `GROUP BY` ordinal such as `1`
+/// selects, or `item` itself.
+fn grouped<'s>(select: &'s Select, item: &'s Expr) -> &'s Expr {
+    if let Some(digits) = number_literal(item)
+        && let Ok(position) = digits.parse::<usize>()
+        && let Some(
+            SelectItem::UnnamedExpr(output) | SelectItem::ExprWithAlias { expr: output, .. },
+        ) = position
+            .checked_sub(1)
+            .and_then(|index| select.projection.get(index))
+    {
+        return output;
+    }
+    item
+}
+
+/// Whether the set operation `op` with `quantifier` compares rows for
+/// equality, as every one but `UNION ALL` does.
+fn compares_rows(op: SetOperator, quantifier: SetQuantifier) -> bool {
+    !matches!(
+        (op, quantifier),
+        (
+            SetOperator::Union,
+            SetQuantifier::All | SetQuantifier::AllByName
+        )
+    )
+}
+
+/// Collects the exact floating-point equalities of the expressions of one
+/// context.
+struct Equalities<'c, 'q, 'db, DB: DatabaseLike, L> {
+    context: &'c ExpressionContext<'q, 'db, DB>,
+    /// Locates the node an equality sits at.
+    locate: fn(&dyn Display) -> L,
+    /// Each ranking call over a window a `SELECT` names, with that name,
+    /// for every `SELECT` being walked, innermost last.
+    rankings: Vec<Vec<(String, String)>>,
+    found: Vec<Equality<L>>,
+}
+
+impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
+    /// Records the equality of `value`, holding `operands`, at `site`,
+    /// unless an equal finding is known.
+    fn record(&mut self, site: &Site<'_>, operands: Operands, value: &Expr) {
+        let finding = site.finding(operands, value);
+        if !self
+            .found
+            .iter()
+            .any(|known| known.finding.found == finding.found)
+        {
+            self.found.push(Equality {
+                location: (self.locate)(site.location()),
+                operands,
+                finding,
+            });
+        }
+    }
+
+    /// The type of `expression`, or `None` for a node outside the context,
+    /// such as the expression defining a view column the query reads.
+    fn type_in_context(&self, expression: &Expr) -> Result<Option<OperandType<'_>>, LookupError> {
+        match self.context.type_of(expression) {
+            Ok(operand_type) => Ok(Some(operand_type)),
+            Err(LookupError::ExpressionNotInQuery { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether `expression` holds a floating-point value.
+    fn is_float(&self, expression: &Expr) -> Result<bool, LookupError> {
+        Ok(self
+            .type_in_context(expression)?
+            .is_some_and(|operand_type| is_float_type(&operand_type)))
+    }
+
+    /// Whether the floating-point value `expression` is computed rather than
+    /// read from a column, a parameter or a literal. Signs, parentheses and
+    /// functions returning one of their arguments pass their operand's
+    /// answer through, and a column of a subquery or a CTE answers for the
+    /// expression defining it.
+    fn computes(&self, expression: &Expr) -> Result<bool, LookupError> {
+        match expression {
+            Expr::Nested(inner)
+            | Expr::Collate { expr: inner, .. }
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr: inner,
+            } => self.computes(inner),
+            Expr::Value(_) | Expr::TypedString(_) => Ok(false),
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                match self.context.reference(expression) {
+                    Ok(Some((ColumnDefinition::Expression { expression, .. }, _))) => {
+                        self.computes(expression)
+                    }
+                    Ok(_) | Err(LookupError::ExpressionNotInQuery { .. }) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Expr::Cast { expr: inner, .. } => self.casts(expression, inner),
+            Expr::Function(function) => {
+                if !last_name(&function.name).is_some_and(|name| selects_argument(&name)) {
+                    return Ok(true);
+                }
+                for argument in plain_arguments(function) {
+                    if self.computes(argument)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                for result in conditions
+                    .iter()
+                    .map(|condition| &condition.result)
+                    .chain(else_result.as_deref())
+                {
+                    if self.computes(result)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Subquery(query) => match projected(&query.body, 0) {
+                Some(output) => self.computes(output),
+                None => Ok(false),
+            },
+            _ => Ok(true),
+        }
+    }
+
+    /// Whether the cast `cast` of `inner` computes a value. A literal cast
+    /// stays a literal, a cast from another type or narrowing `double
+    /// precision` to `real` rounds, and a cast between values of one width,
+    /// or widening `real`, passes its operand's answer through.
+    fn casts(&self, cast: &Expr, inner: &Expr) -> Result<bool, LookupError> {
+        if is_literal(inner) {
+            return Ok(false);
+        }
+        let (Some(source), Some(target)) =
+            (self.type_in_context(inner)?, self.type_in_context(cast)?)
+        else {
+            return self.computes(inner);
+        };
+        if !is_float_type(&source) {
+            return Ok(true);
+        }
+        let narrows = matches!(
+            (&source, &target),
+            (
+                OperandType::Known { type_name: from, .. },
+                OperandType::Known { type_name: to, .. },
+            ) if from.name() == "float8" && to.name() == "float4"
+        );
+        if narrows {
+            return Ok(true);
+        }
+        self.computes(inner)
+    }
+
+    /// Whether `expression` is a computed floating-point value.
+    fn computed_float(&self, expression: &Expr) -> Result<bool, LookupError> {
+        Ok(self.is_float(expression)? && self.computes(expression)?)
+    }
+
+    /// What the values `left` and `right`, compared by exact equality, hold,
+    /// with the value a finding names, or `None` for a comparison exact
+    /// whatever rounding ran.
+    fn pair<'e>(
+        &self,
+        left: &'e Expr,
+        right: &'e Expr,
+    ) -> Result<Option<(Operands, &'e Expr)>, LookupError> {
+        if is_non_finite_literal(left) || is_non_finite_literal(right) {
+            return Ok(None);
+        }
+        let left_computed = self.computed_float(left)?;
+        let right_computed = self.computed_float(right)?;
+        if is_zero_literal(left) {
+            return Ok(right_computed.then_some((Operands::Computed, right)));
+        }
+        if is_zero_literal(right) {
+            return Ok(left_computed.then_some((Operands::Computed, left)));
+        }
+        Ok(Some(if left_computed {
+            (Operands::Computed, left)
+        } else if right_computed {
+            (Operands::Computed, right)
+        } else if is_literal(left) {
+            (Operands::Stored, right)
+        } else {
+            (Operands::Stored, left)
+        }))
+    }
+
+    /// Whether `application`, comparing `left` with each of `rights`,
+    /// compares floating-point values.
+    fn compares_floats(
+        &self,
+        application: &OperatorApplication<'_, '_, DB>,
+        left: &Expr,
+        rights: &[&Expr],
+    ) -> Result<bool, LookupError> {
+        if let OperatorResolution::Selected(selected) = application.resolution() {
+            return Ok(selected
+                .left()
+                .is_some_and(|evidence| is_float_name(evidence.target().name()))
+                || is_float_name(selected.right().target().name()));
+        }
+        if self.is_float(left)? {
+            return Ok(true);
+        }
+        for right in rights {
+            if self.is_float(right)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Records the equality the equality operators `expression` applies
+    /// make, the value most computed among their operands named.
+    fn comparison(&mut self, expression: &Expr) -> Result<(), LookupError> {
+        if matches!(expression, Expr::Nested(_)) {
+            return Ok(());
+        }
+        let Some(applications) = self.context.operators(expression)? else {
+            return Ok(());
+        };
+        let mut strongest: Option<(Operands, &Expr)> = None;
+        for application in &applications {
+            if !matches!(application.name().name(), "=" | "<>" | "==" | "!=") {
+                continue;
+            }
+            let Some(left) = application.left() else {
+                continue;
+            };
+            let elements: Vec<&Expr>;
+            let rights: &[&Expr] = match application.right() {
+                Operand::Node(node)
+                | Operand::Any(ArraySource::Node(node))
+                | Operand::All(ArraySource::Node(node)) => match node {
+                    Expr::Array(array) => {
+                        elements = array.elem.iter().collect();
+                        &elements
+                    }
+                    _ => std::slice::from_ref(node),
+                },
+                Operand::Any(ArraySource::Built(built))
+                | Operand::All(ArraySource::Built(built)) => built,
+                Operand::Call(_) => continue,
+            };
+            if !self.compares_floats(application, left, rights)? {
+                continue;
+            }
+            for &right in rights {
+                if let Some(found) = self.pair(left, right)?
+                    && strongest.is_none_or(|(operands, _)| found.0 > operands)
+                {
+                    strongest = Some(found);
+                }
+            }
+        }
+        if let Some((operands, value)) = strongest {
+            self.record(&Site::Comparison(expression), operands, value);
+        }
+        Ok(())
+    }
+
+    /// Records the equality of the value `value` meets at `site`, unless it
+    /// is no floating-point value or a literal.
+    fn single(&mut self, site: &Site<'_>, value: &Expr) -> Result<(), LookupError> {
+        if is_literal(value) || !self.is_float(value)? {
+            return Ok(());
+        }
+        let operands = if self.computes(value)? {
+            Operands::Computed
+        } else {
+            Operands::Stored
+        };
+        self.record(site, operands, value);
+        Ok(())
+    }
+
+    /// Records the equalities of the window `window` that `call` is made
+    /// over, its partitions and, for a ranking call, its ties.
+    fn window(&mut self, call: &Function, window: &WindowSpec) -> Result<(), LookupError> {
+        for item in &window.partition_by {
+            self.single(&Site::Partition(item), item)?;
+        }
+        if !last_name(&call.name).is_some_and(|name| ranks_ties(&name)) {
+            return Ok(());
+        }
+        for item in &window.order_by {
+            self.single(&Site::Ties(call), &item.expr)?;
+        }
+        if window.order_by.is_empty()
+            && let Some(name) = &window.window_name
+        {
+            self.named_ranking(call, &name.value);
+        }
+        Ok(())
+    }
+
+    /// Notes that `call` ranks over the window named `name` of the
+    /// innermost `SELECT`, whose ordering is read once the `SELECT` ends.
+    fn named_ranking(&mut self, call: &Function, name: &str) {
+        if let Some(rankings) = self.rankings.last_mut() {
+            rankings.push((call.to_string(), name.to_owned()));
+        }
+    }
+
+    /// Records the equalities of the call `expression` makes, an aggregate
+    /// removing duplicate arguments and a window function's window.
+    fn call(&mut self, expression: &Expr) -> Result<(), LookupError> {
+        let Expr::Function(function) = expression else {
+            return Ok(());
+        };
+        if let FunctionArguments::List(list) = &function.args
+            && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+        {
+            for argument in plain_arguments(function) {
+                self.single(&Site::DistinctArgument(function), argument)?;
+            }
+        }
+        match &function.over {
+            Some(WindowType::WindowSpec(window)) => self.window(function, window)?,
+            Some(WindowType::NamedWindow(name))
+                if last_name(&function.name).is_some_and(|name| ranks_ties(&name)) =>
+            {
+                self.named_ranking(function, &name.value);
+            }
+            Some(WindowType::NamedWindow(_)) | None => {}
+        }
+        Ok(())
+    }
+
+    /// Records the equalities of the `GROUP BY` items `items` of `select`,
+    /// through grouping sets, `ROLLUP` and `CUBE`.
+    fn groupings(&mut self, select: &Select, items: &[Expr]) -> Result<(), LookupError> {
+        for item in items {
+            match item {
+                Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
+                    for set in sets {
+                        self.groupings(select, set)?;
+                    }
+                }
+                _ => {
+                    let output = grouped(select, item);
+                    self.single(&Site::Grouping(item), output)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the equalities of the clauses of `select`: `GROUP BY`,
+    /// `DISTINCT`, `DISTINCT ON` and the partitions of its named windows.
+    fn select(&mut self, select: &Select) -> Result<(), LookupError> {
+        if let GroupByExpr::Expressions(items, _) = &select.group_by {
+            self.groupings(select, items)?;
+        }
+        match &select.distinct {
+            Some(Distinct::Distinct) => {
+                for item in &select.projection {
+                    if let SelectItem::UnnamedExpr(output)
+                    | SelectItem::ExprWithAlias { expr: output, .. } = item
+                    {
+                        self.single(&Site::Distinct(output), output)?;
+                    }
+                }
+            }
+            Some(Distinct::On(items)) => {
+                for item in items {
+                    self.single(&Site::DistinctOn(item), item)?;
+                }
+            }
+            Some(Distinct::All) | None => {}
+        }
+        for definition in &select.named_window {
+            if let NamedWindowExpr::WindowSpec(window) = &definition.1 {
+                for item in &window.partition_by {
+                    self.single(&Site::Partition(item), item)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the ties of the ranking calls `select` makes over the windows
+    /// it names.
+    fn named_ties(
+        &mut self,
+        select: &Select,
+        rankings: Vec<(String, String)>,
+    ) -> Result<(), LookupError> {
+        for (call, name) in rankings {
+            let Some(window) =
+                select
+                    .named_window
+                    .iter()
+                    .find_map(|definition| match &definition.1 {
+                        NamedWindowExpr::WindowSpec(window) if definition.0.value == name => {
+                            Some(window)
+                        }
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            for item in &window.order_by {
+                self.single(&Site::Ties(&call), &item.expr)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the equalities of the set operations `body` is made of. The
+    /// outermost operation comparing rows judges the outputs of every
+    /// `SELECT` beneath it, so an operation nested in it reports nothing of
+    /// its own.
+    fn set_operations(&mut self, body: &SetExpr, judged: bool) -> Result<(), LookupError> {
+        let SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left,
+            right,
+        } = body
+        else {
+            return Ok(());
+        };
+        let compares = compares_rows(*op, *set_quantifier);
+        if compares && !judged {
+            let mut selects = Vec::new();
+            combined_selects(body, &mut selects);
+            let width = selects
+                .first()
+                .and_then(|select| match select {
+                    SetExpr::Select(select) => Some(select.projection.len()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            for position in 0..width {
+                let site = Site::SetColumn {
+                    operation: body,
+                    position,
+                };
+                let mut strongest: Option<(Operands, &Expr)> = None;
+                for select in &selects {
+                    let Some(output) = projected(select, position) else {
+                        continue;
+                    };
+                    if is_literal(output) || !self.is_float(output)? {
+                        continue;
+                    }
+                    let operands = if self.computes(output)? {
+                        Operands::Computed
+                    } else {
+                        Operands::Stored
+                    };
+                    if strongest.is_none_or(|(known, _)| operands > known) {
+                        strongest = Some((operands, output));
+                    }
+                }
+                if let Some((operands, value)) = strongest {
+                    self.record(&site, operands, value);
+                }
+            }
+        }
+        let judged = judged || compares;
+        self.set_operations(left, judged)?;
+        self.set_operations(right, judged)
+    }
+}
+
+/// Continues on `Ok` and breaks with the error otherwise.
+fn flow(result: Result<(), LookupError>) -> ControlFlow<LookupError> {
+    match result {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(error) => ControlFlow::Break(error),
+    }
+}
+
+impl<DB: DatabaseLike, L> Visitor for Equalities<'_, '_, '_, DB, L> {
+    type Break = LookupError;
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
+        flow(
+            self.comparison(expression)
+                .and_then(|()| self.call(expression)),
+        )
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<LookupError> {
+        flow(self.set_operations(&query.body, false))
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<LookupError> {
+        self.rankings.push(Vec::new());
+        flow(self.select(select))
+    }
+
+    fn post_visit_select(&mut self, select: &Select) -> ControlFlow<LookupError> {
+        let Some(rankings) = self.rankings.pop() else {
+            return ControlFlow::Continue(());
+        };
+        flow(self.named_ties(select, rankings))
+    }
+}
+
+/// The exact floating-point equalities of `node`, whose expressions
+/// `context` binds and types, each located by `locate`.
+fn equalities<DB: DatabaseLike, V: Visit + ?Sized, L>(
+    context: &ExpressionContext<'_, '_, DB>,
+    node: &V,
+    locate: fn(&dyn Display) -> L,
+) -> Result<Vec<Equality<L>>, LookupError> {
+    let mut equalities = Equalities {
+        context,
+        locate,
+        rankings: Vec::new(),
+        found: Vec::new(),
+    };
+    if let ControlFlow::Break(error) = walk(node, &mut equalities) {
+        return Err(error);
+    }
+    Ok(equalities.found)
+}
+
+impl TypedFinder for Operands {
+    fn reads_checks(&self) -> bool {
+        true
+    }
+
+    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+        &self,
+        _database: &DB,
+        context: &ExpressionContext<'_, '_, DB>,
+        node: &V,
+        _clause: bool,
+    ) -> Result<Vec<TypedFinding>, LookupError> {
+        Ok(equalities(context, node, |_| ())?
+            .into_iter()
+            .filter(|equality| equality.operands == *self)
+            .map(|equality| equality.finding)
+            .collect())
+    }
+
+    fn problem(&self) -> &'static str {
+        Operands::problem(*self)
+    }
+}
+
+/// Reports the equalities holding `operands` in views, materialized views,
+/// policies, table check constraints and SQL and PL/pgSQL function bodies.
+pub(crate) fn check_schema<DB: DatabaseLike>(
+    operands: Operands,
+    database: &DB,
+    reporter: &mut Reporter<'_, DB>,
+) -> Result<(), Interruption> {
+    check_typed_sites(&operands, database, reporter)
+}
+
+/// Reports the equalities holding `operands` in `statement`.
+pub(crate) fn check_statement<DB: DatabaseLike>(
+    operands: Operands,
+    database: &DB,
+    statement: &Statement,
+    reporter: &mut Reporter<'_, DB>,
+) -> Result<(), Interruption> {
+    let context = ExpressionContext::for_statement(
+        statement,
+        &ExpressionScope::Empty,
+        database,
+        IdentifierCase::Folded,
+    )?;
+    for equality in equalities(&context, statement, |node| node.to_string())? {
+        if equality.operands == operands {
+            reporter.statement(
+                statement,
+                equality.location,
+                format!(
+                    "The statement uses {}, {}.",
+                    equality.finding.found,
+                    operands.problem()
+                ),
+                equality.finding.resolution,
+            )?;
+        }
+    }
+    Ok(())
+}

@@ -180,6 +180,8 @@ rule_icons! {
     "implicit_conversion" => FaArrowRightArrowLeft,
     "geometric_measure_comparison" => FaRuler,
     "fuzzy_geometric_equality" => FaEquals,
+    "computed_float_equality" => FaCalculator,
+    "float_equality" => FaEquals,
     "nil_uuid_sentinel" => FaWandMagicSparkles,
     "unused_cte" => FaEraser,
     "nonterminating_recursive_cte" => FaArrowsSpin,
