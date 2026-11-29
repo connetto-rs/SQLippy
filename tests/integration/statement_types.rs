@@ -171,6 +171,18 @@ fn integer_division_scaled_afterwards_is_reported() {
             ("SELECT score::NUMERIC / total * 100 FROM events", &[]),
             ("SELECT score / 2.5 * 100 FROM events", &[]),
             ("SELECT abs(score) / total * 100 FROM events", &[]),
+            (
+                "SELECT (score) / (total) * 100 FROM events",
+                &["(score) / (total) * 100"],
+            ),
+            (
+                "SELECT d.x / d.y * 100 FROM (SELECT score AS x, total AS y FROM events) AS d",
+                &["d.x / d.y * 100"],
+            ),
+            (
+                "SELECT x / 2 * 10 FROM unnest(ARRAY[1.5, 2.5]) AS u(x)",
+                &[],
+            ),
         ],
     );
 }
