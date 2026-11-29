@@ -8,21 +8,21 @@ use sql_traits::{
     errors::LookupError,
     structs::{
         ArraySource, ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, Operand,
-        OperandType, OperatorApplication, OperatorResolution, StorageClasses,
+        OperandType, OperatorApplication, OperatorResolution, QueryOutput, StorageClasses,
     },
     traits::DatabaseLike,
 };
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, NamedWindowExpr, OrderByExpr, Query,
-    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, UnaryOperator, Value,
-    Visit, Visitor, WindowSpec, WindowType,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, NamedWindowExpr, ObjectName, OrderByExpr,
+    Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, UnaryOperator,
+    Value, Visit, Visitor, WindowSpec, WindowType,
 };
 
 use crate::{
     error::Interruption,
     rules::{
-        clause_support::{projected, selected},
+        clause_support::projected,
         literal_support::{number_literal, text_literal},
         trigger_support::last_name,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
@@ -41,6 +41,10 @@ pub(crate) enum Operands {
     Computed,
 }
 
+/// What an output of a `SELECT` holds and the text a finding names it by,
+/// or `None` for one that is no floating-point value or is a literal.
+type Output = Option<(Operands, String)>;
+
 impl Operands {
     /// Why the equality is a problem, continuing its sentence.
     const fn problem(self) -> &'static str {
@@ -53,7 +57,7 @@ impl Operands {
     }
 
     /// How the operand `value` reads in a finding.
-    fn value(self, value: &Expr) -> String {
+    fn value(self, value: &dyn Display) -> String {
         match self {
             Self::Computed => format!("the computed floating-point value `{value}`"),
             Self::Stored => format!("the floating-point value `{value}`"),
@@ -68,8 +72,8 @@ enum Site<'n> {
     Comparison(&'n Expr),
     /// An item of `GROUP BY`.
     Grouping(&'n Expr),
-    /// An output of `SELECT DISTINCT`.
-    Distinct(&'n Expr),
+    /// An output of `SELECT DISTINCT`, as written or as a wildcard expanded.
+    Distinct(&'n dyn Display),
     /// An item of `DISTINCT ON`.
     DistinctOn(&'n Expr),
     /// An argument of an aggregate called with `DISTINCT`.
@@ -88,7 +92,7 @@ enum Site<'n> {
 
 impl Site<'_> {
     /// The finding of `value`, holding `operands`, met at the site.
-    fn finding(&self, operands: Operands, value: &Expr) -> TypedFinding {
+    fn finding(&self, operands: Operands, value: &dyn Display) -> TypedFinding {
         let value = operands.value(value);
         let found = match self {
             Self::Comparison(expression) => {
@@ -139,9 +143,9 @@ impl Site<'_> {
         match self {
             Self::Comparison(node)
             | Self::Grouping(node)
-            | Self::Distinct(node)
             | Self::DistinctOn(node)
             | Self::Partition(node) => *node,
+            Self::Distinct(output) => *output,
             Self::DistinctArgument(call) => *call,
             Self::Ties(call) => *call,
             Self::SetColumn { operation, .. } => *operation,
@@ -343,7 +347,7 @@ struct Equalities<'c, 'q, 'db, DB: DatabaseLike, L> {
 impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
     /// Records the equality of `value`, holding `operands`, at `site`,
     /// unless an equal finding is known.
-    fn record(&mut self, site: &Site<'_>, operands: Operands, value: &Expr) {
+    fn record(&mut self, site: &Site<'_>, operands: Operands, value: &dyn Display) {
         let finding = site.finding(operands, value);
         if !self
             .found
@@ -588,15 +592,106 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         if is_literal(value) || !self.is_float(value)? {
             return Ok(());
         }
-        let operands = if self.computes(value)? {
-            Operands::Computed
-        } else {
-            Operands::Stored
-        };
+        let operands = self.operands_of(value)?;
         self.record(site, operands, value);
         Ok(())
     }
 
+    /// What the floating-point value `value` holds.
+    fn operands_of(&self, value: &Expr) -> Result<Operands, LookupError> {
+        Ok(if self.computes(value)? {
+            Operands::Computed
+        } else {
+            Operands::Stored
+        })
+    }
+
+    /// What the column `definition` defines holds, or `None` for a literal.
+    fn defined(
+        &self,
+        definition: &ColumnDefinition<'_, '_, '_, DB>,
+    ) -> Result<Option<Operands>, LookupError> {
+        match definition {
+            ColumnDefinition::Expression { expression, .. } if is_literal(expression) => Ok(None),
+            ColumnDefinition::Expression { expression, .. } => {
+                self.operands_of(expression).map(Some)
+            }
+            _ => Ok(Some(Operands::Stored)),
+        }
+    }
+
+    /// Each output of `select` in order, wildcards expanded, and how many
+    /// leading outputs sit at known positions, the ones before a wildcard
+    /// whose columns are not enumerated.
+    fn outputs(&self, select: &Select) -> Result<(Vec<Output>, usize), LookupError> {
+        let mut outputs = Vec::new();
+        let mut known = None;
+        for (output, data_type) in self
+            .context
+            .select_output_types(select)?
+            .unwrap_or_default()
+        {
+            let QueryOutput::Column {
+                name,
+                definition,
+                item,
+                wildcard,
+            } = output
+            else {
+                known.get_or_insert(outputs.len());
+                outputs.push(None);
+                continue;
+            };
+            if !is_float_type(&data_type) {
+                outputs.push(None);
+                continue;
+            }
+            let written = match select.projection.get(item) {
+                Some(
+                    SelectItem::UnnamedExpr(written)
+                    | SelectItem::ExprWithAlias { expr: written, .. },
+                ) if wildcard.is_none() => Some(written),
+                _ => None,
+            };
+            outputs.push(match written {
+                Some(written) if is_literal(written) => None,
+                Some(written) => Some((self.operands_of(written)?, written.to_string())),
+                None => self.defined(&definition)?.map(|operands| {
+                    (
+                        operands,
+                        name.map_or("?column?", |(name, _)| name).to_owned(),
+                    )
+                }),
+            });
+        }
+        let known = known.unwrap_or(outputs.len());
+        Ok((outputs, known))
+    }
+
+    /// Records the equality of the fields of the row `qualifier.*` that
+    /// `call` removes duplicates of, the field most computed named.
+    fn whole_row(&mut self, call: &Function, qualifier: &ObjectName) -> Result<(), LookupError> {
+        let mut strongest: Option<(Operands, &str)> = None;
+        let fields = self
+            .context
+            .whole_row_field_types(qualifier)?
+            .unwrap_or_default();
+        for (definition, binding, data_type) in &fields {
+            if !is_float_type(data_type) {
+                continue;
+            }
+            if let (Some(operands), Some((name, _))) =
+                (self.defined(definition)?, binding.exposed())
+                && strongest.is_none_or(|(known, _)| operands > known)
+            {
+                strongest = Some((operands, name));
+            }
+        }
+        if let Some((operands, name)) = strongest {
+            self.record(&Site::DistinctArgument(call), operands, &name);
+        }
+        Ok(())
+    }
     /// Records the equalities of the window `window` that `call` is made
     /// over, its partitions and, for a ranking call, its ties.
     fn window(&mut self, call: &Function, window: &WindowSpec) -> Result<(), LookupError> {
@@ -634,6 +729,13 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         {
             for argument in plain_arguments(list) {
                 self.single(&Site::DistinctArgument(function), argument)?;
+            }
+            for argument in &list.args {
+                if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(qualifier)) =
+                    argument
+                {
+                    self.whole_row(function, qualifier)?;
+                }
             }
         }
         match &function.over {
@@ -675,12 +777,8 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         }
         match &select.distinct {
             Some(Distinct::Distinct) => {
-                for item in &select.projection {
-                    if let SelectItem::UnnamedExpr(output)
-                    | SelectItem::ExprWithAlias { expr: output, .. } = item
-                    {
-                        self.single(&Site::Distinct(output), output)?;
-                    }
+                for (operands, value) in self.outputs(select)?.0.into_iter().flatten() {
+                    self.record(&Site::Distinct(&value), operands, &value);
                 }
             }
             Some(Distinct::On(items)) => {
@@ -733,31 +831,27 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
         if compares && !judged {
             let mut selects = Vec::new();
             combined_selects(body, &mut selects);
-            let width = selects.first().map_or(0, |select| select.projection.len());
+            let outputs = selects
+                .iter()
+                .map(|select| self.outputs(select))
+                .collect::<Result<Vec<_>, _>>()?;
+            let width = outputs.first().map_or(0, |(_, known)| *known);
             for position in 0..width {
                 let site = Site::SetColumn {
                     operation: body,
                     position,
                 };
-                let mut strongest: Option<(Operands, &Expr)> = None;
-                for select in &selects {
-                    let Some(output) = selected(select, position) else {
-                        continue;
-                    };
-                    if is_literal(output) || !self.is_float(output)? {
-                        continue;
-                    }
-                    let operands = if self.computes(output)? {
-                        Operands::Computed
-                    } else {
-                        Operands::Stored
-                    };
-                    if strongest.is_none_or(|(known, _)| operands > known) {
-                        strongest = Some((operands, output));
+                let mut strongest: Option<&(Operands, String)> = None;
+                for output in outputs
+                    .iter()
+                    .filter_map(|(outputs, known)| outputs[..*known].get(position)?.as_ref())
+                {
+                    if strongest.is_none_or(|(known, _)| output.0 > *known) {
+                        strongest = Some(output);
                     }
                 }
                 if let Some((operands, value)) = strongest {
-                    self.record(&site, operands, value);
+                    self.record(&site, *operands, value);
                 }
             }
         }
