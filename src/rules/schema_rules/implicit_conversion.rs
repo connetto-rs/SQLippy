@@ -46,17 +46,19 @@ use crate::{
 /// compares across types without a conversion. An integer literal takes any
 /// integer type and a decimal literal any of `numeric`, `real` and `double
 /// precision`, so `big > 5` and `ratio * 2.5` pass while `amount * 2` over a
-/// `numeric` is reported. A quoted string stands for text alone, so `atz >
-/// '2026-01-01'` and `ident = '…'` are reported and a typed literal such as
-/// `TIMESTAMPTZ '2026-01-01'` passes. `NULL` takes any type. A domain reads
-/// as its base type, while a value passed or stored where a domain is
-/// taken, a literal included, needs a cast. `varchar` and `text` count as
-/// one type, and a type modifier is no type difference. On SQLite an
-/// operand, an argument or a stored value the engine converts to another
-/// storage class is reported, an integer literal read as `REAL` excepted.
-/// A value whose type is unknown is not judged. The rule reads views,
-/// materialized views, policies, table check constraints, SQL and PL/pgSQL
-/// function bodies and, as a query rule, statements.
+/// `numeric` is reported. An operator meeting a decimal literal with a
+/// `real` computes in `double precision`, so `fraction * 2.5` over a `real`
+/// is reported while `UPDATE t SET fraction = 2.5` passes. A quoted string
+/// stands for text alone, so `atz > '2026-01-01'` and `ident = '…'` are
+/// reported and a typed literal such as `TIMESTAMPTZ '2026-01-01'` passes.
+/// `NULL` takes any type. A domain reads as its base type, while a value
+/// passed or stored where a domain is taken, a literal included, needs a
+/// cast. `varchar` and `text` count as one type, and a type modifier is no
+/// type difference. On SQLite an operand, an argument or a stored value the
+/// engine converts to another storage class is reported, an integer literal
+/// read as `REAL` excepted. A value whose type is unknown is not judged. The
+/// rule reads views, materialized views, policies, table check constraints,
+/// SQL and PL/pgSQL function bodies and, as a query rule, statements.
 ///
 /// # Example
 ///
@@ -178,6 +180,14 @@ impl Literal {
             Self::String => is_textual(target),
             Self::Null => true,
         }
+    }
+
+    /// Whether an operator meeting the literal with an operand of the type
+    /// named `operand` computes in that type. Beside a `real`, a decimal
+    /// literal keeps its `numeric` type and PostgreSQL widens the `real` to
+    /// `double precision`.
+    fn meets(&self, operand: &str) -> bool {
+        !matches!((self, operand), (Self::Decimal, "float4")) && self.adapts_to(operand)
     }
 }
 
@@ -742,8 +752,8 @@ fn read_string(site: Site<'_>, operand: &Expr, read_as: &str) -> TypedFinding {
 }
 
 /// The finding of two operands an operator takes as two types of one
-/// family without converting either, unless one is a literal that takes the
-/// other's type.
+/// family without converting either, unless one is a literal the operator
+/// computes in the other's type.
 fn mixed_family<DB: DatabaseLike>(
     expression: &Expr,
     left: &Expr,
@@ -756,8 +766,8 @@ fn mixed_family<DB: DatabaseLike>(
     if identity(left_type) == identity(right_type)
         || family(left_type).is_none()
         || family(left_type) != family(right_type)
-        || Literal::of(left).is_some_and(|literal| literal.adapts_to(right_type))
-        || Literal::of(right).is_some_and(|literal| literal.adapts_to(left_type))
+        || Literal::of(left).is_some_and(|literal| literal.meets(right_type))
+        || Literal::of(right).is_some_and(|literal| literal.meets(left_type))
     {
         return None;
     }
