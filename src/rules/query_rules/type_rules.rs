@@ -1,114 +1,77 @@
 //! Submodule providing the query rules that read the types of the values a
 //! statement compares and computes.
 
+use std::ops::ControlFlow;
+
 use sql_traits::{
     errors::LookupError,
-    structs::{ColumnDefinition, ColumnDefinitionScope},
+    structs::{
+        ColumnDefinition, ColumnDefinitionScope, ExpressionContext, ExpressionScope, IdentifierCase,
+    },
     traits::{ColumnLike, DataTypeLike, DatabaseLike},
 };
-use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Function, Statement, TimezoneInfo, Value, ValueWithSpan,
-};
+use sqlparser::ast::{BinaryOperator, DataType, Expr, Statement, Value, ValueWithSpan, Visitor};
 
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clock_support::called,
+        clause_support::flow,
+        datetime_support::Temporal,
         policy_support::unnested,
         statement_support::{Finding, check_select_expressions, report},
+        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 
-/// The type family of a value, as far as the rules tell them apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Integer,
-    Timestamp,
-    TimestampTz,
-    Time,
-    Other,
+/// Whether the type named `name` the way PostgreSQL normalizes it is an
+/// integer type.
+fn names_integer(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "int" | "integer" | "int4" | "smallint" | "int2" | "bigint" | "int8"
+    )
 }
 
-impl Kind {
-    /// The family of a type named the way PostgreSQL normalizes it.
-    fn named(name: &str) -> Self {
-        match name.to_ascii_lowercase().as_str() {
-            "int" | "integer" | "int4" | "smallint" | "int2" | "bigint" | "int8" => Self::Integer,
-            "timestamp" | "timestamp without time zone" => Self::Timestamp,
-            "timestamptz" | "timestamp with time zone" => Self::TimestampTz,
-            "time" | "time without time zone" | "timetz" | "time with time zone" => Self::Time,
-            _ => Self::Other,
-        }
-    }
-
-    /// The family of a type as written in a cast.
-    fn written(data_type: &DataType) -> Self {
-        match data_type {
-            DataType::Int(_)
-            | DataType::Integer(_)
-            | DataType::SmallInt(_)
-            | DataType::BigInt(_)
-            | DataType::Int2(_)
-            | DataType::Int4(_)
-            | DataType::Int8(_) => Self::Integer,
-            DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
-                Self::TimestampTz
-            }
-            DataType::Timestamp(..) => Self::Timestamp,
-            DataType::Time(..) => Self::Time,
-            _ => Self::Other,
-        }
-    }
-
-    /// The family a clock function returns.
-    fn clock(function: &Function) -> Self {
-        match called(function).as_deref() {
-            Some(
-                "now"
-                | "current_timestamp"
-                | "transaction_timestamp"
-                | "statement_timestamp"
-                | "clock_timestamp",
-            ) => Self::TimestampTz,
-            Some("localtimestamp") => Self::Timestamp,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// The family of `expression`, resolved in `scope`.
-fn kind<DB: DatabaseLike>(
+/// Whether `expression`, resolved in `scope`, is an integer.
+fn is_integer<DB: DatabaseLike>(
     database: &DB,
     scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
     expression: &Expr,
-) -> Result<Kind, LookupError> {
-    // Expression evaluator: the family comes from columns, derived-table
-    // outputs, casts, integer literals and the clock functions. The
-    // evaluator types every expression, such as `a + b` or
-    // `coalesce(at, now())`, and the literals Q11 and Q13 compare with.
+) -> Result<bool, LookupError> {
+    // Expression evaluator: the type comes from columns, derived-table
+    // outputs, casts and integer literals. The evaluator types every
+    // expression, such as `a + b`, and the literals Q11 and Q13 compare with.
     Ok(match expression {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             match scope.resolve_column_definition(expression)? {
                 Some(ColumnDefinition::Base { column, .. }) => {
-                    Kind::named(&column.data_type(database).normalized_name(database))
+                    names_integer(&column.data_type(database).normalized_name(database))
                 }
                 Some(ColumnDefinition::Expression {
                     expression,
                     scope: defining,
-                }) => kind(database, &defining, expression)?,
-                _ => Kind::Other,
+                }) => is_integer(database, &defining, expression)?,
+                _ => false,
             }
         }
-        Expr::Nested(inner) => kind(database, scope, inner)?,
-        Expr::Cast { data_type, .. } => Kind::written(data_type),
+        Expr::Nested(inner) => is_integer(database, scope, inner)?,
+        Expr::Cast { data_type, .. } => matches!(
+            data_type,
+            DataType::Int(_)
+                | DataType::Integer(_)
+                | DataType::SmallInt(_)
+                | DataType::BigInt(_)
+                | DataType::Int2(_)
+                | DataType::Int4(_)
+                | DataType::Int8(_)
+        ),
         Expr::Value(ValueWithSpan {
             value: Value::Number(number, _),
             ..
-        }) if !number.contains(['.', 'e', 'E']) => Kind::Integer,
-        Expr::Function(function) => Kind::clock(function),
-        _ => Kind::Other,
+        }) => !number.contains(['.', 'e', 'E']),
+        _ => false,
     })
 }
 
@@ -173,6 +136,45 @@ SELECT occurred_at FROM events WHERE occurred_at >= '2026-01-01 00:00+00' AND oc
     }
 );
 
+/// Collects the `BETWEEN` tests on time values a walk meets.
+struct TimeBetween<'c, 'q, 'db, DB: DatabaseLike> {
+    context: &'c ExpressionContext<'q, 'db, DB>,
+    found: &'c mut Vec<Finding>,
+}
+
+impl<DB: DatabaseLike> TimeBetween<'_, '_, '_, DB> {
+    /// Records `expression` when it tests a time value with `BETWEEN`.
+    fn between(&mut self, expression: &Expr) -> Result<(), LookupError> {
+        let Expr::Between { expr, .. } = expression else {
+            return Ok(());
+        };
+        let family = Temporal::of(&self.context.type_of(expr)?);
+        if matches!(
+            family,
+            Temporal::Timestamp | Temporal::TimestampTz | Temporal::Time
+        ) {
+            self.found.push(Finding {
+                object: expression.to_string(),
+                message: format!(
+                    "`{expression}` uses BETWEEN on a {} value, which includes both ends.",
+                    family.shown()
+                ),
+                resolution: "Write a half-open range, value >= start AND value < next_start."
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl<DB: DatabaseLike> Visitor for TimeBetween<'_, '_, '_, DB> {
+    type Break = LookupError;
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
+        flow(self.between(expression))
+    }
+}
+
 impl<DB: DatabaseLike> QueryRule for TimestampBetween<DB> {
     type Database = DB;
 
@@ -182,26 +184,21 @@ impl<DB: DatabaseLike> QueryRule for TimestampBetween<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        report_findings(
-            database,
+        let context = ExpressionContext::for_statement(
             statement,
-            reporter,
-            "Write a half-open range, value >= start AND value < next_start.",
-            |scope, expression| {
-                let Expr::Between { expr, .. } = expression else {
-                    return Ok(None);
-                };
-                let name = match kind(database, scope, expr)? {
-                    Kind::Timestamp => "timestamp without time zone",
-                    Kind::TimestampTz => "timestamp with time zone",
-                    Kind::Time => "time",
-                    _ => return Ok(None),
-                };
-                Ok(Some(format!(
-                    "`{expression}` uses BETWEEN on a {name} value, which includes both ends."
-                )))
-            },
-        )
+            &ExpressionScope::Empty,
+            database,
+            IdentifierCase::Folded,
+        )?;
+        report(statement, reporter, |found| {
+            let mut between = TimeBetween {
+                context: &context,
+                found,
+            };
+            walk(statement, &mut between)
+                .break_value()
+                .map_or(Ok(()), Err)
+        })
     }
 }
 
@@ -276,8 +273,8 @@ impl<DB: DatabaseLike> QueryRule for TruncatingIntegerDivision<DB> {
                 else {
                     return Ok(None);
                 };
-                Ok((kind(database, scope, dividend)? == Kind::Integer
-                    && kind(database, scope, divisor)? == Kind::Integer)
+                Ok((is_integer(database, scope, dividend)?
+                    && is_integer(database, scope, divisor)?)
                     .then(|| {
                         format!("`{expression}` divides integers before scaling, so the quotient is truncated first.")
                     }))
