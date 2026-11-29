@@ -17,7 +17,8 @@ use sql_traits::{
     structs::{
         Assumption, ColumnBinding, ColumnDefinition, ExpressionContext, ExpressionScope,
         ExpressionTruth, FunctionResultType, IdentifierCase, OperandType, Outcomes, Raising,
-        RowStatement, RowVersion, TargetName, TriggerEnablement, TypeCategory, WrittenCall,
+        RowStatement, RowVersion, TargetName, TriggerEnablement, TruthMemo, TypeCategory,
+        WrittenCall,
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
@@ -615,6 +616,8 @@ struct Confinement<'a, DB: DatabaseLike> {
     /// What a test [`Body::entails`] reads evaluates to, by the table and
     /// the test.
     tests: RefCell<HashMap<(*const DB::Table, Expr), ExpressionTruth>>,
+    /// The guarantees the reads of [`Body::entails`] seeded.
+    truth_memo: TruthMemo<'a>,
     /// Whether one set lies within another, by the two sets.
     within: RefCell<HashMap<(Expr, Expr), bool>>,
     /// Whether a policy term admits every row, by the table and the term.
@@ -659,6 +662,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             exposed: function,
             released: Cell::new(None),
             tests: RefCell::default(),
+            truth_memo: TruthMemo::new(),
             within: RefCell::default(),
             tautologies: RefCell::default(),
             nullable: RefCell::default(),
@@ -2068,11 +2072,12 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         }
         let unknown: Vec<(&Expr, Option<bool>)> = tests.iter().map(|test| (test, None)).collect();
         if table
-            .truth_under(
+            .truth_under_memoized(
                 database,
                 &settled(goal, &unknown),
                 IdentifierCase::AsWritten,
                 base,
+                &self.confinement.truth_memo,
             )?
             .raising
             != Raising::Never
@@ -2114,11 +2119,12 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                     expression,
                     outcomes: Outcomes::TRUE,
                 }));
-                let truth = table.truth_under(
+                let truth = table.truth_under_memoized(
                     database,
                     &remaining,
                     IdentifierCase::AsWritten,
                     &assumptions,
+                    &self.confinement.truth_memo,
                 )?;
                 if unsettled > ENTAILED_CASES
                     || truth.raising != Raising::Never
@@ -2153,11 +2159,12 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         if let Some(&truth) = self.confinement.tests.borrow().get(&key) {
             return Ok(truth);
         }
-        let truth = table.truth_under(
+        let truth = table.truth_under_memoized(
             self.confinement.database,
             test,
             IdentifierCase::AsWritten,
             base,
+            &self.confinement.truth_memo,
         )?;
         self.confinement.tests.borrow_mut().insert(key, truth);
         Ok(truth)
