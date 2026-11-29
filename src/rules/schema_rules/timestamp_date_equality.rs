@@ -40,7 +40,8 @@ use crate::{
 /// those, while a date and time comes from `datetime`, `CURRENT_TIMESTAMP`,
 /// a `strftime` writing a time field, or a column declared `DATETIME` or
 /// `TIMESTAMP` or filled by default with one of those. A `start of`
-/// modifier makes a date and time the midnight starting a period.
+/// modifier makes a date and time the midnight starting a period, and so
+/// does a `datetime` of a date moved by whole days, months or years.
 ///
 /// Equality means `=`, `<>`, `IN`, `ANY`, a simple `CASE`, `NULLIF`, `IS
 /// [NOT] DISTINCT FROM`, the set operations that compare rows and the
@@ -233,17 +234,13 @@ fn joined<DB: DatabaseLike>(
         }));
     }
     let (left, right) = match comparison.operator() {
-        OperatorResolution::Selected(selected) => match selected.left() {
-            Some(left) => (
-                Temporal::named(left.target().name()),
-                Temporal::named(selected.right().target().name()),
-            ),
-            None => return Ok(None),
-        },
-        _ => (
-            Temporal::of(comparison.left_type()),
-            Temporal::of(comparison.right_type()),
+        OperatorResolution::Selected(selected) => (
+            selected.left().map_or(Temporal::Other, |left| {
+                Temporal::named(left.target().name())
+            }),
+            Temporal::named(selected.right().target().name()),
         ),
+        _ => return Ok(None),
     };
     let (family, instant_side) = match (left, right) {
         (Temporal::Timestamp | Temporal::TimestampTz, Temporal::Date) => (left, "left"),
@@ -327,7 +324,7 @@ impl Judge for Midnight {
     }
 
     fn problem(&self) -> &'static str {
-        "so a test for the whole day misses every other time of it"
+        "so the date meets at most the one instant of its midnight"
     }
 
     fn expression<DB: DatabaseLike>(
@@ -359,7 +356,9 @@ impl Judge for Midnight {
         findings: &mut Findings,
     ) -> Result<(), LookupError> {
         for (operation, first, second) in compared_columns(&query.body) {
-            if let Some(finding) = judged(database, context, operation, (first, second), None)? {
+            if let Some(mut finding) = judged(database, context, operation, (first, second), None)?
+            {
+                "Select dates on both sides, casting the timestamp column to `date` in its `SELECT`, or timestamps on both sides.".clone_into(&mut finding.resolution);
                 findings.record(operation, finding);
             }
         }

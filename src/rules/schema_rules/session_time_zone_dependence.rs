@@ -8,16 +8,17 @@ use sql_traits::{
     },
     traits::{CastLike, DatabaseLike},
 };
-use sqlparser::ast::{Expr, Join, Query, SetExpr, Statement};
+use sqlparser::ast::{DataType, Expr, Join, Query, SetExpr, Statement};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clock_support::called,
+        clock_support::{called, is_coarse},
         datetime_support::{Finder, Findings, Judge, Temporal, check_statement, set_operations},
         ladder_support::listed_arguments,
+        literal_support::text_literal,
         typed_site_support::{TypedFinding, check_typed_sites},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -35,13 +36,22 @@ use crate::{
 /// or a set operation column. It reports the comparisons PostgreSQL makes
 /// across the two families, such as `local_at < now()`, `at >= day`, `at IN
 /// (local_at)` and a `USING` or `NATURAL` join merging a `timestamp with
-/// time zone` column with one of the others, and the two-argument `date_trunc` over a `timestamp
-/// with time zone`. Measured on PostgreSQL 17.11, 18.6 and 18.7, an event at
-/// `2026-01-01 23:30+00` gave Jan 1 and 23:30 under UTC and Jan 2 and 08:30
-/// under Tokyo for `::date`, `::time` and `date_trunc('day', …)`, and
-/// `TIMESTAMPTZ '2026-01-01 23:30+00' >= DATE '2026-01-02'` flipped between
-/// the two zones. `AT TIME ZONE` and the three-argument `date_trunc` gave
-/// the same answer under both and are not reported. The rule reads views,
+/// time zone` column with one of the others, and the two-argument
+/// `date_trunc` over a `timestamp with time zone`. Measured on PostgreSQL
+/// 17.11, 18.6 and 18.7, an event at `2026-01-01 23:30+00` gave Jan 1 and
+/// 23:30 under UTC and Jan 2 and 08:30 under Tokyo for `::date`, `::time`
+/// and `date_trunc('day', …)`, and `TIMESTAMPTZ '2026-01-01 23:30+00' >=
+/// DATE '2026-01-02'` flipped between the two zones. `AT TIME ZONE` and the
+/// three-argument `date_trunc` gave the same answer under both and are not
+/// reported.
+///
+/// A `date` or `timestamp` converted to a `timestamp with time zone` and
+/// read back at date level in the same zone, by a cast to `date`, a
+/// date field of `extract` or `date_part`, or a `to_char` writing date
+/// patterns alone, possibly through a `date_trunc` to a day or coarser,
+/// gives the same date under every zone and is not reported. Hours do not
+/// cancel, since under America/Santiago `DATE '2026-09-06'::timestamptz`
+/// is `01:00-03`, a midnight the zone skips. The rule reads views,
 /// materialized views, policies, table check constraints, SQL and PL/pgSQL
 /// function bodies and, as a query rule, statements. It does not run on
 /// SQLite, which has no session time zone.
@@ -126,6 +136,135 @@ fn converts(site: &dyn std::fmt::Display, source: Temporal, target: Temporal) ->
         ),
         resolution: RESOLUTION.to_owned(),
     }
+}
+
+/// The fields of `extract` and `date_part` that read a date alone.
+const DATE_FIELDS: [&str; 12] = [
+    "year",
+    "month",
+    "day",
+    "dow",
+    "isodow",
+    "doy",
+    "week",
+    "isoyear",
+    "quarter",
+    "decade",
+    "century",
+    "millennium",
+];
+
+/// The `to_char` patterns that write a time of day or a zone.
+const TIME_PATTERNS: [&str; 12] = [
+    "HH", "MI", "SS", "MS", "US", "FF", "AM", "PM", "A.M.", "P.M.", "TZ", "OF",
+];
+
+/// Whether the `to_char` format `format` writes date patterns alone, outside
+/// its quoted text.
+fn writes_date_alone(format: &str) -> bool {
+    let patterns: String = format
+        .split('"')
+        .step_by(2)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    !TIME_PATTERNS
+        .iter()
+        .any(|pattern| patterns.contains(pattern))
+}
+
+/// Whether `expression` is a `date` or a `timestamp`, which PostgreSQL
+/// places in the session's `TimeZone` when it makes it a `timestamp with
+/// time zone`.
+fn is_local<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    expression: &Expr,
+) -> Result<bool, LookupError> {
+    Ok(matches!(
+        Temporal::of(&context.type_of(expression)?),
+        Temporal::Date | Temporal::Timestamp
+    ))
+}
+
+/// The nodes converting a `date` or a `timestamp` to the `timestamp with
+/// time zone` `expression` is, when it is one, as a cast or a `date_trunc`
+/// to a day or coarser of one, outermost last.
+fn local_instant<'n, DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    expression: &'n Expr,
+) -> Result<Option<Vec<&'n Expr>>, LookupError> {
+    if Temporal::of(&context.type_of(expression)?) != Temporal::TimestampTz {
+        return Ok(None);
+    }
+    let inner = match expression {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => inner.as_ref(),
+        Expr::Function(call) if called(call).as_deref() == Some("date_trunc") => {
+            match listed_arguments(call).unwrap_or_default().as_slice() {
+                [unit, truncated] if is_coarse(unit) => *truncated,
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let chain = if is_local(context, inner)? {
+        Some(Vec::new())
+    } else {
+        local_instant(context, inner)?
+    };
+    Ok(chain.map(|mut chain| {
+        chain.push(expression);
+        chain
+    }))
+}
+
+/// The nodes whose conversion of a `date` or a `timestamp` to a `timestamp
+/// with time zone` `expression` reads back at date level in the same zone,
+/// `expression` among them since it may convert its argument itself.
+fn read_back<'n, DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    expression: &'n Expr,
+) -> Result<Vec<&'n Expr>, LookupError> {
+    let arguments;
+    let read = match expression {
+        Expr::Cast {
+            expr,
+            data_type: DataType::Date,
+            ..
+        } => expr.as_ref(),
+        Expr::Extract { field, expr, .. }
+            if DATE_FIELDS.contains(&field.to_string().to_ascii_lowercase().as_str()) =>
+        {
+            expr.as_ref()
+        }
+        Expr::Function(call) => {
+            arguments = listed_arguments(call).unwrap_or_default();
+            match (called(call).as_deref(), arguments.as_slice()) {
+                (Some("to_char"), [value, format])
+                    if text_literal(format).is_some_and(writes_date_alone) =>
+                {
+                    *value
+                }
+                (Some("date_part"), [field, value])
+                    if text_literal(field).is_some_and(|field| {
+                        DATE_FIELDS.contains(&field.to_ascii_lowercase().as_str())
+                    }) =>
+                {
+                    *value
+                }
+                _ => return Ok(Vec::new()),
+            }
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let mut chain = if is_local(context, read)? {
+        Vec::new()
+    } else {
+        match local_instant(context, read)? {
+            Some(chain) => chain,
+            None => return Ok(Vec::new()),
+        }
+    };
+    chain.push(expression);
+    Ok(chain)
 }
 
 /// The conversion among `steps` that reads the session's `TimeZone`, its
@@ -272,6 +411,9 @@ impl Judge for Zone {
         expression: &Expr,
         findings: &mut Findings,
     ) -> Result<(), LookupError> {
+        for node in read_back(context, expression)? {
+            findings.silence(node);
+        }
         if let Some(finding) = Self::written(context, expression)? {
             findings.record(expression, finding);
         }
@@ -307,9 +449,10 @@ impl Judge for Zone {
         findings: &mut Findings,
     ) -> Result<(), LookupError> {
         for (operation, _) in set_operations(&query.body) {
-            if let Some(columns) = context.set_operation_common_types(operation)? {
-                record_met(database, operation, &columns, findings);
-            }
+            let columns = context
+                .set_operation_common_types(operation)?
+                .unwrap_or_default();
+            record_met(database, operation, &columns, findings);
         }
         let mut pending = vec![query.body.as_ref()];
         while let Some(body) = pending.pop() {

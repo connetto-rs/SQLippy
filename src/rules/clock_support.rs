@@ -66,7 +66,7 @@ pub(crate) enum Reading {
     /// The current day, a date or the midnight that starts a day or a
     /// coarser period.
     Day,
-    /// No current time.
+    /// No current time, or a SQLite one kept to the hour or the minute.
     Unread,
 }
 
@@ -95,6 +95,8 @@ const COARSE_UNITS: [&str; 8] = [
 ];
 
 const SQLITE_TIME_FIELDS: &str = "fHIJklMpPRsST";
+
+const SQLITE_SECOND_FIELDS: &str = "fJsST";
 
 /// The lowercase name `call` calls, without its schema.
 pub(crate) fn called(call: &Function) -> Option<String> {
@@ -147,9 +149,7 @@ pub(crate) fn reading(expression: &Expr, engine: Engine) -> Reading {
 
 /// How the PostgreSQL call `call` reads the current time.
 fn postgresql_reading(call: &Function) -> Reading {
-    let Some(name) = called(call) else {
-        return Reading::Unread;
-    };
+    let name = called(call).unwrap_or_default();
     if name == "current_date" {
         return Reading::Day;
     }
@@ -170,27 +170,30 @@ fn postgresql_reading(call: &Function) -> Reading {
 
 /// How the SQLite call `call` reads the current time, as a date and time
 /// function called with `'now'` or with no time value, or as
-/// `CURRENT_TIME`, `CURRENT_DATE` and `CURRENT_TIMESTAMP`.
+/// `CURRENT_TIME`, `CURRENT_DATE` and `CURRENT_TIMESTAMP`. A `strftime`
+/// moves only when its format keeps seconds or finer.
 fn sqlite_reading(call: &Function) -> Reading {
-    let Some(name) = called(call) else {
-        return Reading::Unread;
-    };
-    let arguments = listed_arguments(call).unwrap_or_default();
-    let values = match name.as_str() {
+    let name = called(call).unwrap_or_default();
+    match name.as_str() {
         "current_timestamp" | "current_time" => return Reading::Moving,
         "current_date" => return Reading::Day,
-        "strftime" => arguments.get(1..).unwrap_or_default(),
-        "date" | "datetime" | "time" | "julianday" | "unixepoch" => arguments.as_slice(),
+        "strftime" | "date" | "datetime" | "time" | "julianday" | "unixepoch" => {}
         _ => return Reading::Unread,
-    };
+    }
+    let values = sqlite_values(call);
     let reads_now = values.first().is_none_or(|value| {
         text_literal(value).is_some_and(|value| value.eq_ignore_ascii_case("now"))
     });
     if !reads_now {
         return Reading::Unread;
     }
-    if starts_a_period(values) || sqlite_text(call) == Some(SqliteText::Date) {
+    if starts_a_period(&values) || sqlite_text(call) == Some(SqliteText::Date) {
         return Reading::Day;
+    }
+    if name == "strftime"
+        && !sqlite_format(call).is_some_and(|format| writes_field(format, SQLITE_SECOND_FIELDS))
+    {
+        return Reading::Unread;
     }
     Reading::Moving
 }
@@ -211,46 +214,71 @@ pub(crate) enum SqliteText {
 /// of` modifier moving a date and time to midnight, and `CURRENT_DATE` and
 /// `CURRENT_TIMESTAMP`.
 pub(crate) fn sqlite_text(call: &Function) -> Option<SqliteText> {
-    let name = called(call)?;
-    let arguments = listed_arguments(call).unwrap_or_default();
-    let (time, values) = match name.as_str() {
+    let time = match called(call)?.as_str() {
         "current_date" | "date" => return Some(SqliteText::Date),
         "current_timestamp" => return Some(SqliteText::DateTime),
-        "datetime" => (true, arguments.as_slice()),
-        "strftime" => {
-            let (format, values) = arguments.split_first()?;
-            (has_time_field(text_literal(format)?), values)
-        }
+        "datetime" => true,
+        "strftime" => writes_field(sqlite_format(call)?, SQLITE_TIME_FIELDS),
         _ => return None,
     };
-    Some(match (time, starts_a_period(values)) {
+    Some(match (time, starts_a_period(&sqlite_values(call))) {
         (false, _) => SqliteText::Date,
         (true, true) => SqliteText::StartOfPeriod,
         (true, false) => SqliteText::DateTime,
     })
 }
 
+/// The time value and the modifiers the SQLite date and time call `call`
+/// passes, after the format of a `strftime`.
+pub(crate) fn sqlite_values(call: &Function) -> Vec<&Expr> {
+    let skipped = usize::from(called(call).as_deref() == Some("strftime"));
+    listed_arguments(call)
+        .unwrap_or_default()
+        .into_iter()
+        .skip(skipped)
+        .collect()
+}
+
+/// The format the SQLite `strftime` call `call` writes, when a literal.
+fn sqlite_format(call: &Function) -> Option<&str> {
+    listed_arguments(call)?
+        .first()
+        .copied()
+        .and_then(text_literal)
+}
+
 /// Whether the modifiers among the SQLite date and time function arguments
 /// `values`, the time value first, move the value to the start of a day, a
 /// month or a year and only by whole days, months or years after it.
 fn starts_a_period(values: &[&Expr]) -> bool {
-    let modifiers: Vec<Option<&str>> = values
+    let modifiers = values.get(1..).unwrap_or_default();
+    let Some(start) = modifiers
         .iter()
-        .skip(1)
-        .map(|modifier| text_literal(modifier).map(str::trim))
-        .collect();
-    let Some(start) = modifiers.iter().rposition(|modifier| {
-        modifier.is_some_and(|modifier| {
-            modifier
-                .get(..8)
-                .is_some_and(|start| start.eq_ignore_ascii_case("start of"))
-        })
-    }) else {
+        .rposition(|modifier| text_literal(modifier).is_some_and(is_start_of))
+    else {
         return false;
     };
-    modifiers[start + 1..]
-        .iter()
-        .all(|modifier| modifier.is_some_and(shifts_whole_days))
+    keeps_midnight(&modifiers[start + 1..])
+}
+
+/// Whether each of the SQLite modifiers `modifiers` keeps a midnight a
+/// midnight, as a `start of` modifier or a move by whole days, months or
+/// years.
+pub(crate) fn keeps_midnight(modifiers: &[&Expr]) -> bool {
+    modifiers.iter().all(|modifier| {
+        text_literal(modifier)
+            .map(str::trim)
+            .is_some_and(|modifier| is_start_of(modifier) || shifts_whole_days(modifier))
+    })
+}
+
+/// Whether the SQLite modifier `modifier` moves a value to the start of a
+/// day, a month or a year.
+fn is_start_of(modifier: &str) -> bool {
+    modifier
+        .trim()
+        .get(..8)
+        .is_some_and(|start| start.eq_ignore_ascii_case("start of"))
 }
 
 /// Whether the SQLite modifier `modifier` moves a value by whole days,
@@ -272,18 +300,18 @@ fn shifts_whole_days(modifier: &str) -> bool {
         )
 }
 
-/// Whether the SQLite `strftime` format `format` writes a field finer than
-/// a day.
-fn has_time_field(format: &str) -> bool {
-    let mut fields = format.split('%').skip(1);
-    let mut time = false;
-    while let Some(field) = fields.next() {
-        match field.chars().next() {
-            Some(letter) => time |= SQLITE_TIME_FIELDS.contains(letter),
+/// Whether the SQLite `strftime` format `format` writes one of the fields
+/// `fields`.
+fn writes_field(format: &str, fields: &str) -> bool {
+    let mut parts = format.split('%').skip(1);
+    let mut written = false;
+    while let Some(part) = parts.next() {
+        match part.chars().next() {
+            Some(letter) => written |= fields.contains(letter),
             None => {
-                fields.next();
+                parts.next();
             }
         }
     }
-    time
+    written
 }
