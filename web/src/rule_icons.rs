@@ -184,6 +184,7 @@ rule_icons! {
     "fuzzy_geometric_equality" => FaEquals,
     "computed_float_equality" => FaCalculator,
     "float_equality" => FaEquals,
+    "unrestricted_interval_units" => FaHourglassStart,
     "nil_uuid_sentinel" => FaWandMagicSparkles,
     "unused_cte" => FaEraser,
     "nonterminating_recursive_cte" => FaArrowsSpin,

@@ -74,7 +74,7 @@ use crate::{
         UnindexedCorrelatedSelect, UnindexedFilter, UnindexedForeignKey, UnindexedPolicyFilter,
         UnindexedRecursiveJoin, UniqueKeyExistenceOracle, UnknownBinarySend, UnlinkedFromItem,
         UnloggedTable, UnorderedDistinctOn, UnorderedLimit, UnqualifiedNameUnderUnsafeSearchPath,
-        UnreadOuterJoin, UnsatisfiableCheck, UnsatisfiablePolicy,
+        UnreadOuterJoin, UnrestrictedIntervalUnits, UnsatisfiableCheck, UnsatisfiablePolicy,
         UnscopedUniqueConstraintOnRowLevelSecurityTable, UnseededPolicySet,
         UnstreamableReplicaIdentity, UnusedCte, UnvalidatedConstraint, UuidStoredAsText,
         WildcardView, WritingNonVolatileFunction, ZeroPrecisionTimestamp,
@@ -345,8 +345,12 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 }
 
 /// Registers every built-in schema rule at its group's default level.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one registration line per built-in schema rule"
+)]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 95] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 96] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -389,6 +393,7 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(SessionTimeZoneDependence::default()),
         Box::new(TimestampDateEquality::default()),
         Box::new(CurrentTimeEquality::default()),
+        Box::new(UnrestrictedIntervalUnits::default()),
         Box::new(NilUuidSentinel::default()),
         Box::new(UnusedCte::default()),
         Box::new(CteShadowsRelation::default()),

@@ -149,6 +149,7 @@ mod unfiltered_change_triggers;
 mod unindexed_recursive_joins;
 mod unique_key_existence_oracles;
 mod unprotected_policy_reads;
+mod unrestricted_intervals;
 mod unseeded_policy_sets;
 mod unused_ctes;
 mod view_exposures;
