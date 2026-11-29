@@ -363,6 +363,8 @@ fn exact_comparisons_and_other_types_pass() {
         "SELECT * FROM (SELECT id, n FROM m) AS s EXCEPT SELECT id, n FROM m",
         "SELECT * FROM (TABLE m) AS s, m UNION SELECT *, d * 3 FROM (TABLE m) AS s, m",
         "SELECT *, 0.5::FLOAT8 * i FROM (SELECT i, n FROM m) AS s GROUP BY 1, 2",
+        "SELECT d * 3 AS t, count(*) FROM m GROUP BY 1::INT",
+        "SELECT d * 3 AS t, count(*) FROM m GROUP BY +1",
     ] {
         assert_eq!(
             statement_messages(&computed(), sql),

@@ -290,6 +290,10 @@ fn values_of_one_expression_spanning_classes_are_reported_where_they_meet() {
             "SELECT DISTINCT ON (months + stay) id FROM m",
             "months + stay",
         ),
+        (
+            "SELECT months + stay AS total FROM m ORDER BY (1)",
+            "months + stay",
+        ),
         ("SELECT id FROM m ORDER BY months + stay", "months + stay"),
         (
             "SELECT months + stay AS total FROM m ORDER BY 1",
@@ -374,6 +378,8 @@ fn comparisons_within_one_class_pass() {
         "SELECT id FROM m WHERE months * 2 = months",
         "SELECT id FROM m WHERE months * quantity = months",
         "SELECT months * quantity FROM m ORDER BY 1",
+        "SELECT months + stay AS total FROM m ORDER BY 1::INT",
+        "SELECT months + stay AS total FROM m ORDER BY +1",
         "SELECT id FROM m WHERE day_part = days",
         "SELECT id FROM m WHERE months = CAST(iv AS INTERVAL YEAR TO MONTH)",
         "SELECT id FROM m WHERE months IN (INTERVAL '1 month', INTERVAL '1 year')",
