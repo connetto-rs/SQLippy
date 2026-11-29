@@ -8,7 +8,7 @@ use sqlparser::dialect::SQLiteDialect;
 const SCHEMA: &str = "CREATE DOMAIN email AS TEXT;
 CREATE DOMAIN positive AS INT4 CHECK (VALUE > 0);
 CREATE TABLE t (
-    id INT4, big INT8, small INT2, amount NUMERIC, ratio FLOAT8,
+    id INT4, big INT8, small INT2, amount NUMERIC, ratio FLOAT8, fraction FLOAT4,
     label TEXT, code VARCHAR(10), padded CHAR(4), mail email, labels TEXT[],
     codes VARCHAR(10)[], ints INT4[],
     day DATE, at TIMESTAMP, atz TIMESTAMPTZ, data JSONB, flag BOOLEAN, ident UUID
@@ -206,6 +206,60 @@ fn same_typed_operands_and_adapting_literals_pass() {
     ] {
         let sql = format!("SELECT 1 FROM t WHERE {expression}");
         assert_eq!(statement_messages(&sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+/// PostgreSQL types a decimal literal as `numeric` and computes an operator
+/// over it and a `real` in `double precision`, widening the `real`.
+#[test]
+fn decimal_literals_beside_a_real_operand_are_reported() {
+    for (expression, found) in [
+        (
+            "fraction + 0.1 > ratio",
+            "`fraction + 0.1`, whose operands are `float4` and `float8`",
+        ),
+        (
+            "fraction * 2.5 > ratio",
+            "`fraction * 2.5`, whose operands are `float4` and `float8`",
+        ),
+        (
+            "fraction = 0.1",
+            "`fraction = 0.1`, whose operands are `float4` and `float8`",
+        ),
+        (
+            "-1e-3 < fraction",
+            "`-1e-3 < fraction`, whose operands are `float8` and `float4`",
+        ),
+        (
+            "fraction BETWEEN 0.1 AND 0.2",
+            "`fraction BETWEEN 0.1 AND 0.2`, whose operands are `float4` and `float8`",
+        ),
+    ] {
+        let sql = format!("SELECT 1 FROM t WHERE {expression}");
+        assert_eq!(
+            statement_messages(&sql),
+            [format!("The statement uses {found}, {PROBLEM}.")],
+            "{sql}"
+        );
+    }
+}
+
+/// A decimal literal stored in a `real` column or meeting a `real` at one
+/// type takes the `real` type, so nothing is widened.
+#[test]
+fn decimal_literals_taking_the_real_type_pass() {
+    for sql in [
+        "SELECT 1 FROM t WHERE fraction + 0.1::REAL > fraction",
+        "SELECT 1 FROM t WHERE ratio + 0.1 > ratio",
+        "SELECT 1 FROM t WHERE fraction IN (0.1, 0.2)",
+        "SELECT GREATEST(fraction, 0.5) FROM t",
+        "SELECT COALESCE(fraction, 0.5) FROM t",
+        "SELECT CASE WHEN flag THEN fraction ELSE 0.5 END FROM t",
+        "SELECT fraction FROM t UNION SELECT 0.5",
+        "UPDATE t SET fraction = 0.1",
+        "INSERT INTO t (fraction) VALUES (2.5)",
+    ] {
+        assert_eq!(statement_messages(sql), Vec::<String>::new(), "{sql}");
     }
 }
 
