@@ -169,6 +169,14 @@ fn implicit_equalities_mixing_classes_are_reported() {
             "months = ANY(ARRAY[INTERVAL '30 days'])",
         ),
         (
+            "SELECT id FROM m WHERE months = ANY (ARRAY[iv, INTERVAL '30 days'])",
+            "months = ANY(ARRAY[iv, INTERVAL '30 days'])",
+        ),
+        (
+            "SELECT id FROM m WHERE months <> ALL (ARRAY[iv, INTERVAL '30 days'])",
+            "months <> ALL(ARRAY[iv, INTERVAL '30 days'])",
+        ),
+        (
             "SELECT id FROM m WHERE months IN (SELECT stay FROM m)",
             "months IN (SELECT stay FROM m)",
         ),
