@@ -561,11 +561,9 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
                 continue;
             };
             // An output no plain item writes, as a set operation's, answers through the left value.
-            let Some(rights) = right_values(application.right(), |query, column| {
+            let rights = right_values(application.right(), |query, column| {
                 vec![projected(&query.body, column).unwrap_or(left)]
-            }) else {
-                continue;
-            };
+            });
             if !self.compares_floats(application, left, &rights)? {
                 continue;
             }
