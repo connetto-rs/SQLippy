@@ -263,6 +263,67 @@ fn decimal_literals_taking_the_real_type_pass() {
     }
 }
 
+/// An operator over an array PostgreSQL builds meets the left operand with
+/// the array's element type, as a binary operator meets its two operands.
+#[test]
+fn mixed_operands_of_built_arrays_are_reported() {
+    for (expression, found) in [
+        (
+            "fraction = ANY(ARRAY[0.1])",
+            "`fraction = ANY(ARRAY[0.1])`, whose operands are `float4` and `float8`",
+        ),
+        (
+            "fraction = ALL(ARRAY[0.1, 0.2])",
+            "`fraction = ALL(ARRAY[0.1, 0.2])`, whose operands are `float4` and `float8`",
+        ),
+        (
+            "fraction = ANY(ARRAY[1])",
+            "`fraction = ANY(ARRAY[1])`, whose operands are `float4` and `float8`",
+        ),
+        (
+            "id = ANY(ARRAY[big])",
+            "`id = ANY(ARRAY[big])`, whose operands are `int4` and `int8`",
+        ),
+        (
+            "id = ANY(ARRAY[1, big])",
+            "`id = ANY(ARRAY[1, big])`, whose operands are `int4` and `int8`",
+        ),
+        (
+            "day < ANY(ARRAY[at])",
+            "`day < ANY(ARRAY[at])`, whose operands are `date` and `timestamp`",
+        ),
+        (
+            "id IN (1, 2::INT8)",
+            "`id IN (1, 2::INT8)`, whose operands are `int4` and `int8`",
+        ),
+    ] {
+        let sql = format!("SELECT 1 FROM t WHERE {expression}");
+        assert_eq!(
+            statement_messages(&sql),
+            [format!("The statement uses {found}, {PROBLEM}.")],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn built_arrays_of_the_left_operand_type_pass() {
+    for expression in [
+        "id = ANY(ARRAY[1, 2])",
+        "big = ANY(ARRAY[1, 2])",
+        "small = ANY(ARRAY[1])",
+        "fraction = ANY(ARRAY[0.1::REAL])",
+        "ratio = ANY(ARRAY[0.1])",
+        "label = ANY(ARRAY['a', 'b'])",
+        "fraction IN (0.1, 0.2)",
+        "big IN (1, 2)",
+        "summed(ARRAY[1.5]) > 0",
+    ] {
+        let sql = format!("SELECT 1 FROM t WHERE {expression}");
+        assert_eq!(statement_messages(&sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
 #[test]
 fn conversions_are_reported_wherever_the_schema_writes_them() {
     assert_eq!(
