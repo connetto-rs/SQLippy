@@ -2299,7 +2299,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#3cf65e43e8620014a6a39ee840c31a805eba026e"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#532bd47eb3dcecd6caff53b4a3be26b35385839e"
 dependencies = [
  "geometric-traits",
  "once_cell",
