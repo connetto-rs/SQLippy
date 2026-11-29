@@ -2,12 +2,28 @@
 //! which enforces that extension foreign keys must have `ON DELETE CASCADE`
 //! specified.
 
-use sql_traits::traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike};
-use sqlparser::ast::ReferentialAction;
+use std::borrow::Cow;
+
+use sql_traits::{
+    errors::LookupError,
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
+};
+use sqlparser::ast::{
+    BinaryOperator, Expr, FromTable, ReferentialAction, Statement, TableFactor, TriggerEvent,
+    TriggerPeriod,
+};
+use sqlparser_plpgsql::embedded::NodeKind;
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::{
+        cte_support::stored_table,
+        key_support::{identifying_keys, key_pairs},
+        plpgsql_flow_support::plpgsql_block,
+        policy_support::{conjuncts, unnested},
+        trigger_support::{fires_for_clients, record_field, row_trigger, shadows_record, stored},
+    },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
 
@@ -18,6 +34,16 @@ use crate::{
 /// - The host columns are the primary key of the host table
 /// - The referenced columns are the primary key of the referenced table
 /// - The foreign key is not self-referential
+///
+/// A key is not reported when the host table deletes the referenced row
+/// itself, through a row-level `AFTER DELETE` trigger without a `WHEN`
+/// condition that fires in ordinary sessions. The outer block of its PL/pgSQL
+/// function has no exception handler and runs, after nothing but SQL
+/// statements, `PERFORM` and assignments, a `DELETE` of the referenced table
+/// whose condition equates referenced columns with the fields of `OLD` the
+/// key pairs them with, covering a unique key of the referenced table.
+/// Deletion then starts at the extension, so `NO ACTION` never refuses it
+/// and a cascade never fires.
 ///
 /// # Example
 ///
@@ -139,6 +165,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ExtensionForeignKeyOnDeleteCascade<DB>
         // Only check extension foreign keys
         if foreign_key.is_extension_foreign_key(database)?
             && foreign_key.on_delete(database) != ReferentialAction::Cascade
+            && !deletes_parent_after_delete(database, foreign_key)?
         {
             let host = foreign_key.host_table(database).table_name();
             let referenced = foreign_key.referenced_table(database)?.table_name();
@@ -167,4 +194,127 @@ impl<DB: DatabaseLike> ForeignKeyRule for ExtensionForeignKeyOnDeleteCascade<DB>
         }
         Ok(())
     }
+}
+
+/// Whether a trigger on the host table of `foreign_key` deletes the row it
+/// references after each row deleted, as the rule's documentation describes.
+fn deletes_parent_after_delete<DB: DatabaseLike>(
+    database: &DB,
+    foreign_key: &DB::ForeignKey,
+) -> Result<bool, LookupError> {
+    for trigger in foreign_key.host_table(database).triggers(database)? {
+        if !row_trigger(trigger, TriggerPeriod::After)
+            || !trigger
+                .events()
+                .iter()
+                .any(|event| matches!(event, TriggerEvent::Delete))
+            || trigger.condition().is_some()
+            || !fires_for_clients(database, trigger)?
+        {
+            continue;
+        }
+        let Some(function) = trigger.function(database) else {
+            continue;
+        };
+        let Some(block) = plpgsql_block(function) else {
+            continue;
+        };
+        if shadows_record(&block, "old") || !block.handlers.is_empty() {
+            continue;
+        }
+        let path = function.search_path(database)?;
+        for node in &block.statements {
+            match &node.kind {
+                NodeKind::Statement { statement, .. } => {
+                    if deletes_parent(database, foreign_key, statement, path.as_deref())? {
+                        return Ok(true);
+                    }
+                }
+                NodeKind::Perform { .. } | NodeKind::Assignment(_) => {}
+                _ => break,
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `statement`, run with the trigger's `OLD` row, deletes the row of
+/// the referenced table `foreign_key` holds, its condition equating only
+/// referenced columns with the `OLD` fields the key pairs them with and
+/// covering a unique key of the referenced table.
+fn deletes_parent<DB: DatabaseLike>(
+    database: &DB,
+    foreign_key: &DB::ForeignKey,
+    statement: &Statement,
+    path: Option<&[(Cow<'_, str>, bool)]>,
+) -> Result<bool, LookupError> {
+    let Statement::Delete(delete) = statement else {
+        return Ok(false);
+    };
+    let (FromTable::WithFromKeyword(items) | FromTable::WithoutKeyword(items)) = &delete.from;
+    let ([item], None, Some(selection)) = (items.as_slice(), &delete.using, &delete.selection)
+    else {
+        return Ok(false);
+    };
+    let TableFactor::Table { name, alias, .. } = &item.relation else {
+        return Ok(false);
+    };
+    let parent = foreign_key.referenced_table(database)?;
+    if !item.joins.is_empty() || stored_table(database, name, path)? != Some(parent) {
+        return Ok(false);
+    }
+    let Some(qualifier) = alias
+        .as_ref()
+        .map(|alias| &alias.name)
+        .or_else(|| name.0.last().and_then(|part| part.as_ident()))
+    else {
+        return Ok(false);
+    };
+    let pairs = key_pairs(database, foreign_key)?;
+    let paired = |column: &Expr, value: &Expr| {
+        let field = record_field(value, "old")?;
+        let written = match unnested(column) {
+            Expr::Identifier(written) => written,
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [table, written] if stored(table) == stored(qualifier) => written,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        pairs
+            .iter()
+            .find(|(host, referenced)| {
+                host.stored_column_name() == field
+                    && referenced.stored_column_name() == stored(written)
+            })
+            .map(|&(_, referenced)| referenced)
+    };
+    let mut pinned = Vec::new();
+    for conjunct in conjuncts(selection) {
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = conjunct
+        else {
+            return Ok(false);
+        };
+        let sides: Vec<(&Expr, &Expr)> = match (unnested(left), unnested(right)) {
+            (Expr::Tuple(left), Expr::Tuple(right)) if left.len() == right.len() => {
+                left.iter().zip(right).collect()
+            }
+            (left, right) => vec![(left, right)],
+        };
+        for (left, right) in sides {
+            let Some(referenced) = paired(left, right).or_else(|| paired(right, left)) else {
+                return Ok(false);
+            };
+            pinned.push(referenced);
+        }
+    }
+    let mut keys = identifying_keys(database, parent)?;
+    keys.push(foreign_key.referenced_columns(database)?.collect());
+    Ok(keys
+        .iter()
+        .any(|key| key.iter().all(|column| pinned.contains(column))))
 }

@@ -54,6 +54,7 @@ mod equality_indexes_on_arrays;
 mod expressions_and_functions;
 mod extension_column_names;
 mod extension_members;
+mod extension_parent_deletions;
 mod extension_versions;
 mod failing_asserts;
 mod float_equalities;
