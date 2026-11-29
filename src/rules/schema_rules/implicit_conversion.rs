@@ -51,7 +51,9 @@ use crate::{
 /// is reported while `UPDATE t SET fraction = 2.5` passes. A quoted string
 /// stands for text alone, so `atz > '2026-01-01'` and `ident = '…'` are
 /// reported and a typed literal such as `TIMESTAMPTZ '2026-01-01'` passes.
-/// `NULL` takes any type. A domain reads as its base type, while a value
+/// `NULL` takes any type, and an `ARRAY[...]` of literals takes what each of
+/// its elements takes, so `big = ANY(ARRAY[1, 2])` passes while `id IN (1,
+/// 2::INT8)` is reported. A domain reads as its base type, while a value
 /// passed or stored where a domain is taken, a literal included, needs a
 /// cast. `varchar` and `text` count as one type, and a type modifier is no
 /// type difference. On SQLite an operand, an argument or a stored value the
@@ -371,8 +373,13 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 | Operand::Any(ArraySource::Node(node))
                 | Operand::All(ArraySource::Node(node)) => {
                     if let Some((left, left_evidence)) = left
-                        && let Some(finding) =
-                            mixed_family(expression, left, left_evidence, node, right)
+                        && let Some(finding) = mixed_family(
+                            expression,
+                            left,
+                            left_evidence.target().name(),
+                            &[node],
+                            right.target().name(),
+                        )
                     {
                         findings.push(finding);
                         continue;
@@ -399,10 +406,20 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 }
                 Operand::Any(ArraySource::Built(elements))
                 | Operand::All(ArraySource::Built(elements)) => {
+                    let element = element_name(right.target().name());
                     if let Some((left, left_evidence)) = left {
+                        if let Some(finding) = mixed_family(
+                            expression,
+                            left,
+                            left_evidence.target().name(),
+                            elements,
+                            element,
+                        ) {
+                            findings.push(finding);
+                            continue;
+                        }
                         findings.extend(self.operand(expression, left, left_evidence, None)?);
                     }
-                    let element = element_name(right.target().name());
                     for node in elements {
                         findings.extend(self.judge(site, Value::Node(node), element, &[])?);
                     }
@@ -625,6 +642,13 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 return Ok(None);
             }
         }
+        if let Value::Node(Expr::Array(array)) = value
+            && literals(array.elem.iter(), &|literal| {
+                literal.adapts_to(element_name(target))
+            })
+        {
+            return Ok(None);
+        }
         self.with_type(value, |value_type| {
             let source = known_name(value_type);
             if literal.is_none() && accepted(source, steps, target) {
@@ -751,23 +775,23 @@ fn read_string(site: Site<'_>, operand: &Expr, read_as: &str) -> TypedFinding {
     }
 }
 
-/// The finding of two operands an operator takes as two types of one
-/// family without converting either, unless one is a literal the operator
-/// computes in the other's type.
-fn mixed_family<DB: DatabaseLike>(
+/// The finding of two operands an operator takes as the types named
+/// `left_type` and `right_type`, of one family, without converting either,
+/// unless one side is made of literals the operator computes in the other's
+/// type. `right` holds the values of the right operand, the elements of an
+/// array an `IN` list builds or the right operand itself.
+fn mixed_family(
     expression: &Expr,
     left: &Expr,
-    left_evidence: &OperandEvidence<'_, DB>,
-    right: &Expr,
-    right_evidence: &OperandEvidence<'_, DB>,
+    left_type: &str,
+    right: &[&Expr],
+    right_type: &str,
 ) -> Option<TypedFinding> {
-    let left_type = left_evidence.target().name();
-    let right_type = right_evidence.target().name();
     if identity(left_type) == identity(right_type)
         || family(left_type).is_none()
         || family(left_type) != family(right_type)
-        || Literal::of(left).is_some_and(|literal| literal.meets(right_type))
-        || Literal::of(right).is_some_and(|literal| literal.meets(left_type))
+        || literals(std::iter::once(left), &|literal| literal.meets(right_type))
+        || literals(right.iter().copied(), &|literal| literal.meets(left_type))
     {
         return None;
     }
@@ -777,6 +801,18 @@ fn mixed_family<DB: DatabaseLike>(
         resolution: format!(
             "Cast one side so both have the same type, as `({left})::{right_type}`."
         ),
+    })
+}
+
+/// Whether every value of `values` is a literal `fits` accepts, an
+/// `ARRAY[...]` through its elements.
+fn literals<'e>(
+    mut values: impl Iterator<Item = &'e Expr>,
+    fits: &impl Fn(&Literal) -> bool,
+) -> bool {
+    values.all(|value| match value {
+        Expr::Array(array) => literals(array.elem.iter(), fits),
+        _ => Literal::of(value).is_some_and(|literal| fits(&literal)),
     })
 }
 
