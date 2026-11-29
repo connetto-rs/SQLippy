@@ -7,8 +7,8 @@ use std::{fmt::Display, ops::ControlFlow};
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ArraySource, ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, Operand,
-        OperandType, OperatorApplication, OperatorResolution, QueryOutput, StorageClasses,
+        ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, OperandType,
+        OperatorApplication, OperatorResolution, QueryOutput, StorageClasses,
     },
     traits::DatabaseLike,
 };
@@ -24,6 +24,7 @@ use crate::{
     rules::{
         clause_support::projected,
         literal_support::{number_literal, text_literal},
+        operand_support::right_values,
         trigger_support::last_name,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
         walk_support::walk,
@@ -559,30 +560,16 @@ impl<DB: DatabaseLike, L> Equalities<'_, '_, '_, DB, L> {
             else {
                 continue;
             };
-            let elements: Vec<&Expr>;
-            let rights: &[&Expr] = match application.right() {
-                Operand::Node(node)
-                | Operand::Any(ArraySource::Node(node))
-                | Operand::All(ArraySource::Node(node)) => match node {
-                    Expr::Array(array) => {
-                        elements = array.elem.iter().collect();
-                        &elements
-                    }
-                    _ => std::slice::from_ref(node),
-                },
-                Operand::Any(ArraySource::Built(built))
-                | Operand::All(ArraySource::Built(built)) => built,
-                Operand::Output { query, column } => {
-                    // An output no plain item writes, as a set operation's, answers through the left value.
-                    elements = vec![projected(&query.body, *column).unwrap_or(left)];
-                    &elements
-                }
-                Operand::Call(_) => continue,
+            // An output no plain item writes, as a set operation's, answers through the left value.
+            let Some(rights) = right_values(application.right(), |query, column| {
+                vec![projected(&query.body, column).unwrap_or(left)]
+            }) else {
+                continue;
             };
-            if !self.compares_floats(application, left, rights)? {
+            if !self.compares_floats(application, left, &rights)? {
                 continue;
             }
-            for &right in rights {
+            for right in rights {
                 if let Some(found) = self.pair(left, right)?
                     && strongest.is_none_or(|(operands, _)| found.0 > operands)
                 {
