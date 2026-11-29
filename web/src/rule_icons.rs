@@ -178,6 +178,8 @@ rule_icons! {
     "set_call_as_exists" => FaCircleQuestion,
     "implicit_precedence" => FaEquals,
     "implicit_conversion" => FaArrowRightArrowLeft,
+    "geometric_measure_comparison" => FaRuler,
+    "fuzzy_geometric_equality" => FaEquals,
     "nil_uuid_sentinel" => FaWandMagicSparkles,
     "unused_cte" => FaEraser,
     "nonterminating_recursive_cte" => FaArrowsSpin,
