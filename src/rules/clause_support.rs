@@ -101,30 +101,45 @@ impl<F: FnMut(Clause, &Expr) -> Result<(), LookupError>> Visitor for Clauses<F> 
     }
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        match modified_from(statement) {
+            Some((selection, from)) => flow(self.filtered(selection, from)),
+            None => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// The `WHERE` of an `UPDATE` or `DELETE` and the tables it reads, its
+/// target and its `FROM` or `USING` items, or `None` for another
+/// statement.
+pub(crate) fn modified_from(
+    statement: &Statement,
+) -> Option<(Option<&Expr>, impl Iterator<Item = &TableWithJoins>)> {
+    let (selection, target, from, using): (_, _, &[TableWithJoins], &[TableWithJoins]) =
         match statement {
-            Statement::Update(update) => {
-                let from = match &update.from {
+            Statement::Update(update) => (
+                update.selection.as_ref(),
+                Some(&update.table),
+                match &update.from {
                     Some(
                         UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
-                    ) => from.as_slice(),
+                    ) => from,
                     None => &[],
-                };
-                flow(self.filtered(
-                    update.selection.as_ref(),
-                    std::iter::once(&update.table).chain(from),
-                ))
-            }
+                },
+                &[],
+            ),
             Statement::Delete(delete) => {
                 let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
                     &delete.from;
-                flow(self.filtered(
+                (
                     delete.selection.as_ref(),
-                    from.iter().chain(delete.using.iter().flatten()),
-                ))
+                    None,
+                    from,
+                    delete.using.as_deref().unwrap_or_default(),
+                )
             }
-            _ => ControlFlow::Continue(()),
-        }
-    }
+            _ => return None,
+        };
+    Some((selection, target.into_iter().chain(from).chain(using)))
 }
 
 /// The projection item a plain `SELECT` writes for its output column at

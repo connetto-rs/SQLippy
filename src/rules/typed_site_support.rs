@@ -3,6 +3,8 @@
 //! PostgreSQL gives its expressions, and reported by the rules that judge an
 //! expression by what its operands are.
 
+use std::fmt::Display;
+
 use sql_traits::{
     errors::LookupError,
     structs::{ExpressionContext, ExpressionScope, IdentifierCase},
@@ -22,6 +24,49 @@ pub(crate) struct TypedFinding {
     pub(crate) found: String,
     /// The corrected shape.
     pub(crate) resolution: String,
+}
+
+/// A [`TypedFinding`] located as `L`.
+pub(crate) struct Located<L> {
+    /// Where the finding sits.
+    pub(crate) location: L,
+    pub(crate) finding: TypedFinding,
+}
+
+/// The findings of one walk, each located by `locate`, an equal finding
+/// kept once.
+pub(crate) struct Findings<L> {
+    locate: fn(&dyn Display) -> L,
+    found: Vec<Located<L>>,
+}
+
+impl<L> Findings<L> {
+    /// No findings yet, each to be located by `locate`.
+    pub(crate) const fn new(locate: fn(&dyn Display) -> L) -> Self {
+        Self {
+            locate,
+            found: Vec::new(),
+        }
+    }
+
+    /// Records `finding` at `location`, unless an equal finding is known.
+    pub(crate) fn record(&mut self, location: &dyn Display, finding: TypedFinding) {
+        if !self
+            .found
+            .iter()
+            .any(|known| known.finding.found == finding.found)
+        {
+            self.found.push(Located {
+                location: (self.locate)(location),
+                finding,
+            });
+        }
+    }
+
+    /// The findings recorded, in order.
+    pub(crate) fn into_found(self) -> Vec<Located<L>> {
+        self.found
+    }
 }
 
 /// What one rule finds in expressions whose operands it reads through their

@@ -76,6 +76,7 @@ mod keys_and_indexes;
 mod leakproof_functions;
 mod lint_candidates;
 mod lint_levels;
+mod mixed_interval_units;
 mod mixed_multivalued_facts;
 mod monotonic_flag_resets;
 mod name_type_hints;
