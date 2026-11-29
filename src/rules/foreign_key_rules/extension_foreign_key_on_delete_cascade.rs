@@ -9,8 +9,8 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, FromTable, ReferentialAction, Statement, TableFactor, TriggerEvent,
-    TriggerPeriod,
+    BinaryOperator, Expr, FromTable, ReferentialAction, Statement, TableFactor, TableWithJoins,
+    TriggerEvent, TriggerPeriod,
 };
 use sqlparser_plpgsql::embedded::NodeKind;
 
@@ -213,10 +213,10 @@ fn deletes_parent_after_delete<DB: DatabaseLike>(
         {
             continue;
         }
-        let Some(function) = trigger.function(database) else {
-            continue;
-        };
-        let Some(block) = plpgsql_block(function) else {
+        let Some((function, block)) = trigger
+            .function(database)
+            .and_then(|function| Some((function, plpgsql_block(function)?)))
+        else {
             continue;
         };
         if shadows_record(&block, "old") || !block.handlers.is_empty() {
@@ -252,31 +252,35 @@ fn deletes_parent<DB: DatabaseLike>(
         return Ok(false);
     };
     let (FromTable::WithFromKeyword(items) | FromTable::WithoutKeyword(items)) = &delete.from;
-    let ([item], None, Some(selection)) = (items.as_slice(), &delete.using, &delete.selection)
+    let (
+        [
+            TableWithJoins {
+                relation: TableFactor::Table { name, alias, .. },
+                joins,
+            },
+        ],
+        None,
+        Some(selection),
+    ) = (items.as_slice(), &delete.using, &delete.selection)
     else {
-        return Ok(false);
-    };
-    let TableFactor::Table { name, alias, .. } = &item.relation else {
         return Ok(false);
     };
     let parent = foreign_key.referenced_table(database)?;
-    if !item.joins.is_empty() || stored_table(database, name, path)? != Some(parent) {
+    if !joins.is_empty() || stored_table(database, name, path)? != Some(parent) {
         return Ok(false);
     }
-    let Some(qualifier) = alias
+    let qualifier = alias
         .as_ref()
         .map(|alias| &alias.name)
         .or_else(|| name.0.last().and_then(|part| part.as_ident()))
-    else {
-        return Ok(false);
-    };
+        .map(stored);
     let pairs = key_pairs(database, foreign_key)?;
     let paired = |column: &Expr, value: &Expr| {
         let field = record_field(value, "old")?;
         let written = match unnested(column) {
             Expr::Identifier(written) => written,
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [table, written] if stored(table) == stored(qualifier) => written,
+                [table, written] if Some(stored(table)) == qualifier => written,
                 _ => return None,
             },
             _ => return None,
