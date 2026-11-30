@@ -755,6 +755,29 @@ fn an_accessor_function_carries_its_setting_and_its_folding() {
 }
 
 #[test]
+fn calls_postgresql_resolves_to_user_functions_are_followed_as_such() {
+    let sql = format!(
+        "{INVITATIONS}
+         CREATE FUNCTION \"CURRENT_SETTING\"(name TEXT, missing BOOLEAN) RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT 'x' $$;
+         CREATE FUNCTION \"nullif\"(a TEXT, b TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT 'x' $$;
+         CREATE FUNCTION public.lower(a TEXT) RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT current_setting('app.verified_email', true) $$;
+         CREATE VIEW quoted_setting AS SELECT id FROM invitations
+           WHERE email = \"CURRENT_SETTING\"('app.verified_email', true);
+         CREATE VIEW quoted_nullif AS SELECT id FROM invitations
+           WHERE email = \"nullif\"(current_setting('app.verified_email', true), '');
+         CREATE VIEW shadowed_lower AS SELECT id FROM lowered WHERE owner_email = public.lower('x');
+         CREATE VIEW three_part AS SELECT id FROM invitations
+           WHERE email = postgres.pg_catalog.current_setting('app.verified_email', true);"
+    );
+    assert_eq!(
+        objects(CaseSensitiveEmail::default(), Deployment::default(), &sql),
+        ["shadowed_lower", "three_part"]
+    );
+}
+
+#[test]
 fn email_terms_come_from_the_selected_vocabularies() {
     let sql = "CREATE TABLE inscriptions (id INT PRIMARY KEY, courriel TEXT NOT NULL);
                CREATE VIEW exacte AS SELECT id FROM inscriptions WHERE courriel = current_setting('app.courriel', true);";

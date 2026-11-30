@@ -25,7 +25,9 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         closed_set_support::{CheckedRows, names_cast_column},
-        function_reach_support::{call_arguments, calls, literal_key, split},
+        function_reach_support::{
+            call_arguments, calls_builtin, calls_catalog, calls_keyword, literal_key, split,
+        },
         literal_support::text_literal,
         name_support::names_email,
         policy_support::{conjuncts, unnested},
@@ -105,11 +107,12 @@ enum Case {
     Upper,
 }
 
-/// The case `function` folds its one argument to, and that argument.
-fn folding(function: &Function) -> Option<(Case, &Expr)> {
-    let case = if calls(function, "lower") {
+/// The case `function` folds its one argument to on `engine`, and that
+/// argument.
+fn folding(function: &Function, engine: Engine) -> Option<(Case, &Expr)> {
+    let case = if calls_builtin(function, "lower", engine) {
         Case::Lower
-    } else if calls(function, "upper") {
+    } else if calls_builtin(function, "upper", engine) {
         Case::Upper
     } else {
         return None;
@@ -120,13 +123,12 @@ fn folding(function: &Function) -> Option<(Case, &Expr)> {
     }
 }
 
-/// The first argument of `function`, when it is a call to `NULLIF`.
-fn nullif_value(function: &Function) -> Option<&Expr> {
+/// The first argument of `function`, when it is the `NULLIF` of `engine`.
+fn nullif_value(function: &Function, engine: Engine) -> Option<&Expr> {
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), _] = call_arguments(function) else {
         return None;
     };
-    matches!(split(&function.name), Some((None | Some("pg_catalog"), name)) if name.eq_ignore_ascii_case("nullif"))
-        .then_some(value)
+    calls_keyword(function, "nullif", engine).then_some(value)
 }
 
 /// The expression a `LANGUAGE sql` function returns, when its body is
@@ -212,16 +214,15 @@ fn source<DB: DatabaseLike>(
             })
         }
         Expr::Function(function) => {
-            if let Some((case, argument)) = folding(function) {
+            if let Some((case, argument)) = folding(function, Engine::of(database)) {
                 let mut found = source(database, vocabularies, argument, depth)?;
                 found.folded = Some(case);
                 return Some(found);
             }
-            if let Some(value) = nullif_value(function) {
+            if let Some(value) = nullif_value(function, Engine::of(database)) {
                 return source(database, vocabularies, value, depth);
             }
-            if matches!(split(&function.name), Some((None | Some("pg_catalog"), name)) if name.eq_ignore_ascii_case("current_setting"))
-            {
+            if calls_catalog(function, "current_setting") {
                 let setting = literal_key(function)?;
                 let last = setting.rsplit_once('.').map_or(setting, |(_, last)| last);
                 return names_email(vocabularies, last).then(|| Source {
@@ -280,8 +281,9 @@ fn is_citext(type_name: &str) -> bool {
 }
 
 /// The case a top-level conjunct `column = lower(column)`, in either order,
-/// of a check of the column whose stored name is `stored` holds it in.
-fn held_case(conjunct: &Expr, stored: &str) -> Option<Case> {
+/// of a check of the column whose stored name is `stored` holds it in on
+/// `engine`.
+fn held_case(conjunct: &Expr, stored: &str, engine: Engine) -> Option<Case> {
     let Expr::BinaryOp {
         left,
         op: BinaryOperator::Eq,
@@ -294,37 +296,38 @@ fn held_case(conjunct: &Expr, stored: &str) -> Option<Case> {
         let Expr::Function(function) = unnested(call) else {
             return None;
         };
-        let (case, argument) = folding(function)?;
+        let (case, argument) = folding(function, engine)?;
         (names_cast_column(bare, stored) && names_cast_column(argument, stored)).then_some(case)
     };
     folded(left, right).or_else(|| folded(right, left))
 }
 
-/// The email column the column side `expression` reads, through
-/// parentheses, casts and case folding.
+/// The email column the column side `expression` reads on `engine`,
+/// through parentheses, casts and case folding.
 fn email_column<DB: DatabaseLike>(
     context: &ExpressionContext<'_, '_, DB>,
     vocabularies: &[Vocabulary],
     expression: &Expr,
+    engine: Engine,
 ) -> Result<Option<EmailColumn>, LookupError> {
     match expression {
-        Expr::Nested(inner) => email_column(context, vocabularies, inner),
+        Expr::Nested(inner) => email_column(context, vocabularies, inner, engine),
         Expr::Cast {
             expr: inner,
             data_type,
             ..
         } => Ok(
-            email_column(context, vocabularies, inner)?.map(|mut column| {
+            email_column(context, vocabularies, inner, engine)?.map(|mut column| {
                 column.insensitive |= is_citext(&data_type.to_string());
                 column
             }),
         ),
         Expr::Function(function) => {
-            let Some((case, argument)) = folding(function) else {
+            let Some((case, argument)) = folding(function, engine) else {
                 return Ok(None);
             };
             Ok(
-                email_column(context, vocabularies, argument)?.map(|mut column| {
+                email_column(context, vocabularies, argument, engine)?.map(|mut column| {
                     column.folded = Some(case);
                     column
                 }),
@@ -347,7 +350,7 @@ fn email_column<DB: DatabaseLike>(
             }
             let insensitive =
                 is_citext(&underlying_type(database, column.data_type(database)).name(database))
-                    || (Engine::of(database) == Engine::Sqlite
+                    || (engine == Engine::Sqlite
                         && matches!(
                             column.collation(database)?,
                             ColumnCollation::Named(collation)
@@ -362,7 +365,7 @@ fn email_column<DB: DatabaseLike>(
                 held = held.or_else(|| {
                     conjuncts(check.expression(database))
                         .into_iter()
-                        .find_map(|conjunct| held_case(conjunct, &stored))
+                        .find_map(|conjunct| held_case(conjunct, &stored, engine))
                 });
             }
             Ok(Some(EmailColumn {
@@ -404,7 +407,12 @@ impl<DB: DatabaseLike> Visitor for Comparisons<'_, '_, '_, '_, DB> {
             else {
                 continue;
             };
-            let column = match email_column(self.context, self.vocabularies, column_side) {
+            let column = match email_column(
+                self.context,
+                self.vocabularies,
+                column_side,
+                Engine::of(self.database),
+            ) {
                 Ok(Some(column)) => column,
                 Ok(None) => continue,
                 Err(error) => return ControlFlow::Break(error),

@@ -15,7 +15,7 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName,
         ObjectNamePart, Statement, Value, ValueWithSpan, Visit, Visitor,
     },
     dialect::PostgreSqlDialect,
@@ -23,6 +23,7 @@ use sqlparser::{
 };
 
 use crate::{
+    engine::Engine,
     rules::{grant_support::schema_of, walk_support::walk},
     traits::reporter::signature,
 };
@@ -128,37 +129,85 @@ impl<DB: DatabaseLike> Visitor for PolicyCalls<'_, '_, DB> {
     }
 }
 
-/// Whether a call is unqualified or belongs to `pg_catalog`.
-pub(crate) fn builtin_schema(schema: Option<&str>) -> bool {
-    schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
-}
-
-/// Whether `function` calls the catalog function `known`, unqualified or in
-/// `pg_catalog`.
+/// Whether `function` calls the catalog function `known`, unqualified, in
+/// `pg_catalog` or in `pg_catalog` of a named database.
 pub(crate) fn calls_catalog(function: &Function, known: &str) -> bool {
     names_catalog(&function.name, known)
 }
 
-/// Whether `name` names the catalog object `known`, unqualified or in
-/// `pg_catalog`.
+/// Whether `function` calls the built-in function `known` of `engine`, a
+/// catalog function on PostgreSQL and an unqualified name in any case and
+/// quoting on SQLite.
+pub(crate) fn calls_builtin(function: &Function, known: &str, engine: Engine) -> bool {
+    match engine {
+        Engine::PostgreSql => calls_catalog(function, known),
+        Engine::Sqlite => matches!(
+            function.name.0.as_slice(),
+            [ObjectNamePart::Identifier(named)] if named.value.eq_ignore_ascii_case(known)
+        ),
+    }
+}
+
+/// Whether `function` is the keyword function `known` of `engine`, such as
+/// `NULLIF` or `COALESCE`. PostgreSQL reads those only unqualified and
+/// unquoted, while SQLite calls its built-in function.
+pub(crate) fn calls_keyword(function: &Function, known: &str, engine: Engine) -> bool {
+    match engine {
+        Engine::PostgreSql => matches!(
+            function.name.0.as_slice(),
+            [ObjectNamePart::Identifier(named)]
+                if named.quote_style.is_none() && named.value.eq_ignore_ascii_case(known)
+        ),
+        Engine::Sqlite => calls_builtin(function, known, engine),
+    }
+}
+
+/// Whether `name` names the catalog object `known`, unqualified, in
+/// `pg_catalog` or in `pg_catalog` of a named database.
 pub(crate) fn names_catalog(name: &ObjectName, known: &str) -> bool {
     let named = match name.0.as_slice() {
         [ObjectNamePart::Identifier(named)] => named,
         [
             ObjectNamePart::Identifier(schema),
             ObjectNamePart::Identifier(named),
-        ] if spelled(schema, "pg_catalog") => named,
+        ]
+        | [
+            ObjectNamePart::Identifier(_),
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(named),
+        ] if spelled(&schema.value, schema.quote_style.is_some(), "pg_catalog") => named,
         _ => return false,
     };
-    spelled(named, known)
+    spelled(&named.value, named.quote_style.is_some(), known)
 }
 
-/// Whether `identifier` names the lowercase catalog name `known`.
-fn spelled(identifier: &Ident, known: &str) -> bool {
-    if identifier.quote_style.is_none() {
-        identifier.value.eq_ignore_ascii_case(known)
+/// Whether the body tokens ending at `at` name the catalog function
+/// `known`, as `known`, `pg_catalog.known` or `database.pg_catalog.known`.
+pub(crate) fn tokens_name_catalog(tokens: &[&Token], at: usize, known: &str) -> bool {
+    let Some(Token::Word(named)) = tokens.get(at) else {
+        return false;
+    };
+    let qualifier = |end: usize| match end.checked_sub(2) {
+        Some(start) => match (tokens[start], tokens[start + 1]) {
+            (Token::Word(word), Token::Period) => Some(word),
+            _ => None,
+        },
+        None => None,
+    };
+    spelled(&named.value, named.quote_style.is_some(), known)
+        && qualifier(at).is_none_or(|schema| {
+            spelled(&schema.value, schema.quote_style.is_some(), "pg_catalog")
+                && qualifier(at - 2).is_none_or(|_| qualifier(at - 4).is_none())
+        })
+}
+
+/// Whether the identifier `value`, `quoted` or not, names the lowercase
+/// catalog name `known`.
+fn spelled(value: &str, quoted: bool, known: &str) -> bool {
+    if quoted {
+        value == known
     } else {
-        identifier.value == known
+        value.eq_ignore_ascii_case(known)
     }
 }
 
@@ -451,7 +500,10 @@ mod tests {
             ("\"STRPOS\"(a, b)", false),
             ("\"PG_CATALOG\".strpos(a, b)", false),
             ("public.strpos(a, b)", false),
-            ("db.pg_catalog.strpos(a, b)", false),
+            ("postgres.pg_catalog.strpos(a, b)", true),
+            ("postgres.public.strpos(a, b)", false),
+            ("postgres.\"PG_CATALOG\".strpos(a, b)", false),
+            ("cluster.postgres.pg_catalog.strpos(a, b)", false),
             ("position(a, b)", false),
         ] {
             assert!(

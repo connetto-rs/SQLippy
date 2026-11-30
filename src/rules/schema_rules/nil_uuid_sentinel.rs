@@ -14,7 +14,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        function_reach_support::split,
+        function_reach_support::{calls_keyword, split},
         literal_support::string_value,
         policy_support::conjuncts,
         walk_support::walk,
@@ -222,9 +222,10 @@ fn holds_nil(mut expression: &Expr) -> bool {
     }
 }
 
-/// Whether `function` is a `NULLIF` whose second argument is the nil UUID.
-fn is_nullif_of_nil(function: &Function) -> bool {
-    matches!(split(&function.name), Some((None, name)) if name.eq_ignore_ascii_case("nullif"))
+/// Whether `function` is the `NULLIF` of `engine` with the nil UUID as its
+/// second argument.
+fn is_nullif_of_nil(function: &Function, engine: Engine) -> bool {
+    calls_keyword(function, "nullif", engine)
         && matches!(
             &function.args,
             FunctionArguments::List(list) if matches!(
@@ -234,8 +235,8 @@ fn is_nullif_of_nil(function: &Function) -> bool {
         )
 }
 
-/// Whether `expression` tests a value against the nil UUID.
-fn tests_nil(expression: &Expr) -> bool {
+/// Whether `expression` tests a value against the nil UUID on `engine`.
+fn tests_nil(expression: &Expr, engine: Engine) -> bool {
     match expression {
         Expr::BinaryOp {
             left,
@@ -263,7 +264,7 @@ fn tests_nil(expression: &Expr) -> bool {
             conditions,
             ..
         } => is_nil(operand) || conditions.iter().any(|when| is_nil(&when.condition)),
-        Expr::Function(function) => is_nullif_of_nil(function),
+        Expr::Function(function) => is_nullif_of_nil(function, engine),
         _ => false,
     }
 }
@@ -290,6 +291,7 @@ fn rejects_nil(expression: &Expr) -> bool {
 
 /// Collects the tests against the nil UUID, skipping the `exempt` ones.
 struct SentinelTests<'e> {
+    engine: Engine,
     exempt: Vec<&'e Expr>,
     found: Vec<String>,
 }
@@ -298,7 +300,7 @@ impl Visitor for SentinelTests<'_> {
     type Break = Infallible;
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Infallible> {
-        if tests_nil(expression)
+        if tests_nil(expression, self.engine)
             && !self
                 .exempt
                 .iter()
@@ -310,10 +312,15 @@ impl Visitor for SentinelTests<'_> {
     }
 }
 
-/// The tests against the nil UUID in `node` but the `exempt` ones, each
-/// described and rendered as SQL.
-fn sentinel_tests<V: Visit + ?Sized>(node: &V, exempt: Vec<&Expr>) -> Vec<(String, String)> {
+/// The tests against the nil UUID on `engine` in `node` but the `exempt`
+/// ones, each described and rendered as SQL.
+fn sentinel_tests<V: Visit + ?Sized>(
+    node: &V,
+    engine: Engine,
+    exempt: Vec<&Expr>,
+) -> Vec<(String, String)> {
     let mut tests = SentinelTests {
+        engine,
         exempt,
         found: Vec::new(),
     };
@@ -334,7 +341,7 @@ impl ExpressionFinder for Finder {
         _database: &DB,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        Ok(sentinel_tests(node, Vec::new()))
+        Ok(sentinel_tests(node, self.0, Vec::new()))
     }
 
     /// Skips the top-level conjuncts that reject the nil UUID, which keep
@@ -348,7 +355,7 @@ impl ExpressionFinder for Finder {
             .into_iter()
             .filter(|conjunct| rejects_nil(conjunct))
             .collect();
-        Ok(sentinel_tests(expression, exempt))
+        Ok(sentinel_tests(expression, self.0, exempt))
     }
 
     fn problem(&self) -> &'static str {

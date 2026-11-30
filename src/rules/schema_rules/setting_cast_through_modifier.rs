@@ -11,7 +11,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        function_reach_support::{builtin_schema, call_arguments, literal_key, split},
+        function_reach_support::{call_arguments, calls_catalog, calls_keyword, literal_key},
         type_support::cast_applies_modifier,
         walk_support::walk,
     },
@@ -104,21 +104,17 @@ fn setting_read(expression: &Expr) -> Option<&Function> {
             expr, data_type, ..
         } if !cast_applies_modifier(data_type) => setting_read(expr),
         Expr::Function(call) => {
-            let (schema, name) = split(&call.name)?;
-            if !builtin_schema(schema) {
-                return None;
-            }
             let mut arguments = call_arguments(call)
                 .iter()
                 .filter_map(|argument| match argument {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => Some(argument),
                     _ => None,
                 });
-            if name.eq_ignore_ascii_case("current_setting") {
+            if calls_catalog(call, "current_setting") {
                 Some(call)
-            } else if name.eq_ignore_ascii_case("nullif") {
+            } else if calls_keyword(call, "nullif", Engine::PostgreSql) {
                 arguments.next().and_then(setting_read)
-            } else if name.eq_ignore_ascii_case("coalesce") {
+            } else if calls_keyword(call, "coalesce", Engine::PostgreSql) {
                 arguments.find_map(setting_read)
             } else {
                 None

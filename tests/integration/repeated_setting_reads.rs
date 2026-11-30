@@ -160,6 +160,21 @@ fn uppercase_setting_names_match_lowercase_reads() {
 }
 
 #[test]
+fn calls_postgresql_resolves_elsewhere_are_not_setting_reads() {
+    assert_eq!(
+        findings(
+            "CREATE FUNCTION first() RETURNS TEXT LANGUAGE sql
+           AS $$ SELECT \"CURRENT_SETTING\"('app.user_id', true) $$;
+         CREATE FUNCTION second() RETURNS TEXT LANGUAGE sql
+           AS $$ SELECT \"PG_CATALOG\".current_setting('app.user_id', true) $$;
+         CREATE FUNCTION third() RETURNS TEXT LANGUAGE sql
+           AS $$ SELECT current_setting('app.user_id', true) $$;"
+        ),
+        0
+    );
+}
+
+#[test]
 fn unsupported_setting_arity_is_not_a_shared_read() {
     assert_eq!(
         findings(

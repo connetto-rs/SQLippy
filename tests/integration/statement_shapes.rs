@@ -367,6 +367,8 @@ fn statements_reading_credentials_or_writing_other_settings_pass() {
         "SELECT atomic_theme('dark')",
         "SELECT app.sql_login($1)",
         "SELECT body FROM notes WHERE owner = current_setting('app.user_id', true)",
+        "SELECT \"SET_CONFIG\"('app.user_id', 'alice', false)",
+        "SELECT public.set_config('app.user_id', 'alice', false)",
     ] {
         assert_eq!(
             statement_findings(&constrainer, &database, sql),

@@ -11,7 +11,9 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicyClause, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::function_reach_support::{Reach, Sought, builtin_schema, literal_key, split},
+    rules::function_reach_support::{
+        Reach, Sought, calls_catalog, literal_key, tokens_name_catalog,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -56,13 +58,9 @@ impl Sought for RaisingReads {
         let Expr::Function(function) = expression else {
             return None;
         };
-        let (schema, name) = split(&function.name)?;
         let key = literal_key(function)?;
-        (name.eq_ignore_ascii_case("current_setting")
-            && builtin_schema(schema)
-            && raises(function)
-            && is_custom(key))
-        .then(|| Read::Key(key.to_owned()))
+        (calls_catalog(function, "current_setting") && raises(function) && is_custom(key))
+            .then(|| Read::Key(key.to_owned()))
     }
 
     fn statement(&self, _statement: &Statement) -> Option<Read> {
@@ -71,25 +69,12 @@ impl Sought for RaisingReads {
 
     /// A `current_setting` call in a function body, read as tokens.
     fn tokens(&self, tokens: &[&Token], at: usize) -> Option<bool> {
-        let Some(Token::Word(word)) = tokens.get(at) else {
+        if !tokens_name_catalog(tokens, at, "current_setting")
+            || !matches!(tokens.get(at + 1), Some(Token::LParen))
+        {
             return None;
-        };
+        }
         let rest = &tokens[at + 1..];
-        if !word.value.eq_ignore_ascii_case("current_setting")
-            || !matches!(rest.first(), Some(Token::LParen))
-        {
-            return None;
-        }
-        let schema = match at
-            .checked_sub(2)
-            .map(|before| (tokens[before], tokens[at - 1]))
-        {
-            Some((Token::Word(schema), Token::Period)) => Some(schema.value.as_str()),
-            _ => None,
-        };
-        if !builtin_schema(schema) {
-            return None;
-        }
         Some(match &rest[1..] {
             [Token::SingleQuotedString(key), after @ ..] => {
                 is_custom(key)
