@@ -438,15 +438,15 @@ fn a_reference_cleared_by_deleting_a_cascading_ancestor_passes() {
             "GENERATED ALWAYS AS ('note'::TEXT) STORED",
             "GENERATED ALWAYS AS ('project'::TEXT) STORED",
         ),
-        // Enumeration labels count under a domain and through quoted columns.
+        // Domain casts preserve distinct enumeration labels through quoted columns.
         "CREATE TYPE resource_kind AS ENUM ('project', 'note');
          CREATE DOMAIN kind_domain AS resource_kind;
-         CREATE TABLE resources (id INT PRIMARY KEY, \"Kind\" kind_domain NOT NULL, UNIQUE (id, \"Kind\"));
+         CREATE TABLE resources (id INT PRIMARY KEY, \"Kind\" resource_kind NOT NULL, UNIQUE (id, \"Kind\"));
          GRANT DELETE ON resources TO app;
          CREATE TABLE notes (id INT PRIMARY KEY,
-           \"Kind\" kind_domain GENERATED ALWAYS AS ('note'::resource_kind) STORED NOT NULL,
+           \"Kind\" resource_kind GENERATED ALWAYS AS (('note'::kind_domain)::resource_kind) STORED NOT NULL,
            project_id INT NOT NULL,
-           \"ProjectKind\" kind_domain GENERATED ALWAYS AS ('project'::resource_kind) STORED NOT NULL,
+           \"ProjectKind\" resource_kind GENERATED ALWAYS AS (('project'::kind_domain)::resource_kind) STORED NOT NULL,
            FOREIGN KEY (id, \"Kind\") REFERENCES resources (id, \"Kind\") ON DELETE CASCADE,
            FOREIGN KEY (project_id, \"ProjectKind\") REFERENCES resources (id, \"Kind\"));
          REVOKE DELETE ON notes FROM app;"

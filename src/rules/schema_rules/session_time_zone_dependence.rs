@@ -3,12 +3,13 @@
 use sql_traits::{
     errors::LookupError,
     structs::{
-        AssignmentResolution, CallResolution, CoercionStep, CommonTypeApplication,
+        AssignmentResolution, CallResolution, CastHandle, CatalogType, CommonTypeApplication,
         CommonTypeResolution, ExpressionContext, JoinComparison, OperatorResolution,
     },
-    traits::{CastLike, DatabaseLike},
+    traits::DatabaseLike,
 };
 use sqlparser::ast::{DataType, Expr, Join, Query, SetExpr, Statement};
+use sqlparser_expr_eval::{CoercionStep, Type};
 
 use crate::{
     engine::Engine,
@@ -274,17 +275,26 @@ fn read_back<'n, DB: DatabaseLike>(
 /// source and target families.
 fn crossing<DB: DatabaseLike>(
     database: &DB,
-    steps: &[CoercionStep<'_, DB>],
+    steps: &[CoercionStep<CastHandle<'_, DB>, CatalogType>],
 ) -> Option<(Temporal, Temporal)> {
     steps.iter().find_map(|step| match step {
         CoercionStep::Function(cast) | CoercionStep::InOut(cast) => {
-            let source = Temporal::named(cast.source_type(database).name());
-            let target = Temporal::named(cast.target_type(database).name());
+            let source = temporal_type(database, cast.source_type(database).as_ref());
+            let target = temporal_type(database, cast.target_type(database).as_ref());
             crosses(source, target).then_some((source, target))
         }
-        CoercionStep::Array { element } => crossing(database, element),
+        CoercionStep::Array { element } => crossing(database, &element.steps),
         _ => None,
     })
+}
+
+fn temporal_type<DB: DatabaseLike>(database: &DB, value: &Type<CatalogType>) -> Temporal {
+    match value {
+        Type::Builtin(value) => Temporal::named(value.catalog_name()),
+        Type::Catalog(value) => value
+            .type_name(database)
+            .map_or(Temporal::Other, |name| Temporal::named(name.name())),
+    }
 }
 
 /// Records at `site` the conversion of each value `resolution` brings to
