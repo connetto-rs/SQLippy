@@ -299,6 +299,125 @@ fn a_definer_body_whose_tables_cannot_be_read_is_reported() {
     );
 }
 
+const HELPED: &str = "
+    CREATE ROLE app NOLOGIN;
+    GRANT SELECT ON docs TO app;
+    CREATE POLICY own_docs ON docs FOR SELECT TO app
+      USING (owner = current_setting('app.user_id', true));
+    CREATE FUNCTION every_doc_id() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT doc.id FROM public.docs doc $$;
+    CREATE FUNCTION every_doc_id_again() RETURNS SETOF INT
+      LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+        SELECT * FROM public.every_doc_id() $$;
+    CREATE FUNCTION own_doc_ids() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT doc.id FROM public.docs doc
+        WHERE doc.owner = current_setting('app.user_id', true) $$;
+    CREATE FUNCTION note_ids() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT note.id FROM public.open_notes note $$;
+    CREATE FUNCTION native_ids() RETURNS SETOF INT LANGUAGE c STABLE SECURITY DEFINER
+      AS 'library', 'symbol';
+    CREATE FUNCTION granted_doc_ids() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT doc.id FROM public.docs doc $$;
+    CREATE FUNCTION ping() RETURNS INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT public.pong() $$;
+    CREATE FUNCTION pong() RETURNS INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT public.ping() $$;
+    CREATE FUNCTION direct() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT doc.id FROM public.docs doc $$;
+    CREATE FUNCTION exposed_from() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT doc.id FROM public.every_doc_id() doc (id) $$;
+    CREATE FUNCTION exposed_in() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT 1 WHERE 1 IN (SELECT * FROM public.every_doc_id()) $$;
+    CREATE FUNCTION exposed_twice() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT * FROM public.every_doc_id_again() $$;
+    CREATE FUNCTION exposed_native() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT * FROM public.native_ids() $$;
+    CREATE FUNCTION confined() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT * FROM public.own_doc_ids() $$;
+    CREATE FUNCTION unprotected() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT * FROM public.note_ids() $$;
+    CREATE FUNCTION wraps_granted() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT * FROM public.granted_doc_ids() $$;
+    REVOKE EXECUTE ON FUNCTION every_doc_id(), every_doc_id_again(), own_doc_ids(),
+      note_ids(), native_ids(), granted_doc_ids(), ping(), pong(), direct(), exposed_from(),
+      exposed_in(), exposed_twice(), exposed_native(), confined(), unprotected(),
+      wraps_granted() FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION granted_doc_ids(), ping(), direct(), exposed_from(), exposed_in(),
+      exposed_twice(), exposed_native(), confined(), unprotected(), wraps_granted() TO app;";
+
+#[test]
+fn a_definer_reaching_a_protected_table_through_a_helper_is_reported() {
+    assert_eq!(
+        exposed(Deployment::default().with_app_role("app"), HELPED),
+        [
+            "direct()",
+            "exposed_from()",
+            "exposed_in()",
+            "exposed_native()",
+            "exposed_twice()",
+            "granted_doc_ids()"
+        ]
+    );
+}
+
+#[test]
+fn a_definer_reaching_a_protected_table_through_a_helper_names_the_helper() {
+    let mut constrainer: GenericConstrainer<ParserDB> =
+        ExposedDefinerOverProtectedTable::default().into();
+    constrainer.set_deployment(Deployment::default().with_app_role("app"));
+    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+        "{PROTECTED}{HELPED}
+         CREATE FUNCTION mixed() RETURNS SETOF INT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT doc.id FROM public.docs doc UNION SELECT * FROM public.exposed_twice() $$;
+         REVOKE EXECUTE ON FUNCTION mixed() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION mixed() TO app;"
+    ))
+    .expect("schema parses");
+    let messages: Vec<(String, String)> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .filter_map(|error| match error {
+            Error::Violation(violation)
+                if ["exposed_twice()", "mixed()"].contains(&violation.object()) =>
+            {
+                Some((
+                    violation.object().to_owned(),
+                    violation.message().to_owned(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (
+                "exposed_twice()".to_owned(),
+                "`SECURITY DEFINER` function 'exposed_twice()' reads or writes 'docs', which has row-level security, through 'every_doc_id_again()' as its owner, and 'app' can execute it.".to_owned()
+            ),
+            (
+                "mixed()".to_owned(),
+                "`SECURITY DEFINER` function 'mixed()' reads or writes 'docs', which has row-level security, itself and through 'exposed_twice()' as its owner, and 'app' can execute it.".to_owned()
+            ),
+        ]
+    );
+}
+
 const MEMBERSHIPS: &str = "
     CREATE ROLE app NOLOGIN;
     CREATE TABLE memberships (user_id TEXT NOT NULL, organization_id INT NOT NULL);
