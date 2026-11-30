@@ -551,8 +551,28 @@ fn sqlite_equalities_are_split_by_computed_values() {
 }
 
 #[test]
-fn sqlite_output_ordinals_follow_its_reading_of_signs() {
-    for position in ["+1", "-(-1)"] {
+fn postgresql_output_ordinals_take_every_integer_spelling() {
+    for position in ["0x1", "0X1", "0o1", "0b1", "0_1", "0x_1"] {
+        let sql = format!("SELECT d * 3 AS t, count(*) FROM m GROUP BY {position}");
+        assert_eq!(
+            statement_messages(&computed(), &sql),
+            [format!(
+                "The statement uses `GROUP BY {position}`, which groups rows by exact equality of the computed floating-point value `d * 3`, {COMPUTED}."
+            )],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn sqlite_output_ordinals_follow_its_spellings() {
+    for position in [
+        "+1",
+        "-(-1)",
+        "0_1",
+        "1 COLLATE NOCASE",
+        "(-(-1)) COLLATE BINARY",
+    ] {
         let sql = format!("SELECT d / 3, count(*) FROM m GROUP BY {position}");
         assert_eq!(
             sqlite_messages(&computed(), &sql),
@@ -562,7 +582,7 @@ fn sqlite_output_ordinals_follow_its_reading_of_signs() {
             "{sql}"
         );
     }
-    for constant in ["CAST(1 AS INTEGER)", "'a'"] {
+    for constant in ["CAST(1 AS INTEGER)", "'a'", "-(-1 COLLATE NOCASE)"] {
         let sql = format!("SELECT d / 3, count(*) FROM m GROUP BY {constant}");
         assert_eq!(
             sqlite_messages(&computed(), &sql),
