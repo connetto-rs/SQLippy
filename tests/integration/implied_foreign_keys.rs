@@ -68,6 +68,16 @@ fn a_wider_key_checking_every_row_with_the_same_actions_implies_the_narrower() {
         "CREATE TABLE notes (id INT PRIMARY KEY, account_id INT NOT NULL, tenant_id INT NOT NULL,
            FOREIGN KEY (account_id) REFERENCES accounts (id) DEFERRABLE INITIALLY DEFERRED,
            FOREIGN KEY (account_id, tenant_id) REFERENCES accounts (id, tenant_id));",
+        // A check keeping tenant_id set whenever account_id is set.
+        "CREATE TABLE notes (id INT PRIMARY KEY, account_id INT, tenant_id INT,
+           CHECK ((account_id IS NULL) = (tenant_id IS NULL)),
+           FOREIGN KEY (account_id) REFERENCES accounts (id),
+           FOREIGN KEY (account_id, tenant_id) REFERENCES accounts (id, tenant_id));",
+        "CREATE TABLE notes (id INT PRIMARY KEY, account_id INT NOT NULL, tenant_id INT,
+           region_id INT, CHECK (tenant_id IS NULL OR region_id IS NOT NULL),
+           FOREIGN KEY (account_id, tenant_id) REFERENCES accounts (id, tenant_id),
+           FOREIGN KEY (account_id, tenant_id, region_id)
+             REFERENCES accounts (id, tenant_id, region_id));",
     ] {
         assert_eq!(reported(notes).len(), 1, "{notes}");
     }

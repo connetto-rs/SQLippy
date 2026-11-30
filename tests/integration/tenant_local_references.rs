@@ -85,6 +85,11 @@ fn a_key_pairing_the_tenant_keys_in_any_position_is_clean() {
         "CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT NOT NULL,
            project_id INT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
            FOREIGN KEY (organization_id, project_id) REFERENCES projects (organization_id, id));",
+        // A check keeping the tenant key set whenever the narrower key is.
+        "CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT,
+           project_id INT REFERENCES projects (id),
+           CHECK ((organization_id IS NULL) = (project_id IS NULL)),
+           FOREIGN KEY (organization_id, project_id) REFERENCES projects (organization_id, id));",
     ] {
         assert_eq!(
             objects(&format!("{PROJECTS} {documents}")),
