@@ -209,6 +209,7 @@ rule_icons! {
     "unindexed_correlated_select" => FaMagnifyingGlassArrowRight,
     "unindexed_foreign_key" => FaTag,
     "unindexed_policy_filter" => FaMagnifyingGlassChart,
+    "linear_array_membership" => FaListOl,
     "policy_expression_defeats_index" => FaShieldHalved,
     "redundant_extension_edge" => FaBezierCurve,
     "duplicate_check" => FaCopy,

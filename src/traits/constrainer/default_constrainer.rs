@@ -33,18 +33,19 @@ use crate::{
         ImpureImmutableFunction, IncompatibleForeignKey, InnerJoinNullableForeignKey,
         InvokerWithoutSearchPath, JoinOnNonKeyColumns, JsonStoredAsText, JsonType,
         KeyWithoutExactEquality, LatentPolicyReadCycle, LeakproofUserFunction,
-        MaterializedViewExposed, MisquotedSearchPath, MissingPrimaryKey, MixedCaseColumnName,
-        MixedCaseForeignKeyName, MixedCaseTableName, MixedIntervalUnitComparison,
-        MixedMultivaluedFacts, MomentStoredAsText, MoneyType, MonotonicFlagReset,
-        MultiplePermissivePolicies, NarrowIntegerKey, NarrowerReferencingColumn,
-        NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel, NonFiniteNumberAllowed,
-        NonSnakeCaseColumnName, NonSnakeCaseTableName, NonminimalBooleanExpression,
-        NonterminatingRecursiveCte, NotInNullList, NotInNullableSubquery, NotInSubquery,
-        NullComparison, NullCredentialRead, NullOnlyCheck, NullableCompositeForeignKey,
-        NullableConcatenation, NullableTenantKey, NullableUniqueColumn, NumberedColumns,
-        OffsetPaging, OneToManyEdgeTable, OrderedSetAsDisjunction, OuterColumnCapture,
-        OverlyComplexBooleanExpression, OwnerRightsView, OwnerRightsViewExposed, ParallelTables,
-        PlpgsqlAmbiguousName, PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
+        LinearArrayMembership, MaterializedViewExposed, MisquotedSearchPath, MissingPrimaryKey,
+        MixedCaseColumnName, MixedCaseForeignKeyName, MixedCaseTableName,
+        MixedIntervalUnitComparison, MixedMultivaluedFacts, MomentStoredAsText, MoneyType,
+        MonotonicFlagReset, MultiplePermissivePolicies, NarrowIntegerKey,
+        NarrowerReferencingColumn, NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel,
+        NonFiniteNumberAllowed, NonSnakeCaseColumnName, NonSnakeCaseTableName,
+        NonminimalBooleanExpression, NonterminatingRecursiveCte, NotInNullList,
+        NotInNullableSubquery, NotInSubquery, NullComparison, NullCredentialRead, NullOnlyCheck,
+        NullableCompositeForeignKey, NullableConcatenation, NullableTenantKey,
+        NullableUniqueColumn, NumberedColumns, OffsetPaging, OneToManyEdgeTable,
+        OrderedSetAsDisjunction, OuterColumnCapture, OverlyComplexBooleanExpression,
+        OwnerRightsView, OwnerRightsViewExposed, ParallelTables, PlpgsqlAmbiguousName,
+        PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
         PolicyReadsUnprotectedTable, PolicyTargetsBypassRole, PolicyToCreatingRole,
         PolicyWithoutRowLevelSecurity, PolicyWithoutRowReference, PolymorphicReference,
         PrefixRedundantIndex, PrimaryKeyNotNamedId, PublicDefaultPrivilege, PublicSchemaCreate,
@@ -289,7 +290,7 @@ fn register_table_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
 
 /// Registers every built-in query rule at its group's default level.
 fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let query_rules: [Box<dyn QueryRule<Database = DB>>; 49] = [
+    let query_rules: [Box<dyn QueryRule<Database = DB>>; 50] = [
         Box::new(NullableConcatenation::default()),
         Box::new(NotInNullableSubquery::default()),
         Box::new(InnerJoinNullableForeignKey::default()),
@@ -297,6 +298,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
         Box::new(NotInNullList::default()),
         Box::new(NullComparison::default()),
         Box::new(SetCallSpelling::default()),
+        Box::new(LinearArrayMembership::default()),
         Box::new(SetCallAsExists::default()),
         Box::new(ImplicitPrecedence::default()),
         Box::new(ImplicitConversion::default()),
@@ -351,7 +353,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
     reason = "one registration line per built-in schema rule"
 )]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 97] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 98] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -384,6 +386,7 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(NotInNullList::default()),
         Box::new(NullComparison::default()),
         Box::new(SetCallSpelling::default()),
+        Box::new(LinearArrayMembership::default()),
         Box::new(SetCallAsExists::default()),
         Box::new(ImplicitPrecedence::default()),
         Box::new(ImplicitConversion::default()),

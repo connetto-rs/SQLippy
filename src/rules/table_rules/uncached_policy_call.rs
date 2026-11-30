@@ -120,10 +120,11 @@ impl<DB: DatabaseLike> Visitor for RowIndependentCalls<'_, DB> {
 /// Struct defining a rule that reports a call in a policy whose arguments read
 /// nothing from the row, written where PostgreSQL evaluates it per row.
 ///
-/// Wrapped as `(SELECT call)`, or as `ARRAY(SELECT call)` for a set, the
-/// planner evaluates it once per statement as an initPlan. Built-in calls such
-/// as `current_setting` count, calls to `IMMUTABLE` functions are folded by
-/// the planner and do not, and the SQL value functions written without
+/// Wrapped as `(SELECT call)`, the planner evaluates it once per statement as
+/// an initPlan, and a set-returning call tested as `x IN (SELECT * FROM call)`
+/// is evaluated once into a hash table. Built-in calls such as
+/// `current_setting` count, calls to `IMMUTABLE` functions are folded by the
+/// planner and do not, and the SQL value functions written without
 /// parentheses (`current_user`) do not. A `VOLATILE` call that PostgreSQL
 /// cannot inline also keeps an index from serving the comparison.
 ///
