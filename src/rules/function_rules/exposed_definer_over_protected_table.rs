@@ -101,9 +101,13 @@ use super::plpgsql_ambiguous_name::collision;
 /// the privileges the schema leaves after both, with those a role inherits.
 /// A declared role that neither the schema nor its cluster bootstrap creates
 /// is not checked. SQL and PL/pgSQL bodies are read for the tables they
-/// touch. A body whose tables cannot be known, such as C code or one running
-/// dynamic SQL through `EXECUTE`, is reported as well, since nothing shows it
-/// stays away from protected tables.
+/// touch, and so are the bodies of the functions they call outside
+/// `pg_catalog` and of those these call, since a callee runs as the owner or
+/// as its own owner, never as the caller. A body whose tables cannot be
+/// known, such as C code or one running dynamic SQL through `EXECUTE`, is
+/// reported as well, since nothing shows it stays away from protected
+/// tables, and a call of a function with such a body is held to the tests
+/// below.
 ///
 /// A function is not reported when every caller already reads what it
 /// returns. Its body is then one `LANGUAGE sql` query, written as a string,
@@ -464,24 +468,57 @@ impl<DB: DatabaseLike> FunctionRule for ExposedDefinerOverProtectedTable<DB> {
         if callers.is_empty() {
             return Ok(());
         }
-        let touched = match function.referenced_tables(database) {
-            Ok(tables) => {
+        let touched = match function
+            .referenced_tables(database)
+            .and_then(|tables| Ok((tables, function.referenced_functions(database)?)))
+        {
+            Ok((tables, called_functions)) => {
                 let mut protected = Vec::new();
                 for table in tables {
                     if table.has_row_level_security(database)? {
-                        protected.push(format!("'{}'", table.table_name()));
+                        protected.push(table);
                     }
                 }
-                if protected.is_empty()
+                let itself = !protected.is_empty();
+                let mut through = Vec::new();
+                let mut unreadable = None;
+                for callee in called_functions {
+                    let mut walked = vec![ptr::from_ref(function)];
+                    let mut error = None;
+                    if protected_reach(database, callee, &mut walked, &mut protected, &mut error)? {
+                        through.push(format!("'{}'", signature(callee, database)));
+                    }
+                    if let Some(error) = error {
+                        unreadable.get_or_insert((callee, error));
+                    }
+                }
+                if (protected.is_empty() && unreadable.is_none())
                     || Confinement::new(database, reporter.deployment(), function)?
                         .confines(function)?
                 {
                     return Ok(());
                 }
-                format!(
-                    "reads or writes {}, which has row-level security,",
-                    protected.join(", ")
-                )
+                match unreadable {
+                    Some((callee, error)) if protected.is_empty() => format!(
+                        "calls '{}', whose tables cannot be checked ({error}), so it may read or write tables with row-level security",
+                        signature(callee, database)
+                    ),
+                    _ => {
+                        let reach = match (itself, through.is_empty()) {
+                            (_, true) => String::new(),
+                            (false, false) => format!(" through {}", through.join(", ")),
+                            (true, false) => format!(" itself and through {}", through.join(", ")),
+                        };
+                        let protected: Vec<_> = protected
+                            .iter()
+                            .map(|table| format!("'{}'", table.table_name()))
+                            .collect();
+                        format!(
+                            "reads or writes {}, which has row-level security,{reach}",
+                            protected.join(", ")
+                        )
+                    }
+                }
             }
             Err(error) if super::unreadable_body(&error) => format!(
                 "has a body whose tables cannot be checked ({error}), so it may read or write tables with row-level security"
@@ -501,6 +538,48 @@ impl<DB: DatabaseLike> FunctionRule for ExposedDefinerOverProtectedTable<DB> {
             ),
         )
     }
+}
+
+/// Adds to `protected` each table with row-level security that `function`, or
+/// a function it reaches outside `pg_catalog`, reads or writes, skipping the
+/// functions in `walked`, and answers whether it reaches any. The first body
+/// whose tables cannot be read goes to `unreadable`.
+fn protected_reach<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    function: &'db DB::Function,
+    walked: &mut Vec<*const DB::Function>,
+    protected: &mut Vec<&'db DB::Table>,
+    unreadable: &mut Option<LookupError>,
+) -> Result<bool, LookupError> {
+    let address = ptr::from_ref(function);
+    if function.target_name().schema() == Some("pg_catalog") || walked.contains(&address) {
+        return Ok(false);
+    }
+    walked.push(address);
+    let (tables, callees) = match function
+        .referenced_tables(database)
+        .and_then(|tables| Ok((tables, function.referenced_functions(database)?)))
+    {
+        Ok(found) => found,
+        Err(error) if super::unreadable_body(&error) => {
+            unreadable.get_or_insert(error);
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut reaches = false;
+    for table in tables {
+        if table.has_row_level_security(database)? {
+            reaches = true;
+            if !protected.iter().any(|known| ptr::eq(*known, table)) {
+                protected.push(table);
+            }
+        }
+    }
+    for callee in callees {
+        reaches |= protected_reach(database, callee, walked, protected, unreadable)?;
+    }
+    Ok(reaches)
 }
 
 /// Decides whether a function shows its callers only rows of tables with
