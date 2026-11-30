@@ -9,6 +9,7 @@
 
 use crate::{common::parse, rule_findings::statement};
 use sqlippy::prelude::*;
+use sqlparser::dialect::SQLiteDialect;
 
 const SCHEMA: &str =
     "CREATE TABLE docs (id UUID PRIMARY KEY, installation_id UUID, owners UUID[]);";
@@ -243,4 +244,23 @@ fn the_setting_read_as_null_replaces_the_sentinel() {
            USING (NULLIF(current_setting('app.installation_id', true), '')::uuid IS NULL
              OR installation_id = NULLIF(current_setting('app.installation_id', true), '')::uuid);";
     assert_eq!(schema_messages(absent), Vec::<String>::new());
+}
+
+#[test]
+fn a_nullif_postgresql_reads_as_another_function_is_not_a_test() {
+    for call in [
+        "\"nullif\"",
+        "\"NULLIF\"",
+        "pg_catalog.nullif",
+        "public.nullif",
+    ] {
+        let sql = format!("SELECT id FROM docs WHERE {call}(installation_id, {NIL}) IS NULL");
+        assert_eq!(statement_messages(&sql), Vec::<String>::new(), "{sql}");
+    }
+    let sqlite = ParserDB::parse::<SQLiteDialect>(&format!(
+        "CREATE TABLE docs (id TEXT, installation_id TEXT);
+         CREATE VIEW absent AS SELECT id FROM docs WHERE \"nullif\"(installation_id, {NIL}) IS NULL;"
+    ))
+    .expect("schema parses");
+    assert_eq!(messages(constrainer().diagnostics(&sqlite)).len(), 1);
 }

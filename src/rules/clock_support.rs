@@ -5,24 +5,18 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, Visitor};
 
 use crate::engine::Engine;
-use crate::rules::function_reach_support::calls_catalog;
+use crate::rules::function_reach_support::{calls_builtin, calls_catalog};
 use crate::rules::ladder_support::listed_arguments;
 use crate::rules::literal_support::text_literal;
 use crate::rules::policy_support::is_column_reference;
 use crate::rules::walk_support::walk;
 
-/// Whether the expression calls a function reading the current time on
-/// `engine`, a `pg_catalog` function on PostgreSQL and a name in any case
-/// on SQLite.
+/// Whether the expression calls a built-in function reading the current
+/// time on `engine`.
 pub(crate) fn is_clock(expression: &Expr, engine: Engine) -> bool {
-    let Expr::Function(call) = expression else {
-        return false;
-    };
-    let mut clocks = std::iter::once("current_date").chain(POSTGRESQL_MOVING);
-    match engine {
-        Engine::PostgreSql => clocks.any(|name| calls_catalog(call, name)),
-        Engine::Sqlite => called(call).is_some_and(|called| clocks.any(|name| name == called)),
-    }
+    matches!(expression, Expr::Function(call) if std::iter::once("current_date")
+        .chain(POSTGRESQL_MOVING)
+        .any(|name| calls_builtin(call, name, engine)))
 }
 
 /// Whether the expression reads no column and calls nothing.

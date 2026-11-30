@@ -17,7 +17,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::function_reach_support::{Reach, Sought, calls, literal_key},
+    rules::function_reach_support::{Reach, Sought, calls_catalog, literal_key},
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 
@@ -54,7 +54,7 @@ impl Visitor for CredentialKeys {
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
         if let Expr::Function(function) = expression
-            && calls(function, "current_setting")
+            && calls_catalog(function, "current_setting")
             && let Some(key) = literal_key(function)
         {
             self.0.push(key.to_lowercase());
@@ -86,7 +86,7 @@ impl Credentials {
 
     /// How a `set_config` call writes a credential setting.
     fn set_config(&self, function: &Function) -> Option<Write> {
-        if !calls(function, "set_config") {
+        if !calls_catalog(function, "set_config") {
             return None;
         }
         // Expression evaluator: every key that is not a string literal counts

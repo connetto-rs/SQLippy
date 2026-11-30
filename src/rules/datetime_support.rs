@@ -22,11 +22,10 @@ use crate::{
     rules::{
         clause_support::{compares_rows, flow, projected},
         clock_support::{
-            Reading, SqliteText, called, is_coarse, keeps_midnight, reading, sqlite_text,
-            sqlite_values,
+            Reading, SqliteText, is_coarse, keeps_midnight, reading, sqlite_text, sqlite_values,
         },
         cte_support::join_constraint,
-        function_reach_support::calls_catalog,
+        function_reach_support::{calls_catalog, calls_keyword},
         ladder_support::listed_arguments,
         literal_support::text_literal,
         operand_support::right_values,
@@ -367,7 +366,7 @@ pub(crate) fn equalities<'n, DB: DatabaseLike>(
     let mut found = Vec::new();
     if Engine::of(database) == Engine::Sqlite
         && let Expr::Function(call) = expression
-        && called(call).as_deref() == Some("nullif")
+        && calls_keyword(call, "nullif", Engine::Sqlite)
         && let [left, right] = listed_arguments(call).unwrap_or_default().as_slice()
     {
         found.push(Equality {

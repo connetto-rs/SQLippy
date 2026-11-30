@@ -26,7 +26,12 @@ const DOCS: &str = "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, is_public
     CREATE FUNCTION app.current_setting(name TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
         AS $$ SELECT 'x' $$;
     CREATE FUNCTION me_app() RETURNS TEXT LANGUAGE sql STABLE
-        AS $$ SELECT app.current_setting('app.user_id') $$;";
+        AS $$ SELECT app.current_setting('app.user_id') $$;
+    CREATE FUNCTION \"CURRENT_SETTING\"(name TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+        AS $$ SELECT 'x' $$;
+    CREATE SCHEMA \"PG_CATALOG\";
+    CREATE FUNCTION \"PG_CATALOG\".current_setting(name TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+        AS $$ SELECT 'x' $$;";
 
 /// The clause and site of every finding the rule raises on `policies`.
 fn reads(policies: &str) -> Vec<String> {
@@ -97,6 +102,10 @@ fn reads_that_raise_for_a_session_without_the_setting_are_reported() {
             "CREATE POLICY p ON docs USING (owner = me_atomic());",
             "Using me_atomic()",
         ),
+        (
+            "CREATE POLICY p ON docs USING (owner = postgres.pg_catalog.current_setting('app.user_id'));",
+            "Using postgres.pg_catalog.current_setting('app.user_id')",
+        ),
     ] {
         assert_eq!(reads(policy), [site], "{policy}");
     }
@@ -127,6 +136,11 @@ fn reads_that_tolerate_a_missing_setting_pass() {
         "CREATE POLICY p ON docs USING (owner = app.current_setting('app.user_id'));",
         "CREATE POLICY p ON docs USING (owner = me_app());",
         "CREATE POLICY p ON docs USING (is_public);",
+        "CREATE POLICY p ON docs USING (owner = \"CURRENT_SETTING\"('app.user_id'));",
+        "CREATE POLICY p ON docs USING (owner = \"PG_CATALOG\".current_setting('app.user_id'));",
+        "CREATE FUNCTION me_quoted() RETURNS TEXT LANGUAGE sql STABLE
+            AS $$ SELECT \"CURRENT_SETTING\"('app.user_id') $$;
+         CREATE POLICY p ON docs USING (owner = me_quoted());",
     ] {
         assert_eq!(reads(policy), Vec::<String>::new(), "{policy}");
     }

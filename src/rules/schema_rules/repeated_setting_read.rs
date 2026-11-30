@@ -11,7 +11,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         function_body_support::function_body,
-        function_reach_support::{builtin_schema, literal_key, split},
+        function_reach_support::{calls_catalog, literal_key},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -33,10 +33,7 @@ impl Visitor for Settings {
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
         if let Expr::Function(function) = expression {
-            let setting = split(&function.name).is_some_and(|(schema, name)| {
-                builtin_schema(schema) && name.eq_ignore_ascii_case("current_setting")
-            });
-            if !setting {
+            if !calls_catalog(function, "current_setting") {
                 return ControlFlow::Continue(());
             }
             if let FunctionArguments::List(arguments) = &function.args

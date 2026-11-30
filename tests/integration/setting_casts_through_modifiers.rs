@@ -89,6 +89,7 @@ fn every_modifier_postgresql_applies_on_a_cast_is_reported() {
 fn setting_reads_are_followed_through_wrappers() {
     for read in [
         "pg_catalog.current_setting('app.value', true)",
+        "postgres.pg_catalog.current_setting('app.value', true)",
         "CURRENT_SETTING('app.value')",
         "(current_setting('app.value', true))",
         "NULLIF(current_setting('app.value', true), '')",
@@ -130,6 +131,10 @@ fn casts_without_a_modifier_and_other_values_pass() {
         "SELECT installation_id::varchar(3) FROM objects",
         "SELECT NULLIF(installation_id, current_setting('app.value'))::varchar(3) FROM objects",
         "SELECT app.current_setting('app.value')::varchar(3)",
+        "SELECT \"CURRENT_SETTING\"('app.value')::varchar(3)",
+        "SELECT \"nullif\"(current_setting('app.value', true), '')::varchar(3)",
+        "SELECT pg_catalog.nullif(current_setting('app.value', true), '')::varchar(3)",
+        "SELECT \"coalesce\"(current_setting('app.value', true), 'none')::varchar(3)",
         "SELECT length(current_setting('app.value'))::numeric(5,2)",
     ] {
         assert_eq!(statement_messages(sql), Vec::<String>::new(), "{sql}");
