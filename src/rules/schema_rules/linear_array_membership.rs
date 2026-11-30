@@ -503,7 +503,8 @@ impl<'e> Arm<'e> {
 /// and drops the `OR` when an arm holds nothing else, as
 /// `process_duplicate_ors` in `prepqual.c` does. A `BitmapOr` serves what
 /// remains only when an index serves every condition of every arm, and
-/// otherwise leaves the whole `OR` in the scan filter.
+/// otherwise leaves the whole `OR` in the scan filter. `arms` open with one
+/// of the filter's own, whose copy of each common condition is judged.
 fn disjunction_tests<DB: DatabaseLike>(
     rows: &dyn Rows<DB>,
     arms: &[Arm<'_>],
@@ -514,11 +515,9 @@ fn disjunction_tests<DB: DatabaseLike>(
         arms.iter()
             .all(|arm| arm.conditions.iter().any(|other| same(other, condition)))
     };
-    if let Some(own) = arms.iter().find(|arm| arm.own) {
-        for condition in &own.conditions {
-            if common(condition) {
-                tests(rows, condition, indexable, found)?;
-            }
+    for condition in arms.iter().take(1).flat_map(|arm| &arm.conditions) {
+        if common(condition) {
+            tests(rows, condition, indexable, found)?;
         }
     }
     let remaining: Vec<Vec<&Expr>> = arms
@@ -554,26 +553,25 @@ fn select_findings<DB: DatabaseLike>(
     found: &mut Vec<Finding>,
 ) -> Result<(), LookupError> {
     let own = ColumnScope::from_query(query, database, IdentifierCase::Folded)?;
-    let Some(scope) = own.scope_for_select(select) else {
-        return Ok(());
-    };
-    let rows = SelectRows { database, scope };
-    let joins = select.from.iter().flat_map(|from| &from.joins);
-    let conditions = joins.filter_map(|join| match &join.join_operator {
-        JoinOperator::Join(JoinConstraint::On(condition))
-        | JoinOperator::Inner(JoinConstraint::On(condition)) => Some(condition),
-        _ => None,
-    });
-    let mut tested = Vec::new();
-    for filter in select.selection.iter().chain(conditions) {
-        tests(&rows, filter, true, &mut tested)?;
-    }
-    found.extend(
-        tested
-            .into_iter()
-            .filter_map(|tested| (!tested.served).then_some(tested.finding)),
-    );
-    Ok(())
+    own.scope_for_select(select).map_or(Ok(()), |scope| {
+        let rows = SelectRows { database, scope };
+        let joins = select.from.iter().flat_map(|from| &from.joins);
+        let conditions = joins.filter_map(|join| match &join.join_operator {
+            JoinOperator::Join(JoinConstraint::On(condition))
+            | JoinOperator::Inner(JoinConstraint::On(condition)) => Some(condition),
+            _ => None,
+        });
+        let mut tested = Vec::new();
+        for filter in select.selection.iter().chain(conditions) {
+            tests(&rows, filter, true, &mut tested)?;
+        }
+        found.extend(
+            tested
+                .into_iter()
+                .filter_map(|tested| (!tested.served).then_some(tested.finding)),
+        );
+        Ok(())
+    })
 }
 
 /// The array tests no index serves in the `SELECT`s of `query`.
