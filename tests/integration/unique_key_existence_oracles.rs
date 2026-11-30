@@ -494,6 +494,11 @@ fn namespaced_grants(read: &str, check: &str) -> String {
            LANGUAGE sql STABLE SECURITY DEFINER AS $$
            SELECT namespace.namespace_id, resource.id, 'reader' FROM owned() namespace
              CROSS JOIN owned() resource $$;
+         CREATE FUNCTION regranted()
+           RETURNS TABLE (resource_namespace_id INT, resource_id INT, role TEXT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$
+           SELECT share.resource_namespace_id, resource.id, share.role FROM sharable_grants() share
+             CROSS JOIN delegated() resource $$;
          CREATE TABLE grants (resource_namespace_id INT, resource_id INT, grantee_id INT,
            role TEXT, PRIMARY KEY (resource_namespace_id, resource_id, grantee_id));
          ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
@@ -535,6 +540,14 @@ fn a_key_pair_the_read_policy_does_not_project_together_is_reported() {
         (
             owned,
             "(resource_namespace_id, resource_id, role) IN (SELECT * FROM crossed_grants())",
+        ),
+        (
+            shared,
+            "(resource_namespace_id, resource_id, role) IN (SELECT * FROM regranted())",
+        ),
+        (
+            "(resource_namespace_id, grantee_id) IN (SELECT * FROM sharable_resources())",
+            SHARABLE_PAIR,
         ),
     ] {
         assert_eq!(
