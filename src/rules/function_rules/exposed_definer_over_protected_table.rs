@@ -36,7 +36,7 @@ use sqlparser::{
         SetOperator, SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance,
         TableObject, TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
         UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, Visitor,
-        VisitorMut, With, helpers::attached_token::AttachedToken,
+        VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -62,8 +62,7 @@ use crate::{
         implication_support::{
             Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, admits, alternatives,
             clause_implies, filters_nothing, is_within, keeps_existence, left_to_prove,
-            limits_nothing, membership, parameter, parameter_ordinal, renamed, renamed_column_call,
-            select_members, stated, witnessed,
+            limits_nothing, membership, parameter, parameter_ordinal, renamed, stated, witnessed,
         },
         inline_support::selected_expression,
         key_support::{binds, equality_keys, key_pairs, no_inheritors},
@@ -760,7 +759,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// Whether `callee` returns keys of rows of one table, as
     /// [`Self::keyed_set`] reads it, and `function` tests no value against
-    /// its set but the key of a row of that table it reads, as
+    /// its set but the whole key of a row of that table it reads, as
     /// [`Reads::tests_keys_alone`] reads each statement, calling it nowhere
     /// else. A row `function` reads is then in the set exactly when the
     /// conditions `callee` reads its rows under hold of that row, or its key
@@ -788,19 +787,19 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             .read_body(
                 function,
                 |_| Lineage::default(),
-                |reads, query| reads.tests_keys_alone(query, callee, keyed),
+                |reads, query| reads.tests_keys_alone(query, callee, &keyed),
             )?
             .is_some_and(|tested| tested.iter().all(|tested| *tested)))
     }
 
-    /// The table and the column of it `function` returns the values of, as
-    /// [`Reads::keyed_rows`] reads each statement, when that column alone is
-    /// a unique key that holds no `NULL`, `function` is not `VOLATILE`, sets
-    /// no parameter but `search_path`, and every function it calls is a
-    /// built-in other than `set_config`, runs for every caller or confines
-    /// its reads. Every value it returns is then the key of one row, which
-    /// it returns under conditions on that row alone, or a value of such a
-    /// function it returns whole.
+    /// The table and the columns of it `function` returns the values of, as
+    /// [`Reads::keyed_rows`] reads each statement, when those columns
+    /// together are a unique key whose columns hold no `NULL`, `function` is
+    /// not `VOLATILE`, sets no parameter but `search_path`, and every
+    /// function it calls is a built-in other than `set_config`, runs for
+    /// every caller or confines its reads. Every row it returns is then the
+    /// key of one row, which it returns under conditions on that row alone,
+    /// or a row of such a function it returns whole.
     fn keyed_set(
         &mut self,
         function: &'a DB::Function,
@@ -830,15 +829,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         };
         for other in statements {
-            if !other
-                .is_some_and(|(table, column)| ptr::eq(table, keyed.0) && ptr::eq(column, keyed.1))
-            {
+            if !other.is_some_and(|other| other.same(&keyed)) {
                 return Ok(None);
             }
         }
-        if may_hold_null(database, keyed.1)?
-            || !unique_within(database, keyed.0, slice::from_ref(&keyed.1))?
-        {
+        for column in &keyed.columns {
+            if may_hold_null(database, column)? {
+                return Ok(None);
+            }
+        }
+        if !unique_within(database, keyed.table, &keyed.columns)? {
             return Ok(None);
         }
         let callees = match function.referenced_functions(database) {
@@ -4586,14 +4586,14 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .collect()
     }
 
-    /// The table and the column of it whose value is every row `query`
+    /// The table and the columns of it whose values are every row `query`
     /// yields, when `query` writes nothing, locks and limits nothing, and
-    /// each `SELECT` whose rows it yields projects that column alone, of a
-    /// relation reading the table, as [`Self::drawn_keys`] reads them. Each
-    /// other relation `query` reads, and every other term, has to read alike
-    /// for every caller, as [`CallerBound`] tells, so the table is read
-    /// nowhere else and every row is drawn under conditions on that row and
-    /// on what each caller may read in full.
+    /// each `SELECT` whose rows it yields projects those columns alone, in
+    /// one order, of a relation reading the table, as [`Self::drawn_keys`]
+    /// reads them. Each other relation `query` reads, and every other term,
+    /// has to read alike for every caller, as [`CallerBound`] tells, so the
+    /// table is read nowhere else and every row is drawn under conditions on
+    /// that row and on what each caller may read in full.
     fn keyed_rows(&mut self, query: &Query) -> Result<Option<Keyed<'a, DB>>, LookupError> {
         let mut leaves = Vec::new();
         if self.written.is_some()
@@ -4614,14 +4614,14 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         Ok(bound.reads_alike(query)?.then_some(keyed))
     }
 
-    /// The table and column every one of `leaves` projects alone, pushing
-    /// onto `drawn` the relation of each it projects the column of, when each
-    /// groups nothing and the relation reads the table and no outer join of
-    /// its `FROM` item fills it with `NULL`s. A leaf may instead return every
-    /// value of a call of a function of the schema, read alone, which
-    /// [`Confinement::keyed_set`] holds to running for every caller or
-    /// confining its reads, so that a row's key lies in that leaf only when
-    /// it lies in a set each caller could compute too.
+    /// The table and columns every one of `leaves` projects alone, in the
+    /// same order, pushing onto `drawn` the relation of each it projects the
+    /// columns of, when each groups nothing and the relation reads the table
+    /// and no outer join of its `FROM` item fills it with `NULL`s. A leaf may
+    /// instead return columns of every row of a call of a function of the
+    /// schema, read alone, which [`Confinement::keyed_set`] holds to running
+    /// for every caller or confining its reads, so that a row's key lies in
+    /// that leaf only when it lies in a set each caller could compute too.
     fn drawn_keys(
         &self,
         leaves: &[&Select],
@@ -4630,35 +4630,58 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let database = self.body.confinement.database;
         let mut keyed: Option<Keyed<'a, DB>> = None;
         for select in leaves {
-            let [
-                SelectItem::UnnamedExpr(projected)
+            if select.projection.is_empty() {
+                return Ok(None);
+            }
+            let mut references = Vec::with_capacity(select.projection.len());
+            for item in &select.projection {
+                let (SelectItem::UnnamedExpr(projected)
                 | SelectItem::ExprWithAlias {
                     expr: projected, ..
-                },
-            ] = select.projection.as_slice()
-            else {
-                return Ok(None);
-            };
-            let reference = self.context.reference(unnested(projected)).ok().flatten();
-            if let Some((ColumnDefinition::FunctionResult { function, .. }, binding)) = &reference
-                && function.target_name().schema() != Some("pg_catalog")
-                && select.selection.is_none()
+                }) = item
+                else {
+                    return Ok(None);
+                };
+                let Some(reference) = self.context.reference(unnested(projected)).ok().flatten()
+                else {
+                    return Ok(None);
+                };
+                references.push(reference);
+            }
+            if select.selection.is_none()
                 && plain(select)
                 && let [TableWithJoins { relation, joins }] = select.from.as_slice()
                 && joins.is_empty()
                 && whole_call(relation).is_some()
-                && binding
-                    .entry()
-                    .is_some_and(|entry| ptr::eq(entry.factor(), relation))
+                && references.iter().all(|(definition, binding)| {
+                    matches!(
+                        definition,
+                        ColumnDefinition::FunctionResult { function, .. }
+                            if function.target_name().schema() != Some("pg_catalog")
+                    ) && binding
+                        .entry()
+                        .is_some_and(|entry| ptr::eq(entry.factor(), relation))
+                })
             {
                 continue;
             }
-            let Some((ColumnDefinition::Base { column, .. }, Some(entry))) =
-                reference.map(|(definition, binding)| (definition, binding.entry()))
-            else {
+            let mut relation: Option<&TableFactor> = None;
+            let mut names = Vec::with_capacity(references.len());
+            for (definition, binding) in &references {
+                let (ColumnDefinition::Base { column, .. }, Some(entry)) =
+                    (definition, binding.entry())
+                else {
+                    return Ok(None);
+                };
+                if relation.is_some_and(|read| !ptr::eq(read, entry.factor())) {
+                    return Ok(None);
+                }
+                relation = Some(entry.factor());
+                names.push(column.column_name());
+            }
+            let Some(relation) = relation else {
                 return Ok(None);
             };
-            let relation = entry.factor();
             let preserved = select.from.iter().any(|from| {
                 relations(from)
                     .position(|read| ptr::eq(read, relation))
@@ -4670,13 +4693,18 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             let Some(table) = self.stored(relation)? else {
                 return Ok(None);
             };
-            let Some(column) = column_named(database, table, column.column_name())? else {
-                return Ok(None);
-            };
-            if keyed.is_some_and(|(read, key)| !ptr::eq(read, table) || !ptr::eq(key, column)) {
+            let mut columns = Vec::with_capacity(names.len());
+            for name in names {
+                let Some(column) = column_named(database, table, name)? else {
+                    return Ok(None);
+                };
+                columns.push(column);
+            }
+            let leaf = Keyed { table, columns };
+            if keyed.as_ref().is_some_and(|keyed| !keyed.same(&leaf)) {
                 return Ok(None);
             }
-            keyed = Some((table, column));
+            keyed = Some(leaf);
             drawn.push(ptr::from_ref(relation));
         }
         Ok(keyed)
@@ -4688,7 +4716,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         &self,
         query: &Query,
         callee: &'a DB::Function,
-        keyed: Keyed<'a, DB>,
+        keyed: &Keyed<'a, DB>,
     ) -> Result<bool, LookupError> {
         let calls = calls_of(query, callee);
         if calls.is_empty() {
@@ -4712,29 +4740,32 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
 
     /// The call of `callee` whose rows `test` compares the key `keyed` names
     /// of a relation reading its table with, by the address [`calls_of`]
-    /// gives it. That is a comparison [`tested_set`] reads over a query
-    /// yielding every row of the call and nothing else, or `EXISTS` over the
-    /// call alone filtered by the equality of its value with the key. The
-    /// relation has to be one of `present`, never filled with `NULL`s, since
-    /// a `NULL` key tells an empty set from another.
+    /// gives it. That is a comparison [`tested_set`] reads of the key, or of
+    /// a row of its columns, with a query yielding columns of every row of
+    /// the call and nothing else, or `EXISTS` over the call alone filtered
+    /// by the equality of each of its columns with a column of the key. Each
+    /// column of the call has to meet the column of the key `keyed` names
+    /// at its position, as [`Self::tests_key`] reads them. The relation has
+    /// to be one of `present`, never filled with `NULL`s, since a `NULL` key
+    /// tells an empty set from another.
     fn key_test(
         &self,
         test: &Expr,
         callee: &'a DB::Function,
-        keyed: Keyed<'a, DB>,
+        keyed: &Keyed<'a, DB>,
         present: &[*const TableFactor],
     ) -> Result<Option<*const ()>, LookupError> {
         if let Some((key, set)) = tested_set(test) {
             let SetExpr::Select(select) = set.body.as_ref() else {
                 return Ok(None);
             };
-            if !self.is_key(key, keyed, present)
-                || set.with.is_some()
-                || !limits_nothing(set)
-                || !filters_nothing(select)
-            {
+            if set.with.is_some() || !limits_nothing(set) || !filters_nothing(select) {
                 return Ok(None);
             }
+            let keys = match unnested(key) {
+                Expr::Tuple(elements) => elements.iter().collect(),
+                key => vec![key],
+            };
             if let (
                 [SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }],
                 [],
@@ -4744,6 +4775,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 let Expr::Function(written) = call else {
                     return Ok(None);
                 };
+                if !self.tests_key(&keys, &[0], keyed, present) {
+                    return Ok(None);
+                }
                 let passed = match positional_arguments(written, callee) {
                     Some(arguments) => self.passed_alike(&arguments)?,
                     None => false,
@@ -4755,11 +4789,14 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
                 return Ok(None);
             };
-            let whole = select_members(select).is_some() || renamed_column_call(select).is_some();
-            return Ok(
-                (whole && joins.is_empty() && self.calls_alike(relation, callee)?)
-                    .then(|| ptr::from_ref(relation).cast()),
-            );
+            let Some(positions) = self.yielded_positions(select, relation, keyed.columns.len())
+            else {
+                return Ok(None);
+            };
+            return Ok((joins.is_empty()
+                && self.tests_key(&keys, &positions, keyed, present)
+                && self.calls_alike(relation, callee)?)
+            .then(|| ptr::from_ref(relation).cast()));
         }
         let Expr::Exists { subquery, .. } = test else {
             return Ok(None);
@@ -4772,46 +4809,126 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         else {
             return Ok(None);
         };
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = unnested(selection)
-        else {
-            return Ok(None);
-        };
         if subquery.with.is_some()
             || !limits_nothing(subquery)
             || !plain(select)
             || !joins.is_empty()
-            || !self.calls_alike(relation, callee)?
         {
             return Ok(None);
         }
-        let equated = [(left, right), (right, left)].into_iter().any(|(value, key)| {
-            matches!(
-                self.context.reference(unnested(value)).ok().flatten(),
-                Some((ColumnDefinition::FunctionResult { function, .. }, binding))
-                    if ptr::eq(function, callee)
-                        && binding.entry().is_some_and(|entry| ptr::eq(entry.factor(), relation))
-            ) && self.is_key(key, keyed, present)
-        });
-        Ok(equated.then(|| ptr::from_ref(relation).cast()))
+        let equalities = conjuncts(selection);
+        let mut keys = Vec::with_capacity(equalities.len());
+        let mut positions = Vec::with_capacity(equalities.len());
+        for equality in equalities {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = unnested(equality)
+            else {
+                return Ok(None);
+            };
+            let Some((key, position)) = [(left, right), (right, left)]
+                .into_iter()
+                .find_map(|(value, key)| Some((key.as_ref(), self.call_column(value, relation)?)))
+            else {
+                return Ok(None);
+            };
+            keys.push(key);
+            positions.push(position);
+        }
+        Ok((self.tests_key(&keys, &positions, keyed, present)
+            && self.calls_alike(relation, callee)?)
+        .then(|| ptr::from_ref(relation).cast()))
     }
 
-    /// Whether `key` names the column `keyed` names of a relation of
-    /// `present` reading the stored table it names.
-    fn is_key(&self, key: &Expr, keyed: Keyed<'a, DB>, present: &[*const TableFactor]) -> bool {
-        matches!(
-            self.context.reference(unnested(key)).ok().flatten(),
-            Some((ColumnDefinition::Base { table, column, .. }, binding))
-                if ptr::eq(table, keyed.0)
-                    && ptr::eq(column, keyed.1)
-                    && binding.entry().is_some_and(|entry| {
-                        matches!(entry.factor(), TableFactor::Table { args: None, .. })
-                            && present.contains(&ptr::from_ref(entry.factor()))
-                    })
-        )
+    /// The position among the columns of the call `relation` reads of the
+    /// column `value` names of it.
+    fn call_column(&self, value: &Expr, relation: &TableFactor) -> Option<usize> {
+        match self.context.reference(unnested(value)).ok().flatten()? {
+            (ColumnDefinition::FunctionResult { .. }, binding) => binding
+                .entry()
+                .filter(|entry| ptr::eq(entry.factor(), relation))
+                .map(|entry| entry.ordinal()),
+            _ => None,
+        }
+    }
+
+    /// The positions among the columns of the call `relation` reads of the
+    /// columns `select` yields, in the order it yields them, when it yields
+    /// every one of the `count` columns of the call or names each column it
+    /// yields of it.
+    fn yielded_positions(
+        &self,
+        select: &Select,
+        relation: &TableFactor,
+        count: usize,
+    ) -> Option<Vec<usize>> {
+        if let [SelectItem::Wildcard(options)] = select.projection.as_slice() {
+            return (*options == WildcardAdditionalOptions::default())
+                .then(|| (0..count).collect());
+        }
+        select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => {
+                    self.call_column(value, relation)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `keys`, each compared with the column of a call at the
+    /// position `positions` gives it, name each column `keyed` names once,
+    /// the one at that position, of one relation of `present` reading the
+    /// stored table it names. A row of that relation is then in the set of
+    /// the call exactly when the call returns its key.
+    fn tests_key(
+        &self,
+        keys: &[&Expr],
+        positions: &[usize],
+        keyed: &Keyed<'a, DB>,
+        present: &[*const TableFactor],
+    ) -> bool {
+        if keys.len() != keyed.columns.len() || positions.len() != keys.len() {
+            return false;
+        }
+        let mut relation = None;
+        for (index, (key, position)) in keys.iter().zip(positions).enumerate() {
+            if positions[..index].contains(position) {
+                return false;
+            }
+            let Some(column) = keyed.columns.get(*position) else {
+                return false;
+            };
+            let Some((
+                ColumnDefinition::Base {
+                    table,
+                    column: named,
+                    ..
+                },
+                binding,
+            )) = self.context.reference(unnested(key)).ok().flatten()
+            else {
+                return false;
+            };
+            let Some(entry) = binding.entry() else {
+                return false;
+            };
+            let read = ptr::from_ref(entry.factor());
+            if !ptr::eq(table, keyed.table)
+                || !ptr::eq(named, *column)
+                || !matches!(entry.factor(), TableFactor::Table { args: None, .. })
+                || !present.contains(&read)
+                || relation.is_some_and(|relation| relation != read)
+            {
+                return false;
+            }
+            relation = Some(read);
+        }
+        true
     }
 
     /// Whether `relation` reads every row of a call of `callee` passing
@@ -6792,12 +6909,27 @@ fn input_count<F: FunctionLike>(function: &F) -> usize {
         .count()
 }
 
-/// A stored table and the column of it a function returns, alone a unique
-/// key of the table holding no `NULL`.
-type Keyed<'a, DB> = (
-    &'a <DB as DatabaseLike>::Table,
-    &'a <DB as DatabaseLike>::Column,
-);
+/// A stored table and the columns of it a function returns, in the order it
+/// returns them, together a unique key of the table whose columns hold no
+/// `NULL`.
+struct Keyed<'a, DB: DatabaseLike> {
+    table: &'a DB::Table,
+    columns: Vec<&'a DB::Column>,
+}
+
+impl<DB: DatabaseLike> Keyed<'_, DB> {
+    /// Whether `other` names the same table and the same columns in the same
+    /// order.
+    fn same(&self, other: &Self) -> bool {
+        ptr::eq(self.table, other.table)
+            && self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(&other.columns)
+                .all(|(left, right)| ptr::eq(*left, *right))
+    }
+}
 
 /// The calls in `node` written with the name of `callee`, whatever schema
 /// or path they resolve on, each by the address of the expression or the

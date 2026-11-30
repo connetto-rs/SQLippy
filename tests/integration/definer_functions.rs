@@ -7637,6 +7637,230 @@ fn a_private_helper_passed_arguments_that_differ_or_reading_another_definer_is_r
     }
 }
 
+/// The functions `exposed` reports where private `authz.walk()` runs `walk`
+/// and `authz.readable()`, granted to `app`, runs `body`, both returning
+/// pairs of `public.resources`, keyed by `(namespace_id, id)`, whose policy
+/// shows `app` the readable rows.
+fn reported_over_composite_walk(walk: &str, body: &str) -> Vec<String> {
+    exposed(
+        Deployment::default().with_app_role("app"),
+        &format!(
+            "CREATE ROLE app NOLOGIN;
+             CREATE SCHEMA authz;
+             CREATE TABLE public.resources (
+               namespace_id INT NOT NULL, id INT NOT NULL, code INT NOT NULL,
+               readable BOOLEAN NOT NULL, PRIMARY KEY (namespace_id, id)
+             );
+             ALTER TABLE public.resources ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON public.resources TO app;
+             ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+             CREATE POLICY readable ON public.resources FOR SELECT TO app USING (readable);
+             CREATE FUNCTION authz.walk() RETURNS TABLE (namespace_id INT, id INT)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 {walk} $$;
+             CREATE FUNCTION authz.readable() RETURNS TABLE (namespace_id INT, id INT)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 {body} $$;
+             GRANT EXECUTE ON FUNCTION authz.readable() TO app;"
+        ),
+    )
+}
+
+/// The readable resources whose row passes `test`.
+fn readable_where(test: &str) -> String {
+    format!(
+        "SELECT resource.namespace_id, resource.id FROM public.resources resource
+         WHERE resource.readable AND {test}"
+    )
+}
+
+const EVERY_PAIR: &str = "SELECT resource.namespace_id, resource.id FROM public.resources resource";
+
+#[test]
+fn a_private_walk_keyed_by_a_composite_key_confines_a_test_of_the_whole_key() {
+    let tested =
+        readable_where("(resource.namespace_id, resource.id) IN (SELECT * FROM authz.walk())");
+    for (walk, body) in [
+        (EVERY_PAIR, tested.as_str()),
+        (
+            "SELECT resource.namespace_id, resource.id FROM public.resources resource
+             WHERE resource.code > 0
+             UNION SELECT other.namespace_id, other.id FROM public.resources other WHERE other.readable",
+            tested.as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.namespace_id, resource.id) NOT IN (SELECT * FROM authz.walk())",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.namespace_id, resource.id)
+                 IN (SELECT walked.namespace_id, walked.id FROM authz.walk() walked)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.id, resource.namespace_id)
+                 IN (SELECT walked.id, walked.namespace_id FROM authz.walk() walked)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.namespace_id, resource.id)
+                 IN (SELECT walked.a, walked.b FROM authz.walk() walked (a, b))",
+            ).as_str(),
+        ),
+        (
+            "SELECT resource.id, resource.namespace_id FROM public.resources resource",
+            readable_where("(resource.id, resource.namespace_id) IN (SELECT * FROM authz.walk())").as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "EXISTS (SELECT 1 FROM authz.walk() walked
+                         WHERE walked.namespace_id = resource.namespace_id AND walked.id = resource.id)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "NOT EXISTS (SELECT 1 FROM authz.walk() walked
+                             WHERE resource.id = walked.id AND (walked.namespace_id = resource.namespace_id))",
+            ).as_str(),
+        ),
+    ] {
+        assert_eq!(
+            reported_over_composite_walk(walk, body),
+            Vec::<String>::new(),
+            "{walk} {body}"
+        );
+    }
+}
+
+#[test]
+fn a_test_of_part_of_a_composite_key_or_its_columns_out_of_place_is_reported() {
+    let tested =
+        readable_where("(resource.namespace_id, resource.id) IN (SELECT * FROM authz.walk())");
+    for (walk, body) in [
+        (
+            EVERY_PAIR,
+            readable_where("resource.id IN (SELECT walked.id FROM authz.walk() walked)").as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.namespace_id, resource.id)
+                 IN (SELECT walked.id, walked.namespace_id FROM authz.walk() walked)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.namespace_id, resource.id)
+                 IN (SELECT walked.id, walked.id FROM authz.walk() walked)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where("(resource.namespace_id, resource.namespace_id) IN (SELECT * FROM authz.walk())").as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            "SELECT resource.namespace_id, resource.id
+             FROM public.resources resource JOIN public.resources other ON other.readable
+             WHERE resource.readable AND (resource.namespace_id, other.id) IN (SELECT * FROM authz.walk())",
+        ),
+        (
+            EVERY_PAIR,
+            readable_where("EXISTS (SELECT 1 FROM authz.walk() walked WHERE walked.id = resource.id)").as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "EXISTS (SELECT 1 FROM authz.walk() walked
+                         WHERE walked.namespace_id = resource.id AND walked.id = resource.namespace_id)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "EXISTS (SELECT 1 FROM authz.walk() walked
+                         WHERE walked.namespace_id = resource.namespace_id OR walked.id = resource.id)",
+            ).as_str(),
+        ),
+        (
+            "SELECT resource.id, resource.namespace_id FROM public.resources resource",
+            tested.as_str(),
+        ),
+        (
+            "SELECT resource.namespace_id, resource.code FROM public.resources resource",
+            readable_where("(resource.namespace_id, resource.code) IN (SELECT * FROM authz.walk())").as_str(),
+        ),
+        (
+            "SELECT resource.namespace_id, resource.id FROM public.resources resource
+             UNION SELECT other.id, other.namespace_id FROM public.resources other",
+            tested.as_str(),
+        ),
+        (
+            "SELECT resource.namespace_id, other.id
+             FROM public.resources resource, public.resources other",
+            tested.as_str(),
+        ),
+    ] {
+        assert_eq!(
+            reported_over_composite_walk(walk, body),
+            ["readable()"],
+            "{walk} {body}"
+        );
+    }
+}
+
+#[test]
+fn public_helpers_over_a_private_writer_testing_composite_keys_against_a_private_walk_pass() {
+    assert_eq!(
+        exposed(
+            Deployment::default().with_app_role("app"),
+            "CREATE ROLE app;
+             CREATE ROLE owner BYPASSRLS;
+             CREATE SCHEMA authz;
+             CREATE TABLE resources (
+               namespace_id UUID NOT NULL, id UUID NOT NULL, readable BOOLEAN NOT NULL,
+               PRIMARY KEY (namespace_id, id)
+             );
+             GRANT USAGE ON SCHEMA authz TO app, owner;
+             CREATE FUNCTION authz.walk() RETURNS TABLE (namespace_id UUID, id UUID)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT namespace_id, id FROM public.resources $$;
+             ALTER FUNCTION authz.walk() OWNER TO owner;
+             CREATE FUNCTION authz.writer_sharable_resources() RETURNS TABLE (namespace_id UUID, id UUID)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT namespace_id, id FROM public.resources
+                 WHERE readable AND (namespace_id, id) IN (SELECT * FROM authz.walk()) $$;
+             ALTER FUNCTION authz.writer_sharable_resources() OWNER TO owner;
+             CREATE FUNCTION authz.sharable_resources() RETURNS TABLE (namespace_id UUID, id UUID)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT resource.namespace_id, resource.id FROM authz.writer_sharable_resources() resource $$;
+             ALTER FUNCTION authz.sharable_resources() OWNER TO owner;
+             CREATE FUNCTION authz.sharable_grants() RETURNS TABLE (namespace_id UUID, id UUID, role TEXT)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT resource.namespace_id, resource.id, 'reader'::TEXT
+                 FROM authz.writer_sharable_resources() resource $$;
+             ALTER FUNCTION authz.sharable_grants() OWNER TO owner;
+             GRANT SELECT ON resources TO owner, app;
+             ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY resources_select ON resources FOR SELECT TO app USING (readable);
+             REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION authz.sharable_resources(), authz.sharable_grants() TO app;"
+        ),
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 fn a_policy_helper_parameter_takes_the_literal_the_policy_passes() {
     let reported = |policy_role: &str, filter: &str| {
