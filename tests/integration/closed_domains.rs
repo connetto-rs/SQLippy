@@ -280,6 +280,13 @@ fn a_column_a_checking_foreign_key_ties_to_a_homogeneous_column_is_reported() {
                    user_id INT,
                    FOREIGN KEY (user_namespace_id, user_id) REFERENCES users (namespace_id, id)
                );
+               CREATE TABLE tied (
+                   id INT PRIMARY KEY,
+                   user_namespace_id INT,
+                   user_id INT,
+                   CHECK ((user_namespace_id IS NULL) = (user_id IS NULL)),
+                   FOREIGN KEY (user_namespace_id, user_id) REFERENCES users (namespace_id, id)
+               );
                CREATE TABLE unenforced (
                    id INT PRIMARY KEY,
                    user_namespace_id INT NOT NULL,
@@ -294,6 +301,7 @@ fn a_column_a_checking_foreign_key_ties_to_a_homogeneous_column_is_reported() {
             "accepted.user_namespace_id",
             "memberships.user_namespace_id",
             "team_members.user_namespace_id",
+            "tied.user_namespace_id",
             "users.namespace_id"
         ]
     );

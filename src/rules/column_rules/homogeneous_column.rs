@@ -16,7 +16,7 @@ use crate::{
     rules::{
         closed_set_support::{CheckedRows, names_cast_column, names_column},
         grant_support::is_subscribed,
-        key_support::nullable_host_columns,
+        key_support::checked_whenever_set,
         literal_support::literal,
         null_support::may_hold_null,
         policy_support::conjuncts,
@@ -41,7 +41,9 @@ rule_definition!(
     /// - An enforced and validated foreign key pairs it with a homogeneous
     ///   column, transitively through chains of keys. The key must check
     ///   every row where the column holds a value, so it is `MATCH FULL` or
-    ///   none of its other referencing columns may hold `NULL`, since
+    ///   none of its other referencing columns may hold `NULL` while the
+    ///   column holds a value, being `NOT NULL` or kept set by a check such
+    ///   as `CHECK ((namespace_id IS NULL) = (user_id IS NULL))`, since
     ///   `MATCH SIMPLE` checks nothing on a row with a `NULL` in the key.
     ///
     /// A column that may hold `NULL` is reported as holding the value or
@@ -232,21 +234,14 @@ fn homogeneous<'db, DB: DatabaseLike>(
     found
 }
 
-/// Whether `foreign_key` is enforced and validated and checks every row
-/// where `column` holds a value, being `MATCH FULL` or leaving no other
-/// referencing column able to hold `NULL`, since `MATCH SIMPLE` checks
-/// nothing on a row with a `NULL` in the key.
-fn checks_every_row<'db, DB: DatabaseLike>(
-    database: &'db DB,
-    foreign_key: &'db DB::ForeignKey,
+/// Whether `foreign_key` is validated and checks every row where `column`
+/// holds a value, as [`checked_whenever_set`] reads the key.
+fn checks_every_row<DB: DatabaseLike>(
+    database: &DB,
+    foreign_key: &DB::ForeignKey,
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
-    Ok(foreign_key.is_enforced(database)
-        && foreign_key.is_validated(database)?
-        && (foreign_key.match_full(database)
-            || nullable_host_columns(database, foreign_key)?
-                .into_iter()
-                .all(|host| host == column)))
+    Ok(foreign_key.is_validated(database)? && checked_whenever_set(database, foreign_key, column)?)
 }
 
 /// How `column` holds one value through an enforced and validated foreign
