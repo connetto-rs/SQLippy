@@ -2097,6 +2097,19 @@ fn a_key_pair_a_policy_row_value_reads_from_one_readable_row_is_clean() {
             "(id, namespace_id) IN (SELECT organization_id, organization_namespace_id FROM invitations)",
             vec![],
         ),
+        // The read projects the pair from the very rows of the helper the check draws it from.
+        (
+            caller,
+            "(namespace_id, id) IN (SELECT invitation.organization_namespace_id, invitation.organization_id
+             FROM pending() invitation)",
+            vec![],
+        ),
+        (
+            caller,
+            "(namespace_id, id) IN (SELECT invitation.organization_id, invitation.organization_namespace_id
+             FROM pending() invitation)",
+            reported.clone(),
+        ),
         // The row value pairs its columns by position, so swapped columns admit another organization.
         (
             caller,

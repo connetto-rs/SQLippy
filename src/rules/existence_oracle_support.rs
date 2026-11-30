@@ -133,6 +133,10 @@ struct Row<'db, DB: DatabaseLike> {
 struct Arm<'db, DB: DatabaseLike> {
     outputs: Vec<Origin>,
     rows: Vec<Row<'db, DB>>,
+    /// For each row of a call the arm draws several outputs from, those
+    /// outputs by position, each with the set the values of its column of
+    /// the call lie in.
+    calls: Vec<Vec<(usize, Expr)>>,
 }
 
 /// A relation the `FROM` of an arm reads.
@@ -952,10 +956,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// Whether every row of the referenced table a key drawn from `arm`, the
     /// arm of `helper` at `arm_index`, matches meets `condition`. The key
-    /// column is drawn from a set within the one the condition tests, or the
-    /// arm reads the matched row itself and its filters imply the condition,
-    /// or foreign keys pin what the condition reads in the matched row to a
-    /// row the arm reads whose filters imply it, or the condition admits key
+    /// column, or each key column of the row the condition tests together,
+    /// is drawn from a set within the one the condition tests, or the arm
+    /// reads the matched row itself and its filters imply the condition, or
+    /// foreign keys pin what the condition reads in the matched row to a row
+    /// the arm reads whose filters imply it, or the condition admits key
     /// columns from rows of a table the writer reads and the arm draws every
     /// one of them from one such row.
     fn arm_implies(
@@ -968,18 +973,20 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         role: Option<&'a DB::Role>,
     ) -> Result<bool, LookupError> {
         let origins = helper.origins(arm);
-        if let Some((operands, wider)) = &condition.membership
-            && let [Operand::Tested(mapped)] = operands.as_slice()
-        {
-            for (position, origin) in origins.iter().enumerate() {
-                if mapped & (1 << position) == 0 {
-                    continue;
-                }
-                for members in origin.iter().flat_map(|origin| &origin.members) {
-                    if self.is_set_within(members, wider)? {
-                        return Ok(true);
+        if let Some((operands, wider)) = &condition.membership {
+            if let [Operand::Tested(mapped)] = operands.as_slice() {
+                for (position, origin) in origins.iter().enumerate() {
+                    if mapped & (1 << position) == 0 {
+                        continue;
+                    }
+                    for members in origin.iter().flat_map(|origin| &origin.members) {
+                        if self.is_set_within(members, wider)? {
+                            return Ok(true);
+                        }
                     }
                 }
+            } else if self.draws_row_within(helper, arm, operands, wider)? {
+                return Ok(true);
             }
         }
         // The rows whose facts the condition was tested against as written.
@@ -1052,6 +1059,52 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
         }
         Ok(row.read_by_writer || self.row_readable(table, &facts, role)?)
+    }
+
+    /// Whether `arm`, an arm of `helper`, draws the key columns `operands`
+    /// name, in their order, from one row of a call whose columns lie within
+    /// `wider` together. Each operand names one key column.
+    fn draws_row_within(
+        &self,
+        helper: &HelperArms<'a, DB>,
+        arm: &Arm<'a, DB>,
+        operands: &[Operand<'_, u64>],
+        wider: &Expr,
+    ) -> Result<bool, LookupError> {
+        // The output of the arm giving each operand.
+        let mut outputs = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let Operand::Tested(mapped) = operand else {
+                return Ok(false);
+            };
+            let mut given = helper
+                .positions
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| mapped & 1 << position != 0)
+                .map(|(_, output)| *output);
+            let (Some(Some(output)), None) = (given.next(), given.next()) else {
+                return Ok(false);
+            };
+            outputs.push(output);
+        }
+        for call in &arm.calls {
+            let Some(fields) = outputs
+                .iter()
+                .map(|output| {
+                    call.iter()
+                        .find(|(given, _)| given == output)
+                        .map(|(_, set)| set.clone())
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if self.is_set_within(&Expr::Tuple(fields), wider)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether foreign keys pin every column `condition` reads in the
@@ -1498,19 +1551,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let Some(projected) = projected_columns(&sources, select) else {
             return Ok(None);
         };
-        // A helper the select reads yields one arm per arm of its body, when
-        // the select reads no other helper and no table, and is opaque
-        // otherwise.
-        let mut helper = None;
-        for source in &mut sources {
-            if let SourceKind::Helper(arms) = &mut source.kind {
-                if helper.is_none() && rows.is_empty() {
-                    helper = Some(std::mem::take(arms));
-                } else {
-                    source.kind = SourceKind::Opaque;
-                }
-            }
-        }
+        let helper = expanded_helper(&mut sources, !rows.is_empty());
         let origin = |entry: &Option<(usize, String)>, arm: Option<&Arm<'a, DB>>| {
             let Some((index, column)) = entry else {
                 return Origin::default();
@@ -1541,9 +1582,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             );
             origin
         };
+        let drawn = drawn_positions(&sources, &projected);
         Ok(Some(match helper {
             None => vec![Arm {
                 outputs: projected.iter().map(|entry| origin(entry, None)).collect(),
+                calls: call_rows(&sources, &drawn, None),
                 rows,
             }],
             Some(arms) => arms
@@ -1553,6 +1596,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                         .iter()
                         .map(|entry| origin(entry, Some(&arm)))
                         .collect(),
+                    calls: call_rows(&sources, &drawn, Some(&arm)),
                     rows: arm.rows,
                 })
                 .collect(),
@@ -2301,6 +2345,87 @@ fn resolve_in<DB: DatabaseLike>(
         },
         _ => None,
     }
+}
+
+/// The arms of the one helper among `sources` a select reads that yields one
+/// arm per arm of its body, taken out of its source, which holds when the
+/// select reads no other helper and, as `reads_table` tells, no table. Every
+/// other helper among `sources` becomes opaque.
+fn expanded_helper<'db, DB: DatabaseLike>(
+    sources: &mut [Source<'db, DB>],
+    reads_table: bool,
+) -> Option<Vec<Arm<'db, DB>>> {
+    let mut helper = None;
+    for source in sources {
+        if let SourceKind::Helper(arms) = &mut source.kind {
+            if helper.is_none() && !reads_table {
+                helper = Some(std::mem::take(arms));
+            } else {
+                source.kind = SourceKind::Opaque;
+            }
+        }
+    }
+    helper
+}
+
+/// For each of `sources`, the output and the position among the source's
+/// columns of each column `projected` draws from it.
+fn drawn_positions<DB: DatabaseLike>(
+    sources: &[Source<'_, DB>],
+    projected: &[Option<(usize, String)>],
+) -> Vec<Vec<(usize, usize)>> {
+    let mut drawn = vec![Vec::new(); sources.len()];
+    for (output, entry) in projected.iter().enumerate() {
+        if let Some((index, column)) = entry
+            && let Some(position) = sources[*index]
+                .columns
+                .iter()
+                .position(|name| name == column)
+        {
+            drawn[*index].push((output, position));
+        }
+    }
+    drawn
+}
+
+/// The rows of calls an arm draws several outputs from, as [`Arm::calls`]
+/// holds them: one row of each of `sources` whose columns lie in sets, and
+/// each row of a call `arm`, the arm of the helper among `sources` the arm
+/// reads, draws several of that helper's outputs from. `drawn` holds the
+/// outputs [`drawn_positions`] finds for each source.
+fn call_rows<DB: DatabaseLike>(
+    sources: &[Source<'_, DB>],
+    drawn: &[Vec<(usize, usize)>],
+    arm: Option<&Arm<'_, DB>>,
+) -> Vec<Vec<(usize, Expr)>> {
+    let mut calls = Vec::new();
+    for (source, drawn) in sources.iter().zip(drawn) {
+        let own: Vec<(usize, Expr)> = drawn
+            .iter()
+            .filter_map(|&(output, position)| Some((output, source.sets.get(position)?.clone())))
+            .collect();
+        if own.len() > 1 {
+            calls.push(own);
+        }
+        let (SourceKind::Helper(_), Some(arm)) = (&source.kind, arm) else {
+            continue;
+        };
+        for inner in &arm.calls {
+            let outer: Vec<(usize, Expr)> = drawn
+                .iter()
+                .flat_map(|&(output, position)| {
+                    inner
+                        .iter()
+                        .filter(move |(given, _)| *given == position)
+                        .map(move |(_, set)| (output, set.clone()))
+                })
+                .collect();
+            if outer.len() > 1 {
+                calls.push(outer);
+            }
+        }
+    }
+    calls
 }
 
 /// The stored name of an identifier.
