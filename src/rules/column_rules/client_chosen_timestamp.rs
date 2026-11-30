@@ -171,7 +171,7 @@ fn keeps_in_past(expression: &Expr, column: &str) -> bool {
             right,
         } => keeps_in_past(left, column) || keeps_in_past(right, column),
         _ => upper_bound(expression).is_some_and(|(value, bound)| {
-            names_column(value, column) && bound_clock(bound).is_some()
+            names_column(value, column) && bound_clock(bound, Engine::PostgreSql).is_some()
         }),
     }
 }
@@ -315,7 +315,7 @@ fn reads_only_the_clock(expression: &Expr) -> bool {
             if is_column_reference(expression) || matches!(expression, Expr::Subquery(_)) {
                 return ControlFlow::Break(());
             }
-            self.clock |= is_clock(expression);
+            self.clock |= is_clock(expression, Engine::PostgreSql);
             ControlFlow::Continue(())
         }
     }
