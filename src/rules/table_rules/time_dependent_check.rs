@@ -10,6 +10,7 @@ use sqlparser::ast::{Expr, FunctionArguments, FunctionBehavior, Visitor};
 
 use crate::rules::walk_support::walk;
 use crate::{
+    engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::clock_support::{bound_clock, is_clock, upper_bound},
@@ -32,7 +33,7 @@ impl<DB: DatabaseLike> Changing<'_, '_, DB> {
         let Expr::Function(call) = expression else {
             return Ok(false);
         };
-        if is_clock(expression) {
+        if is_clock(expression, Engine::of(self.database)) {
             return Ok(true);
         }
         if matches!(call.args, FunctionArguments::None) {
@@ -51,7 +52,7 @@ impl<DB: DatabaseLike> Visitor for Changing<'_, '_, DB> {
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
         if let Some((_, upper)) = upper_bound(expression) {
             self.exempt
-                .extend(bound_clock(upper).map(std::ptr::from_ref));
+                .extend(bound_clock(upper, Engine::of(self.database)).map(std::ptr::from_ref));
         }
         if self.exempt.contains(&std::ptr::from_ref(expression)) {
             return ControlFlow::Continue(());

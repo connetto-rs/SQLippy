@@ -11,10 +11,18 @@ use crate::rules::literal_support::text_literal;
 use crate::rules::policy_support::is_column_reference;
 use crate::rules::walk_support::walk;
 
-/// Whether the expression calls a function reading the current time.
-pub(crate) fn is_clock(expression: &Expr) -> bool {
-    matches!(expression, Expr::Function(call) if calls_catalog(call, "current_date")
-        || POSTGRESQL_MOVING.iter().any(|name| calls_catalog(call, name)))
+/// Whether the expression calls a function reading the current time on
+/// `engine`, a `pg_catalog` function on PostgreSQL and a name in any case
+/// on SQLite.
+pub(crate) fn is_clock(expression: &Expr, engine: Engine) -> bool {
+    let Expr::Function(call) = expression else {
+        return false;
+    };
+    let mut clocks = std::iter::once("current_date").chain(POSTGRESQL_MOVING);
+    match engine {
+        Engine::PostgreSql => clocks.any(|name| calls_catalog(call, name)),
+        Engine::Sqlite => called(call).is_some_and(|called| clocks.any(|name| name == called)),
+    }
 }
 
 /// Whether the expression reads no column and calls nothing.
@@ -32,17 +40,18 @@ fn is_constant(expression: &Expr) -> bool {
     walk(expression, &mut Found).is_continue()
 }
 
-/// The clock call an upper bound by the current time reads, with an
-/// optional constant tolerance added or subtracted and casts around it.
-pub(crate) fn bound_clock(expression: &Expr) -> Option<&Expr> {
+/// The clock call an upper bound by the current time reads on `engine`,
+/// with an optional constant tolerance added or subtracted and casts around
+/// it.
+pub(crate) fn bound_clock(expression: &Expr, engine: Engine) -> Option<&Expr> {
     match expression {
-        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => bound_clock(inner),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => bound_clock(inner, engine),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Plus | BinaryOperator::Minus,
             right,
-        } if is_constant(right) => bound_clock(left),
-        _ => is_clock(expression).then_some(expression),
+        } if is_constant(right) => bound_clock(left, engine),
+        _ => is_clock(expression, engine).then_some(expression),
     }
 }
 

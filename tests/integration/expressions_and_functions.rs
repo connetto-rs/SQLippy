@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 
 fn objects<C: Constrainer<Database = ParserDB>>(
     constrainer: &C,
@@ -160,6 +160,25 @@ fn immutable_user_clocks_do_not_make_checks_time_dependent() {
             findings(&constrainer, "time_dependent_check", &schema).is_empty(),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn sqlite_clocks_are_found_under_quoted_names_in_any_case() {
+    let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
+    let violations = |check: &str| {
+        let database =
+            ParserDB::parse::<SQLiteDialect>(&format!("CREATE TABLE t (x TEXT CHECK ({check}));"))
+                .expect("schema parses");
+        constrainer.diagnostics(&database).len()
+    };
+    for clock in [
+        "CURRENT_TIMESTAMP",
+        "\"CURRENT_TIMESTAMP\"()",
+        "\"Current_Date\"()",
+    ] {
+        assert_eq!(violations(&format!("x > {clock}")), 1, "{clock}");
+        assert_eq!(violations(&format!("x <= {clock}")), 0, "{clock}");
     }
 }
 
