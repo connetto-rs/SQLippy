@@ -2,6 +2,7 @@
 //! API. The search path shapes were measured on PostgreSQL 17 and 18 with a
 //! caller holding a temporary `docs` table over a three-row `public.docs`.
 
+use sql_traits::errors::LookupError;
 use sql_traits::structs::{Deployment as Requests, SessionSetting, SettingValue};
 use sqlippy::prelude::*;
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
@@ -415,6 +416,37 @@ fn a_definer_reaching_a_protected_table_through_a_helper_names_the_helper() {
                 "`SECURITY DEFINER` function 'mixed()' reads or writes 'docs', which has row-level security, itself and through 'exposed_twice()' as its owner, and 'app' can execute it.".to_owned()
             ),
         ]
+    );
+}
+
+#[test]
+fn a_definer_or_its_helper_naming_a_relation_in_another_database_fails_the_lookup() {
+    let mut constrainer: GenericConstrainer<ParserDB> =
+        ExposedDefinerOverProtectedTable::default().into();
+    constrainer.set_deployment(Deployment::default());
+    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+        "{PROTECTED}
+         CREATE FUNCTION remote_doc_ids() RETURNS SETOF INT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT doc.id FROM elsewhere.public.docs doc $$;
+         CREATE FUNCTION remote_direct() RETURNS SETOF INT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT doc.id FROM elsewhere.public.docs doc $$;
+         CREATE FUNCTION through_remote() RETURNS SETOF INT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT * FROM public.remote_doc_ids() $$;
+         REVOKE EXECUTE ON FUNCTION remote_doc_ids() FROM PUBLIC;"
+    ))
+    .expect("schema parses");
+    let diagnostics = constrainer.diagnostics(&database);
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(
+        diagnostics.iter().all(|diagnostic| matches!(
+            diagnostic,
+            Error::Lookup(LookupError::InvalidObjectName { object_name, .. })
+                if object_name == "elsewhere.public.docs"
+        )),
+        "{diagnostics:?}"
     );
 }
 
