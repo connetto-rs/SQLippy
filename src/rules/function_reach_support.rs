@@ -135,30 +135,36 @@ pub(crate) fn calls_catalog(function: &Function, known: &str) -> bool {
     names_catalog(&function.name, known)
 }
 
-/// Whether `function` calls the built-in function `known` of `engine`, a
-/// catalog function on PostgreSQL and an unqualified name in any case and
-/// quoting on SQLite.
-pub(crate) fn calls_builtin(function: &Function, known: &str, engine: Engine) -> bool {
-    match engine {
-        Engine::PostgreSql => calls_catalog(function, known),
-        Engine::Sqlite => matches!(
-            function.name.0.as_slice(),
-            [ObjectNamePart::Identifier(named)] if named.value.eq_ignore_ascii_case(known)
-        ),
-    }
-}
+/// The PostgreSQL functions its grammar spells as keywords, which no
+/// qualification or quoting reaches because `pg_proc` holds none of them.
+const POSTGRESQL_KEYWORD_FUNCTIONS: [&str; 9] = [
+    "coalesce",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "greatest",
+    "least",
+    "localtime",
+    "localtimestamp",
+    "nullif",
+];
 
-/// Whether `function` is the keyword function `known` of `engine`, such as
-/// `NULLIF` or `COALESCE`. PostgreSQL reads those only unqualified and
-/// unquoted, while SQLite calls its built-in function.
-pub(crate) fn calls_keyword(function: &Function, known: &str, engine: Engine) -> bool {
+/// Whether `function` calls the built-in function `known` of `engine`. On
+/// PostgreSQL that is a catalog function, or a keyword function such as
+/// `NULLIF` written unqualified and unquoted. On SQLite it is an
+/// unqualified name in any case and quoting.
+pub(crate) fn calls_builtin(function: &Function, known: &str, engine: Engine) -> bool {
+    let unqualified = match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(named)] => Some(named),
+        _ => None,
+    };
     match engine {
-        Engine::PostgreSql => matches!(
-            function.name.0.as_slice(),
-            [ObjectNamePart::Identifier(named)]
-                if named.quote_style.is_none() && named.value.eq_ignore_ascii_case(known)
-        ),
-        Engine::Sqlite => calls_builtin(function, known, engine),
+        Engine::PostgreSql if POSTGRESQL_KEYWORD_FUNCTIONS.contains(&known) => unqualified
+            .is_some_and(|named| {
+                named.quote_style.is_none() && named.value.eq_ignore_ascii_case(known)
+            }),
+        Engine::PostgreSql => calls_catalog(function, known),
+        Engine::Sqlite => unqualified.is_some_and(|named| named.value.eq_ignore_ascii_case(known)),
     }
 }
 

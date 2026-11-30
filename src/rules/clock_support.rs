@@ -153,12 +153,12 @@ pub(crate) fn reading(expression: &Expr, engine: Engine) -> Reading {
 
 /// How the PostgreSQL call `call` reads the current time.
 fn postgresql_reading(call: &Function) -> Reading {
-    if calls_catalog(call, "current_date") {
+    if calls_builtin(call, "current_date", Engine::PostgreSql) {
         return Reading::Day;
     }
     if POSTGRESQL_MOVING
         .iter()
-        .any(|name| calls_catalog(call, name))
+        .any(|name| calls_builtin(call, name, Engine::PostgreSql))
     {
         return Reading::Moving;
     }

@@ -335,7 +335,9 @@ fn catalog_clock_names_respect_function_qualification() {
          CREATE FUNCTION \"NOW\"() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
          CREATE FUNCTION \"PG_CATALOG\".now() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
          CREATE FUNCTION public.date_trunc(text, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT $2';
-         CREATE FUNCTION \"DATE_TRUNC\"(text, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT $2';"
+         CREATE FUNCTION \"DATE_TRUNC\"(text, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT $2';
+         CREATE FUNCTION \"current_timestamp\"() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
+         CREATE FUNCTION public.localtimestamp() RETURNS timestamptz LANGUAGE sql AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';"
     );
     check_query_rule(
         &schema,
@@ -344,6 +346,8 @@ fn catalog_clock_names_respect_function_qualification() {
             ("SELECT at = public.now() FROM events", &[]),
             ("SELECT at = \"NOW\"() FROM events", &[]),
             ("SELECT at = \"PG_CATALOG\".now() FROM events", &[]),
+            ("SELECT at = \"current_timestamp\"() FROM events", &[]),
+            ("SELECT at = public.localtimestamp() FROM events", &[]),
             (
                 "SELECT at = public.date_trunc('minute', now()) FROM events",
                 &[],

@@ -379,6 +379,29 @@ fn statements_reading_credentials_or_writing_other_settings_pass() {
 }
 
 #[test]
+fn bodies_calling_a_user_function_spelled_like_set_config_pass() {
+    let constrainer = credential_rule();
+    let database = parse(&format!(
+        "{LOGINS}
+         CREATE FUNCTION public.set_config(name TEXT, value TEXT, local BOOL) RETURNS TEXT
+           LANGUAGE sql AS $$ SELECT value $$;
+         CREATE FUNCTION \"SET_CONFIG\"(name TEXT, value TEXT, local BOOL) RETURNS TEXT
+           LANGUAGE sql AS $$ SELECT value $$;
+         CREATE FUNCTION public_login(who TEXT) RETURNS TEXT LANGUAGE sql
+           AS $$ SELECT public.set_config('app.user_id', who, false) $$;
+         CREATE FUNCTION quoted_login(who TEXT) RETURNS TEXT LANGUAGE sql
+           AS $$ SELECT \"SET_CONFIG\"('app.user_id', who, false) $$;"
+    ));
+    for sql in ["SELECT public_login($1)", "SELECT quoted_login($1)"] {
+        assert_eq!(
+            statement_findings(&constrainer, &database, sql),
+            [],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn credential_bodies_written_as_an_expression_a_select_or_a_block_are_read() {
     let constrainer = credential_rule();
     for database in [

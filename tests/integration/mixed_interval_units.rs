@@ -639,6 +639,23 @@ fn user_functions_named_like_aggregates_pass() {
     }
 }
 
+/// PostgreSQL reads `coalesce`, `greatest`, `least` and `nullif` as keywords
+/// only unqualified and unquoted, so any other spelling calls a user
+/// function whose result has no known class.
+#[test]
+fn user_functions_named_like_keyword_functions_pass() {
+    for sql in [
+        "CREATE FUNCTION \"coalesce\"(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
+         CREATE VIEW v AS SELECT \"coalesce\"(NULL, months) = INTERVAL '30 days' AS same FROM m;",
+        "CREATE FUNCTION public.greatest(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
+         CREATE VIEW v AS SELECT public.greatest(months, months) = INTERVAL '30 days' AS same FROM m;",
+        "CREATE FUNCTION public.nullif(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
+         CREATE VIEW v AS SELECT public.nullif(months, INTERVAL '2 months') = INTERVAL '30 days' AS same FROM m;",
+    ] {
+        assert_eq!(schema_objects(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
 /// Ambiguous references stop the statement with a lookup diagnostic.
 #[test]
 fn a_lookup_error_is_reported_and_stops_the_statement() {

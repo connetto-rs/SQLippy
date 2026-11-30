@@ -150,7 +150,13 @@ fn upper_bounds_by_the_current_time_and_immutable_checks_pass() {
 #[test]
 fn immutable_user_clocks_do_not_make_checks_time_dependent() {
     let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
-    for name in ["public.now", "\"NOW\"", "\"PG_CATALOG\".now"] {
+    for name in [
+        "public.now",
+        "\"NOW\"",
+        "\"PG_CATALOG\".now",
+        "\"current_timestamp\"",
+        "public.localtimestamp",
+    ] {
         let schema = format!(
             "CREATE SCHEMA \"PG_CATALOG\";
              CREATE FUNCTION {name}() RETURNS timestamptz LANGUAGE sql IMMUTABLE AS 'SELECT TIMESTAMPTZ ''2000-01-01 12:00+00''';
