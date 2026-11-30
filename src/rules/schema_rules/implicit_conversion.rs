@@ -8,15 +8,16 @@ use std::{
 use sql_traits::{
     errors::LookupError,
     structs::{
-        Affinity, ArraySource, AssignedValue, AssignmentResolution, CallResolution, CoercionStep,
-        CommonTypeApplication, CommonTypeInput, CommonTypeResolution, ExpressionContext,
-        ExpressionScope, IdentifierCase, Operand, OperandEvidence, OperandType, OperatorResolution,
-        SqliteConversion, StorageClasses,
+        Affinity, ArraySource, AssignedValue, AssignmentResolution, CallResolution, CastHandle,
+        CatalogType, CommonTypeApplication, CommonTypeInput, CommonTypeResolution,
+        ExpressionContext, ExpressionScope, IdentifierCase, Operand, OperandEvidence, OperandType,
+        OperatorResolution, SqliteConversion, StorageClasses, TargetName,
     },
     traits::DatabaseLike,
     utils::walk::walk,
 };
 use sqlparser::ast::{self, Expr, Query, SetExpr, Statement, UnaryOperator, Visit, Visitor};
+use sqlparser_expr_eval::{CoercionStep, Type};
 
 use crate::{
     engine::Engine,
@@ -299,6 +300,7 @@ enum Site<'n> {
 
 /// Collects the implicit conversions of the expressions of one context.
 struct Conversions<'c, 'q, 'db, DB: DatabaseLike, L> {
+    database: &'c DB,
     context: &'c ExpressionContext<'q, 'db, DB>,
     /// The conversions found, each located at the node it sits at.
     found: Findings<L>,
@@ -589,18 +591,19 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         site: Site<'_>,
         value: Value<'_>,
         target: &str,
-        steps: &[CoercionStep<'db, DB>],
+        steps: &[CoercionStep<CastHandle<'db, DB>, CatalogType>],
     ) -> Result<Option<TypedFinding>, LookupError> {
         let literal = value.literal();
         if let Some((literal, operand)) = &literal {
             if let Literal::String = literal {
+                let input = literal_input(self.database, steps);
                 let read_as = if steps
                     .iter()
                     .any(|step| matches!(step, CoercionStep::DomainCheck { .. }))
                 {
                     target
-                } else if let Some(input) = literal_input(steps) {
-                    input
+                } else if let Some(input) = &input {
+                    input.name()
                 } else if matches!(target, "unknown" | "any") {
                     return Ok(None);
                 } else {
@@ -627,7 +630,7 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         }
         self.with_type(value, |value_type| {
             let source = known_name(value_type);
-            if literal.is_none() && accepted(source, steps, target) {
+            if literal.is_none() && accepted(self.database, source, steps, target) {
                 return None;
             }
             Some(converted(site, value, source, target, Engine::PostgreSql))
@@ -789,11 +792,25 @@ fn shown(name: &str) -> String {
 
 /// The type whose input function reads an untyped literal in `steps`, if
 /// one does.
-fn literal_input<'s, DB: DatabaseLike>(steps: &'s [CoercionStep<'_, DB>]) -> Option<&'s str> {
+fn literal_input<'db, DB: DatabaseLike, Cast>(
+    database: &'db DB,
+    steps: &[CoercionStep<Cast, CatalogType>],
+) -> Option<TargetName<'db>> {
     steps.iter().find_map(|step| match step {
-        CoercionStep::LiteralInput { type_name } => Some(type_name.name()),
+        CoercionStep::LiteralInput { type_name } => coercion_type_name(database, type_name),
         _ => None,
     })
+}
+
+/// Returns the catalog spelling of a coercion's type.
+fn coercion_type_name<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    identity: &Type<CatalogType>,
+) -> Option<TargetName<'db>> {
+    match identity {
+        Type::Builtin(builtin) => Some(TargetName::new(builtin.catalog_name(), false)),
+        Type::Catalog(catalog) => catalog.type_name(database),
+    }
 }
 
 /// Whether strict typing accepts `steps`, which carry a value of the type
@@ -801,26 +818,35 @@ fn literal_input<'s, DB: DatabaseLike>(steps: &'s [CoercionStep<'_, DB>]) -> Opt
 /// its base, a modifier applied, a row read under another of its names and
 /// a relabelling between `varchar` and `text` are accepted, and so is an
 /// array whose elements take only such steps.
-fn accepted<DB: DatabaseLike>(
+fn accepted<DB: DatabaseLike, Cast>(
+    database: &DB,
     source: Option<&str>,
-    steps: &[CoercionStep<'_, DB>],
+    steps: &[CoercionStep<Cast, CatalogType>],
     target: &str,
 ) -> bool {
-    let mut current = source;
+    let mut current = source.map(|name| TargetName::new(name, false));
     for step in steps {
         match step {
-            CoercionStep::DomainToBase { base } => current = Some(base.name()),
+            CoercionStep::DomainToBase { base } => current = coercion_type_name(database, base),
             CoercionStep::LengthCoercion { .. }
             | CoercionStep::RecordToComposite
             | CoercionStep::CompositeToRecord
             | CoercionStep::Inherited => {}
             CoercionStep::Relabel(_) => {
-                if current.is_none_or(|current| identity(current) != identity(target)) {
+                if current
+                    .as_ref()
+                    .is_none_or(|current| identity(current.name()) != identity(target))
+                {
                     return false;
                 }
             }
             CoercionStep::Array { element } => {
-                if !accepted(current.map(element_name), element, element_name(target)) {
+                if !accepted(
+                    database,
+                    current.as_ref().map(|current| element_name(current.name())),
+                    &element.steps,
+                    element_name(target),
+                ) {
                     return false;
                 }
             }
@@ -853,11 +879,13 @@ impl<DB: DatabaseLike, L> Visitor for Conversions<'_, '_, '_, DB, L> {
 /// The implicit conversions of `node`, whose expressions `context` binds
 /// and types, each located by `locate`.
 fn conversions<DB: DatabaseLike, V: Visit + ?Sized, L>(
+    database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
     locate: fn(&dyn Display) -> L,
 ) -> Result<Vec<Located<L>>, LookupError> {
     let mut conversions = Conversions {
+        database,
         context,
         found: Findings::new(locate),
     };
@@ -877,12 +905,12 @@ impl TypedFinder for Finder {
 
     fn find<DB: DatabaseLike, V: Visit + ?Sized>(
         &self,
-        _database: &DB,
+        database: &DB,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
-        Ok(conversions(context, node, |_| ())?
+        Ok(conversions(database, context, node, |_| ())?
             .into_iter()
             .map(|conversion| conversion.finding)
             .collect())
@@ -921,7 +949,7 @@ impl<DB: DatabaseLike> QueryRule for ImplicitConversion<DB> {
             IdentifierCase::Folded,
         )?;
         for Located { location, finding } in
-            conversions(&context, statement, |node| node.to_string())?
+            conversions(database, &context, statement, |node| node.to_string())?
         {
             reporter.statement(
                 statement,
