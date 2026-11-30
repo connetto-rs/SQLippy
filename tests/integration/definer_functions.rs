@@ -7767,6 +7767,23 @@ fn a_test_of_part_of_a_composite_key_or_its_columns_out_of_place_is_reported() {
         ),
         (
             EVERY_PAIR,
+            readable_where(
+                "(resource.id, resource.id) IN (SELECT walked.id, walked.id FROM authz.walk() walked)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "(resource.namespace_id, resource.id)
+                 IN (SELECT walked.namespace_id, walked.id + 0 FROM authz.walk() walked)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where("(resource.namespace_id, resource.id + 0) IN (SELECT * FROM authz.walk())").as_str(),
+        ),
+        (
+            EVERY_PAIR,
             readable_where("(resource.namespace_id, resource.namespace_id) IN (SELECT * FROM authz.walk())").as_str(),
         ),
         (

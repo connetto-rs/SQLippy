@@ -77,6 +77,7 @@ use crate::{
             is_role_read, is_tautology, selects_every_column, sets_only_search_path,
             sql_query_body, sql_statements_body, unnested, unwrapped,
         },
+        set_call_support::item_expression,
         table_rules::redundant_term::{assumed, guaranteed_checks},
         trigger_support::stored,
         type_support::user_type_named,
@@ -4630,20 +4631,11 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let database = self.body.confinement.database;
         let mut keyed: Option<Keyed<'a, DB>> = None;
         for select in leaves {
-            if select.projection.is_empty() {
-                return Ok(None);
-            }
             let mut references = Vec::with_capacity(select.projection.len());
             for item in &select.projection {
-                let (SelectItem::UnnamedExpr(projected)
-                | SelectItem::ExprWithAlias {
-                    expr: projected, ..
-                }) = item
-                else {
-                    return Ok(None);
-                };
-                let Some(reference) = self.context.reference(unnested(projected)).ok().flatten()
-                else {
+                let Some(reference) = item_expression(item).and_then(|projected| {
+                    self.context.reference(unnested(projected)).ok().flatten()
+                }) else {
                     return Ok(None);
                 };
                 references.push(reference);
@@ -4690,17 +4682,17 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             if !plain(select) || !preserved {
                 return Ok(None);
             }
-            let Some(table) = self.stored(relation)? else {
+            let leaf = match self.stored(relation)? {
+                Some(table) => names
+                    .into_iter()
+                    .map(|name| column_named(database, table, name))
+                    .collect::<Result<Option<Vec<_>>, _>>()
+                    .map(|columns| columns.map(|columns| Keyed { table, columns })),
+                None => Ok(None),
+            };
+            let Some(leaf) = leaf? else {
                 return Ok(None);
             };
-            let mut columns = Vec::with_capacity(names.len());
-            for name in names {
-                let Some(column) = column_named(database, table, name)? else {
-                    return Ok(None);
-                };
-                columns.push(column);
-            }
-            let leaf = Keyed { table, columns };
             if keyed.as_ref().is_some_and(|keyed| !keyed.same(&leaf)) {
                 return Ok(None);
             }
@@ -4871,12 +4863,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         select
             .projection
             .iter()
-            .map(|item| match item {
-                SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => {
-                    self.call_column(value, relation)
-                }
-                _ => None,
-            })
+            .map(|item| self.call_column(item_expression(item)?, relation))
             .collect()
     }
 
@@ -4900,26 +4887,21 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             if positions[..index].contains(position) {
                 return false;
             }
-            let Some(column) = keyed.columns.get(*position) else {
-                return false;
-            };
-            let Some((
-                ColumnDefinition::Base {
-                    table,
-                    column: named,
-                    ..
-                },
-                binding,
-            )) = self.context.reference(unnested(key)).ok().flatten()
+            let Some((ColumnDefinition::Base { table, column, .. }, Some(entry))) = self
+                .context
+                .reference(unnested(key))
+                .ok()
+                .flatten()
+                .map(|(definition, binding)| (definition, binding.entry()))
             else {
-                return false;
-            };
-            let Some(entry) = binding.entry() else {
                 return false;
             };
             let read = ptr::from_ref(entry.factor());
             if !ptr::eq(table, keyed.table)
-                || !ptr::eq(named, *column)
+                || !keyed
+                    .columns
+                    .get(*position)
+                    .is_some_and(|keyed| ptr::eq(column, *keyed))
                 || !matches!(entry.factor(), TableFactor::Table { args: None, .. })
                 || !present.contains(&read)
                 || relation.is_some_and(|relation| relation != read)
