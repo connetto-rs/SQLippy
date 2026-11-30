@@ -147,7 +147,7 @@ fn root_bindings<'db, DB: DatabaseLike>(
 ) -> Result<Vec<RootBinding<'db, DB>>, LookupError> {
     let mut bindings = Vec::new();
     for foreign_key in column.foreign_keys(database)? {
-        if !checked_whenever_set(database, foreign_key, column)? {
+        if !checked_whenever_set(database, foreign_key, &[column])? {
             continue;
         }
         let pairs = key_pairs(database, foreign_key)?;

@@ -583,15 +583,15 @@ pub(crate) fn identifying_keys<'db, DB: DatabaseLike>(
     Ok(keys)
 }
 
-/// Whether `foreign_key` checks every row in which `column` is not `NULL`,
-/// which an enforced key does under `MATCH FULL` or when no row may hold
-/// `NULL` in another host column while `column` holds a value, since `MATCH
-/// SIMPLE` skips a row with a `NULL` in its key. A `NOT ENFORCED` key checks
-/// no row.
+/// Whether `foreign_key` checks every row in which no column of `columns` is
+/// `NULL`, which an enforced key does under `MATCH FULL` or when no row may
+/// hold `NULL` in another host column while every column of `columns` holds
+/// a value, since `MATCH SIMPLE` skips a row with a `NULL` in its key. A
+/// `NOT ENFORCED` key checks no row.
 pub(crate) fn checked_whenever_set<DB: DatabaseLike>(
     database: &DB,
     foreign_key: &DB::ForeignKey,
-    column: &DB::Column,
+    columns: &[&DB::Column],
 ) -> Result<bool, LookupError> {
     if !foreign_key.is_enforced(database) {
         return Ok(false);
@@ -600,7 +600,7 @@ pub(crate) fn checked_whenever_set<DB: DatabaseLike>(
         return Ok(true);
     }
     for host in foreign_key.host_columns(database)? {
-        if host != column && may_hold_null_beside(database, host, column)? {
+        if !columns.contains(&host) && may_hold_null_beside(database, host, columns)? {
             return Ok(false);
         }
     }
@@ -615,7 +615,7 @@ pub(crate) fn binds<DB: DatabaseLike>(
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
     Ok(checked_each_statement(database, foreign_key)?
-        && checked_whenever_set(database, foreign_key, column)?)
+        && checked_whenever_set(database, foreign_key, &[column])?)
 }
 
 /// Whether every row of the table holding `foreign_key` that the key checks
@@ -660,7 +660,7 @@ pub(crate) fn holds_through_references<'db, DB: DatabaseLike>(
             return Ok(true);
         }
         for foreign_key in current.foreign_keys(database)? {
-            if !checked_whenever_set(database, foreign_key, current)? {
+            if !checked_whenever_set(database, foreign_key, &[current])? {
                 continue;
             }
             pending.extend(
