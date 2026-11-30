@@ -23,8 +23,8 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
-        JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-        TableAlias, TableFactor, Visit, VisitMut, VisitorMut, visit_expressions,
+        IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr,
+        SetOperator, TableAlias, TableFactor, Visit, VisitMut, VisitorMut, visit_expressions,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -235,10 +235,10 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
         for column in written.columns(database)? {
             let name = column.stored_column_name();
             if key_columns.contains(&name) && column.is_nullable(database)? {
-                let null = Expr::IsNull(Box::new(Expr::Identifier(Ident::with_quote(
-                    '"',
-                    name.as_ref(),
-                ))));
+                let null = Expr::IsNull {
+                    expr: Box::new(Expr::Identifier(Ident::with_quote('"', name.as_ref()))),
+                    syntax: IsNullSyntax::IsNull,
+                };
                 test = Some(match test {
                     Some(left) => Expr::BinaryOp {
                         left: Box::new(left),
@@ -474,7 +474,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if !self.null_skips {
             return Ok(false);
         }
-        if let Expr::IsNull(column) = unwrapped(clause)
+        if let Expr::IsNull { expr: column, .. } = unwrapped(clause)
             && self.key_position(column).is_some()
         {
             return Ok(true);
@@ -1656,7 +1656,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let mut others = Vec::new();
         for conjunct in select.selection.iter().flat_map(conjuncts) {
             match without_parentheses(conjunct) {
-                Expr::IsNotNull(column) if let Some(column) = inner_column(column) => {
+                Expr::IsNotNull { expr: column, .. } if let Some(column) = inner_column(column) => {
                     tested.push(column);
                 }
                 other => others.push(other),

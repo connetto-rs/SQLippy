@@ -701,7 +701,7 @@ pub(crate) fn checks_every_row_of<DB: DatabaseLike>(
         }
         let mut set_beside = false;
         for narrower_host in &narrower_hosts {
-            if !may_hold_null_beside(database, host_column, narrower_host)? {
+            if !may_hold_null_beside(database, host_column, &[*narrower_host])? {
                 set_beside = true;
                 break;
             }

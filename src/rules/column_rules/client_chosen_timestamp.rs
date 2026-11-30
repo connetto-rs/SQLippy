@@ -248,8 +248,8 @@ fn names_field(expression: &Expr, record: &str, column: &str) -> bool {
 fn leaves_null(expression: &Expr, column: &str, holds: bool) -> bool {
     match expression {
         Expr::Nested(inner) => leaves_null(inner, column, holds),
-        Expr::IsNull(tested) => holds && names_field(tested, "new", column),
-        Expr::IsNotNull(tested) => !holds && names_field(tested, "new", column),
+        Expr::IsNull { expr: tested, .. } => holds && names_field(tested, "new", column),
+        Expr::IsNotNull { expr: tested, .. } => !holds && names_field(tested, "new", column),
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
@@ -258,7 +258,7 @@ fn leaves_null(expression: &Expr, column: &str, holds: bool) -> bool {
             while let Expr::Nested(inner) = negated {
                 negated = inner;
             }
-            matches!(negated, Expr::IsNull(_) | Expr::IsNotNull(_))
+            matches!(negated, Expr::IsNull { .. } | Expr::IsNotNull { .. })
                 && leaves_null(negated, column, !holds)
         }
         Expr::BinaryOp { left, op, right } => {

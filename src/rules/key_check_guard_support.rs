@@ -240,9 +240,8 @@ impl Guard<'_> {
                 },
                 true,
             ) => self.unchecked(expr, false),
-            (Expr::IsNull(field), true) | (Expr::IsNotNull(field), false) => {
-                self.key_position(field).is_some()
-            }
+            (Expr::IsNull { expr: field, .. }, true)
+            | (Expr::IsNotNull { expr: field, .. }, false) => self.key_position(field).is_some(),
             (Expr::IsNotDistinctFrom(left, right), true)
             | (Expr::IsDistinctFrom(left, right), false) => self.compares_key_with_old(left, right),
             _ => false,

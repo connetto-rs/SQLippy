@@ -176,8 +176,8 @@ fn negated(skip: &Expr) -> String {
         Expr::Nested(inner) => negated(inner),
         Expr::IsNotDistinctFrom(left, right) => format!("{left} IS DISTINCT FROM {right}"),
         Expr::IsDistinctFrom(left, right) => format!("{left} IS NOT DISTINCT FROM {right}"),
-        Expr::IsNull(inner) => format!("{inner} IS NOT NULL"),
-        Expr::IsNotNull(inner) => format!("{inner} IS NULL"),
+        Expr::IsNull { expr: inner, .. } => format!("{inner} IS NOT NULL"),
+        Expr::IsNotNull { expr: inner, .. } => format!("{inner} IS NULL"),
         _ => format!("({skip}) IS NOT TRUE"),
     }
 }

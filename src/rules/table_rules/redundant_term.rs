@@ -489,8 +489,8 @@ where
                 | Expr::IsNotTrue(expr)
                 | Expr::IsFalse(expr)
                 | Expr::IsNotFalse(expr)
-                | Expr::IsNull(expr)
-                | Expr::IsNotNull(expr)
+                | Expr::IsNull { expr, .. }
+                | Expr::IsNotNull { expr, .. }
                 | Expr::IsUnknown(expr)
                 | Expr::IsNotUnknown(expr) => vec![expr.as_ref()],
                 Expr::BinaryOp { left, right, .. } => vec![left.as_ref(), right.as_ref()],

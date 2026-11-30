@@ -205,7 +205,9 @@ fn servable<DB: DatabaseLike>(
                 servable(database, full, scope, instance, left)?
                     && servable(database, full, scope, instance, right)?
             }
-            Expr::IsNull(side) | Expr::IsNotNull(side) => serves(database, scope, instance, side)?,
+            Expr::IsNull { expr: side, .. } | Expr::IsNotNull { expr: side, .. } => {
+                serves(database, scope, instance, side)?
+            }
             Expr::Between {
                 expr,
                 negated: false,

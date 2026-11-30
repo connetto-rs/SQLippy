@@ -125,8 +125,8 @@ impl<DB: DatabaseLike> Showstopper<'_, DB> {
             Expr::Case { .. }
             | Expr::Array(_)
             | Expr::Tuple(_)
-            | Expr::IsNull(_)
-            | Expr::IsNotNull(_)
+            | Expr::IsNull { .. }
+            | Expr::IsNotNull { .. }
             | Expr::IsTrue(_)
             | Expr::IsNotTrue(_)
             | Expr::IsFalse(_)

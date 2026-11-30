@@ -105,7 +105,7 @@ fn initial_only<DB: DatabaseLike>(
         .scalar_family(database);
     for conjunct in conjuncts(expression) {
         let mut candidate = match (family, conjunct) {
-            (_, Expr::IsNull(inner))
+            (_, Expr::IsNull { expr: inner, .. })
             | (
                 Some(ScalarFamily::Bool),
                 Expr::UnaryOp {

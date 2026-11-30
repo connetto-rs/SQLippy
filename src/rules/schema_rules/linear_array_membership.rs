@@ -270,7 +270,9 @@ fn servable<DB: DatabaseLike>(rows: &dyn Rows<DB>, condition: &Expr) -> Result<b
             op: BinaryOperator::And | BinaryOperator::Or,
             right,
         } => servable(rows, left)? && servable(rows, right)?,
-        Expr::IsNull(side) | Expr::IsNotNull(side) => indexed_side(rows, side)?,
+        Expr::IsNull { expr: side, .. } | Expr::IsNotNull { expr: side, .. } => {
+            indexed_side(rows, side)?
+        }
         Expr::Between {
             expr,
             negated: false,

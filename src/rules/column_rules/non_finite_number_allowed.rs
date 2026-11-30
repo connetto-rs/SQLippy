@@ -197,8 +197,8 @@ fn holds(expression: &Expr, column: &str, value: Rank) -> Option<bool> {
         Expr::BinaryOp { left, op, right } => compared(left, op, right),
         Expr::IsNotDistinctFrom(left, right) => compared(left, &BinaryOperator::Eq, right),
         Expr::IsDistinctFrom(left, right) => compared(left, &BinaryOperator::NotEq, right),
-        Expr::IsNotNull(inner) if names_column(inner, column) => Some(true),
-        Expr::IsNull(inner) if names_column(inner, column) => Some(false),
+        Expr::IsNotNull { expr: inner, .. } if names_column(inner, column) => Some(true),
+        Expr::IsNull { expr: inner, .. } if names_column(inner, column) => Some(false),
         Expr::Between {
             expr,
             negated,

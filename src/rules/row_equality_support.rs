@@ -8,7 +8,7 @@ use sql_traits::{
     structs::{Assumption, IdentifierCase, Outcomes},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
-use sqlparser::ast::{Expr, Ident};
+use sqlparser::ast::{Expr, Ident, IsNotNullSyntax, IsNullSyntax};
 
 use crate::rules::{
     closed_set_support::same_identity,
@@ -110,16 +110,20 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
         let mut valued = Vec::new();
         for other in checked {
             if !other.is_nullable(database)? || given.iter().any(|held| ptr::eq(*held, *other)) {
-                valued.push(Expr::IsNotNull(Box::new(quoted(
-                    &other.stored_column_name(),
-                ))));
+                valued.push(Expr::IsNotNull {
+                    expr: Box::new(quoted(&other.stored_column_name())),
+                    syntax: IsNotNullSyntax::IsNotNull,
+                });
             }
         }
         assumptions.extend(valued.iter().map(|expression| Assumption::Expression {
             expression,
             outcomes: Outcomes::TRUE,
         }));
-        let null = Expr::IsNull(Box::new(quoted(&column.stored_column_name())));
+        let null = Expr::IsNull {
+            expr: Box::new(quoted(&column.stored_column_name())),
+            syntax: IsNullSyntax::IsNull,
+        };
         Ok(!table
             .truth_under(database, &null, IdentifierCase::AsWritten, &assumptions)?
             .outcomes

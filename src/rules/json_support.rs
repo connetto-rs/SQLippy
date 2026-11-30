@@ -31,7 +31,7 @@ fn rejects_non_json(expression: &Expr, column: &str) -> bool {
             negated: false,
             ..
         }
-        | Expr::IsNull(expr) => names_column(expr, column),
+        | Expr::IsNull { expr, .. } => names_column(expr, column),
         Expr::Function(function) if calls(function, "json_valid") => matches!(
             &function.args,
             FunctionArguments::List(list) if matches!(
