@@ -655,7 +655,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         for (position, output) in helper.positions.iter().enumerate() {
             if let Some(output) = output
-                && self.arms_exclude_held(position, *output, &helper.arms)?
+                && self.arms_exclude_held(position, *output, &helper)?
             {
                 return Ok(true);
             }
@@ -663,20 +663,19 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(false)
     }
 
-    /// Whether every one of `arms` gives the key column at `position` in its
-    /// output at `output` from a row it keeps only when no row of the parent
-    /// holds that value in the column the key maps the key column onto, or
-    /// from the row a consumption of that key column writes, read under a
-    /// filter the written row fails.
+    /// Whether every arm of `helper` gives the key column at `position` in
+    /// its output at `output` from a row it keeps only when no row of the
+    /// parent holds that value in the column the key maps the key column
+    /// onto, or from the row a consumption writes, read under a filter the
+    /// written row fails.
     fn arms_exclude_held(
         &self,
         position: usize,
         output: usize,
-        arms: &[Arm<'a, DB>],
+        helper: &HelperArms<'a, DB>,
     ) -> Result<bool, LookupError> {
-        let column = &self.key_columns[position];
         let referenced = &self.referenced_columns[position];
-        for arm in arms {
+        for arm in &helper.arms {
             let Some(Origin {
                 row: Some((index, drawn)),
                 ..
@@ -684,27 +683,42 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             else {
                 return Ok(false);
             };
-            let row = &arm.rows[*index];
-            if row
+            if arm.rows[*index]
                 .unheld
                 .iter()
                 .any(|(own, held)| own == drawn && held == referenced)
             {
                 continue;
             }
-            if !self.consumed(column, row, drawn)? {
+            if !self.consumed(helper, arm, *index)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    /// Whether a consumption of the key column `column` writes the row of
-    /// `row`'s table its column `drawn` names, and leaves it failing one of
-    /// `row`'s facts.
-    fn consumed(&self, column: &str, row: &Row<'a, DB>, drawn: &str) -> Result<bool, LookupError> {
+    /// Whether a consumption writes the row of `arm` at `index` whose
+    /// columns `helper` draws the key columns it names from, and leaves it
+    /// failing one of the row's facts.
+    fn consumed(
+        &self,
+        helper: &HelperArms<'a, DB>,
+        arm: &Arm<'a, DB>,
+        index: usize,
+    ) -> Result<bool, LookupError> {
+        let drawn = |column: &str| {
+            let position = self.key_columns.iter().position(|key| *key == column)?;
+            match arm.outputs.get(helper.positions[position]?)? {
+                Origin {
+                    row: Some((at, drawn)),
+                    ..
+                } if *at == index => Some(drawn.as_str()),
+                _ => None,
+            }
+        };
+        let row = &arm.rows[index];
         for consumption in &self.consumptions {
-            if consumption.column() != column || !consumption.names(row.table, drawn) {
+            if !consumption.names(row.table, drawn) {
                 continue;
             }
             for fact in &row.facts {
