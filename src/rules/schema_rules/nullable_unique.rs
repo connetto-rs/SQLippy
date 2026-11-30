@@ -28,11 +28,8 @@ fn is_optional_reference<DB: DatabaseLike>(
 ) -> Result<bool, LookupError> {
     let table = column.table(database);
     for foreign_key in column.foreign_keys(database)? {
-        if null_together(
-            database,
-            table,
-            &nullable_host_columns(database, foreign_key)?,
-        )? {
+        let nullable = nullable_host_columns(database, foreign_key)?;
+        if null_together(database, table, &nullable)? {
             return Ok(true);
         }
     }
