@@ -4,11 +4,12 @@ use sql_traits::{
     structs::{Assumption, IdentifierCase, Outcomes},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, TableLike},
 };
-use sqlparser::ast::{Expr, Ident, Value};
+use sqlparser::ast::{Expr, Value};
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::null_support::null_test,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -239,9 +240,7 @@ impl<DB: DatabaseLike> TableRule for ContradictoryChecks<DB> {
             let mut tests = Vec::new();
             for column in check.columns(database)? {
                 read.push(column.column_name());
-                tests.push(Expr::IsNotNull(Box::new(Expr::Identifier(
-                    Ident::with_quote('"', column.stored_column_name().into_owned()),
-                ))));
+                tests.push(null_test(column, false));
             }
             // `unsatisfiable_check` and `null_only_check` answer for a check contradicting alone.
             let alone = Demand {

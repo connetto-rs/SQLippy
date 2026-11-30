@@ -298,7 +298,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 }
                 _ => false,
             },
-            Expr::IsNotNull(inner) => self.is_null(inner, scope)?,
+            Expr::IsNotNull { expr: inner, .. } => self.is_null(inner, scope)?,
             Expr::Value(literal) => matches!(literal.value, Value::Boolean(false)),
             Expr::IsDistinctFrom(left, right) => {
                 self.is_null(left, scope)? && self.is_null(right, scope)?

@@ -208,8 +208,8 @@ fn leaves_key_null(condition: &Expr, holds: bool, keys: &[(String, String)]) -> 
             .any(|(column, _)| names_new_field(field, column))
     };
     match unwrapped(condition) {
-        Expr::IsNotNull(field) => !holds && names_key(field),
-        Expr::IsNull(field) => holds && names_key(field),
+        Expr::IsNotNull { expr: field, .. } => !holds && names_key(field),
+        Expr::IsNull { expr: field, .. } => holds && names_key(field),
         _ => false,
     }
 }

@@ -241,7 +241,8 @@ fn checks_every_row<DB: DatabaseLike>(
     foreign_key: &DB::ForeignKey,
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
-    Ok(foreign_key.is_validated(database)? && checked_whenever_set(database, foreign_key, column)?)
+    Ok(foreign_key.is_validated(database)?
+        && checked_whenever_set(database, foreign_key, &[column])?)
 }
 
 /// How `column` holds one value through an enforced and validated foreign

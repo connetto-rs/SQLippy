@@ -98,7 +98,7 @@ fn bounded(recursive: &RecursiveItem<'_>) -> bool {
 fn consumed(recursive: &RecursiveItem<'_>) -> bool {
     recursive.conditions().into_iter().any(|condition| {
         let rejected = match unnested(condition) {
-            Expr::IsNotNull(operand) => recursive.working_column(operand),
+            Expr::IsNotNull { expr: operand, .. } => recursive.working_column(operand),
             Expr::BinaryOp {
                 left,
                 op:

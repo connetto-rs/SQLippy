@@ -116,8 +116,8 @@ fn operator(expression: &Expr) -> Option<Operator<'_>> {
     Some(match expression {
         Expr::BinaryOp { op: operator, .. } => Operator::Binary(operator),
         Expr::UnaryOp { op: operator, .. } => Operator::Unary(operator),
-        Expr::IsNull(_) => Operator::Comparison("IS NULL"),
-        Expr::IsNotNull(_) => Operator::Comparison("IS NOT NULL"),
+        Expr::IsNull { .. } => Operator::Comparison("IS NULL"),
+        Expr::IsNotNull { .. } => Operator::Comparison("IS NOT NULL"),
         Expr::IsTrue(_) => Operator::Comparison("IS TRUE"),
         Expr::IsNotTrue(_) => Operator::Comparison("IS NOT TRUE"),
         Expr::IsFalse(_) => Operator::Comparison("IS FALSE"),
@@ -268,8 +268,8 @@ fn operands(expression: &Expr) -> [Option<&Expr>; 3] {
         | Expr::IsDistinctFrom(left, right)
         | Expr::IsNotDistinctFrom(left, right) => [Some(left), Some(right), None],
         Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
+        | Expr::IsNull { expr, .. }
+        | Expr::IsNotNull { expr, .. }
         | Expr::IsTrue(expr)
         | Expr::IsNotTrue(expr)
         | Expr::IsFalse(expr)
@@ -365,8 +365,8 @@ fn wrap_operand(expression: &mut Expr, index: usize) {
             }
         }
         Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
+        | Expr::IsNull { expr, .. }
+        | Expr::IsNotNull { expr, .. }
         | Expr::IsTrue(expr)
         | Expr::IsNotTrue(expr)
         | Expr::IsFalse(expr)

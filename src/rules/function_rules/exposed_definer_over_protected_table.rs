@@ -30,10 +30,10 @@ use sqlparser::{
         ArgMode, Assignment, AssignmentTarget, BinaryOperator, CaseWhen, CastKind, Cte, DataType,
         Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
         FunctionArguments, FunctionBehavior, FunctionCalledOnNull, FunctionSecurity, Ident,
-        InTarget, Insert, JoinConstraint, JoinOperator, LockClause, ObjectName, ObjectNamePart,
-        Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-        SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance, TableObject,
-        TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
+        InTarget, Insert, IsNullSyntax, JoinConstraint, JoinOperator, LockClause, ObjectName,
+        ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+        SetOperator, SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance,
+        TableObject, TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
         UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, VisitMut,
         Visitor, VisitorMut, With, helpers::attached_token::AttachedToken, visit_expressions,
         visit_expressions_mut, visit_relations,
@@ -1975,7 +1975,10 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             case.extend(split.iter().zip(&choice).map(|((name, values), &chosen)| {
                 match &values[chosen] {
                     Some(label) => labelled(name, label.clone()),
-                    None => Expr::IsNull(Box::new(Expr::Identifier(Ident::with_quote('"', name)))),
+                    None => Expr::IsNull {
+                        expr: Box::new(Expr::Identifier(Ident::with_quote('"', name))),
+                        syntax: IsNullSyntax::IsNull,
+                    },
                 }
             }));
             if !self.entailed_by_tests(table, &goal, &case, &base)? {
@@ -6496,8 +6499,8 @@ fn written(expression: &Expr) -> String {
                 op: UnaryOperator::Not,
                 expr,
             } if connective(expr) => nest(expr),
-            Expr::IsNull(expr)
-            | Expr::IsNotNull(expr)
+            Expr::IsNull { expr, .. }
+            | Expr::IsNotNull { expr, .. }
             | Expr::IsTrue(expr)
             | Expr::IsNotTrue(expr)
             | Expr::IsFalse(expr)
@@ -8627,7 +8630,7 @@ fn alias_name(relation: &TableFactor) -> Option<&str> {
 mod tests {
     use sql_traits::errors::LookupError;
     use sqlparser::{
-        ast::{BinaryOperator, Expr, Query},
+        ast::{BinaryOperator, Expr, IsNullSyntax, Query},
         dialect::PostgreSqlDialect,
         parser::Parser,
     };
@@ -8796,10 +8799,19 @@ mod tests {
             (built("a AND b", BinaryOperator::Or, "c"), "(a AND b OR c)"),
             (built("a AND b", BinaryOperator::Eq, "c"), "((a AND b) = c)"),
             (
-                Expr::IsNull(Box::new(built("a", BinaryOperator::Eq, "b"))),
+                Expr::IsNull {
+                    expr: Box::new(built("a", BinaryOperator::Eq, "b")),
+                    syntax: IsNullSyntax::IsNull,
+                },
                 "((a = b) IS NULL)",
             ),
-            (Expr::IsNull(Box::new(expression("a"))), "(a IS NULL)"),
+            (
+                Expr::IsNull {
+                    expr: Box::new(expression("a")),
+                    syntax: IsNullSyntax::IsNull,
+                },
+                "(a IS NULL)",
+            ),
         ] {
             assert_eq!(written_conjunction(&[condition]), text);
         }

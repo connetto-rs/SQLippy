@@ -298,8 +298,8 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
                     _ => Nullability::Unknown,
                 }
             }
-            Expr::IsNull(_)
-            | Expr::IsNotNull(_)
+            Expr::IsNull { .. }
+            | Expr::IsNotNull { .. }
             | Expr::IsTrue(_)
             | Expr::IsNotTrue(_)
             | Expr::IsFalse(_)

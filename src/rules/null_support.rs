@@ -10,7 +10,9 @@ use sql_traits::{
         CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, OperatorLike, TableLike,
     },
 };
-use sqlparser::ast::{BinaryOperator, CastKind, Expr, Ident, InTarget, UnaryOperator};
+use sqlparser::ast::{
+    BinaryOperator, CastKind, Expr, Ident, InTarget, IsNotNullSyntax, IsNullSyntax, UnaryOperator,
+};
 
 /// Whether a row of the table of `column` may hold `NULL` in it, which its
 /// declaration allows and the table's enforced and validated checks do not
@@ -62,10 +64,13 @@ pub(crate) fn may_hold_null_where<DB: DatabaseLike>(
         expression,
         outcomes: Outcomes::TRUE,
     }));
-    let null = Expr::IsNull(Box::new(Expr::Identifier(Ident::with_quote(
-        '"',
-        column.stored_column_name().as_ref(),
-    ))));
+    let null = Expr::IsNull {
+        expr: Box::new(Expr::Identifier(Ident::with_quote(
+            '"',
+            column.stored_column_name().as_ref(),
+        ))),
+        syntax: IsNullSyntax::IsNull,
+    };
     Ok(table
         .truth_under(database, &null, IdentifierCase::AsWritten, &assumptions)?
         .outcomes
@@ -106,12 +111,21 @@ pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
             column.stored_column_name().as_ref(),
         )))
     };
-    let held: Vec<Expr> = set.iter().map(|set| Expr::IsNotNull(named(set))).collect();
+    let held: Vec<Expr> = set
+        .iter()
+        .map(|set| Expr::IsNotNull {
+            expr: named(set),
+            syntax: IsNotNullSyntax::IsNotNull,
+        })
+        .collect();
     checks.extend(held.iter().map(|expression| Assumption::Expression {
         expression,
         outcomes: Outcomes::TRUE,
     }));
-    let null = Expr::IsNull(named(column));
+    let null = Expr::IsNull {
+        expr: named(column),
+        syntax: IsNullSyntax::IsNull,
+    };
     Ok(table
         .truth_under(database, &null, IdentifierCase::AsWritten, &checks)?
         .outcomes
@@ -119,15 +133,21 @@ pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
 }
 
 /// `column IS NULL`, or `column IS NOT NULL` when `null` is unset.
-fn null_test<C: ColumnLike>(column: &C, null: bool) -> Expr {
+pub(crate) fn null_test<C: ColumnLike>(column: &C, null: bool) -> Expr {
     let column = Box::new(Expr::Identifier(Ident::with_quote(
         '"',
         column.stored_column_name().into_owned(),
     )));
     if null {
-        Expr::IsNull(column)
+        Expr::IsNull {
+            expr: column,
+            syntax: IsNullSyntax::IsNull,
+        }
     } else {
-        Expr::IsNotNull(column)
+        Expr::IsNotNull {
+            expr: column,
+            syntax: IsNotNullSyntax::IsNotNull,
+        }
     }
 }
 
@@ -189,7 +209,7 @@ pub(crate) fn rejects_null<DB: DatabaseLike>(
     types: &ExpressionContext<'_, '_, DB>,
 ) -> Result<bool, LookupError> {
     Ok(match filter {
-        Expr::IsNotNull(inner) => null_when(inner, bound, database, types)?,
+        Expr::IsNotNull { expr: inner, .. } => null_when(inner, bound, database, types)?,
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
@@ -199,7 +219,7 @@ pub(crate) fn rejects_null<DB: DatabaseLike>(
                 inner = nested;
             }
             match inner {
-                Expr::IsNull(inner) => null_when(inner, bound, database, types)?,
+                Expr::IsNull { expr: inner, .. } => null_when(inner, bound, database, types)?,
                 _ => null_when(inner, bound, database, types)?,
             }
         }
