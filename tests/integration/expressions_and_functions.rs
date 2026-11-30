@@ -155,7 +155,7 @@ fn immutable_user_clocks_do_not_make_checks_time_dependent() {
         "\"NOW\"",
         "\"PG_CATALOG\".now",
         "\"current_timestamp\"",
-        "public.localtimestamp",
+        "\"localtimestamp\"",
     ] {
         let schema = format!(
             "CREATE SCHEMA \"PG_CATALOG\";

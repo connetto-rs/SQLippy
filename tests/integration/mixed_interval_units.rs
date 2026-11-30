@@ -647,10 +647,10 @@ fn user_functions_named_like_keyword_functions_pass() {
     for sql in [
         "CREATE FUNCTION \"coalesce\"(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
          CREATE VIEW v AS SELECT \"coalesce\"(NULL, months) = INTERVAL '30 days' AS same FROM m;",
-        "CREATE FUNCTION public.greatest(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
-         CREATE VIEW v AS SELECT public.greatest(months, months) = INTERVAL '30 days' AS same FROM m;",
-        "CREATE FUNCTION public.nullif(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
-         CREATE VIEW v AS SELECT public.nullif(months, INTERVAL '2 months') = INTERVAL '30 days' AS same FROM m;",
+        "CREATE FUNCTION \"greatest\"(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
+         CREATE VIEW v AS SELECT \"greatest\"(months, months) = INTERVAL '30 days' AS same FROM m;",
+        "CREATE FUNCTION \"nullif\"(a INTERVAL, b INTERVAL) RETURNS INTERVAL LANGUAGE sql AS 'SELECT b';
+         CREATE VIEW v AS SELECT \"nullif\"(months, INTERVAL '2 months') = INTERVAL '30 days' AS same FROM m;",
     ] {
         assert_eq!(schema_objects(sql), Vec::<String>::new(), "{sql}");
     }

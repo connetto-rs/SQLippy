@@ -19,8 +19,10 @@ use sqlparser::ast::{
 use crate::rules::{null_support::strictness, walk_support::walk};
 use crate::{
     deployment::Deployment,
+    engine::Engine,
     rules::{
         cte_support::{same_name, stored_relation},
+        function_reach_support::calls_builtin,
         policy_support::{may_aggregate, sql_set_body},
     },
 };
@@ -1038,16 +1040,6 @@ fn keyword_arguments<'c>(
     call: &'c Function,
     keyword: &str,
 ) -> Option<impl Iterator<Item = &'c Expr>> {
-    let [
-        ObjectNamePart::Identifier(Ident {
-            value,
-            quote_style: None,
-            ..
-        }),
-    ] = call.name.0.as_slice()
-    else {
-        return None;
-    };
     let FunctionArguments::List(list) = &call.args else {
         return None;
     };
@@ -1055,7 +1047,7 @@ fn keyword_arguments<'c>(
         FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => Some(argument),
         _ => None,
     };
-    (value.eq_ignore_ascii_case(keyword)
+    (calls_builtin(call, keyword, Engine::PostgreSql)
         && list
             .args
             .iter()
