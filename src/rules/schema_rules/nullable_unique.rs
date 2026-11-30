@@ -12,30 +12,38 @@ use crate::{
     rules::{
         external_key_support::external_host_columns,
         key_support::{Key, nullable_host_columns, unique_keys},
-        null_support::may_hold_null,
+        null_support::{may_hold_null, null_together},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 
-/// Whether `column` is the one nullable column of a foreign key of its
-/// table, local or among the host columns of its `external` keys, so a
-/// `NULL` there means the row references nothing.
+/// Whether `column` is a nullable column of a foreign key of its table,
+/// local or among the host columns of its `external` keys, whose nullable
+/// columns the table's enforced and validated checks keep `NULL` together,
+/// so a `NULL` there means the row references nothing.
 fn is_optional_reference<DB: DatabaseLike>(
     database: &DB,
     external: &[Vec<&DB::Column>],
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
+    let table = column.table(database);
     for foreign_key in column.foreign_keys(database)? {
-        if nullable_host_columns(database, foreign_key)?.len() == 1 {
+        if null_together(
+            database,
+            table,
+            &nullable_host_columns(database, foreign_key)?,
+        )? {
             return Ok(true);
         }
     }
     for columns in external.iter().filter(|columns| columns.contains(&column)) {
-        let mut nullable = 0;
+        let mut nullable = Vec::new();
         for host in columns {
-            nullable += usize::from(may_hold_null(database, *host)?);
+            if may_hold_null(database, *host)? {
+                nullable.push(*host);
+            }
         }
-        if nullable == 1 {
+        if null_together(database, table, &nullable)? {
             return Ok(true);
         }
     }
@@ -76,12 +84,18 @@ schema_rule!(
     /// that the table's enforced and validated checks keep from `NULL`, as
     /// `CHECK (slug IS NOT NULL)` does, counts as `NOT NULL`.
     ///
-    /// An optional reference, the one nullable column of a foreign key such
-    /// as `invitation_id` under `FOREIGN KEY (tenant_id, invitation_id)` with
-    /// `tenant_id` `NOT NULL`, is exempt, since distinct `NULL`s there let
-    /// many rows reference nothing. A foreign key the deployment declares
+    /// An optional reference, a foreign key column whose `NULL` means the
+    /// row references nothing, is exempt, since distinct `NULL`s there let
+    /// many rows reference nothing. That holds for the one nullable column
+    /// of a key, such as `invitation_id` under
+    /// `FOREIGN KEY (tenant_id, invitation_id)` with `tenant_id` `NOT NULL`,
+    /// and for each nullable column of a key whose nullable columns the
+    /// table's enforced and validated checks keep `NULL` together, such as
+    /// `invitation_namespace_id` and `invitation_id` under
+    /// `CHECK ((invitation_namespace_id IS NULL) = (invitation_id IS NULL))`.
+    /// A foreign key the deployment declares
     /// with [`Deployment::with_external_foreign_key`](crate::deployment::Deployment::with_external_foreign_key)
-    /// exempts its column the same way. A constraint spanning a unique key
+    /// exempts its columns the same way. A constraint spanning a unique key
     /// that already tells rows apart is exempt too, such as
     /// `UNIQUE (id, parent_id)` beside `id` `PRIMARY KEY` as the target of a
     /// foreign key into `(id, parent_id)`.

@@ -3,12 +3,8 @@
 
 use sql_traits::{
     errors::LookupError,
-    structs::{Assumption, IdentifierCase, Outcomes},
-    traits::{
-        CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, TableIndexLike, TableLike,
-    },
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableIndexLike, TableLike},
 };
-use sqlparser::ast::{Expr, Ident};
 
 use crate::{
     engine::Engine,
@@ -17,63 +13,10 @@ use crate::{
     rules::{
         index_support::entry_columns,
         key_support::{indexed_keys, nullable_host_columns},
+        null_support::null_together,
     },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
-
-/// `column IS NULL`, or `column IS NOT NULL` when `null` is unset.
-fn null_test<C: ColumnLike>(column: &C, null: bool) -> Expr {
-    let column = Box::new(Expr::Identifier(Ident::with_quote(
-        '"',
-        column.stored_column_name().into_owned(),
-    )));
-    if null {
-        Expr::IsNull(column)
-    } else {
-        Expr::IsNotNull(column)
-    }
-}
-
-/// Whether the enforced and validated checks of `table` keep each of the
-/// nullable key columns `rest` `NULL` exactly when `first` is, so that no
-/// row they admit holds `first` `NULL` and one of `rest` set, or the
-/// reverse.
-fn null_together<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
-    first: &DB::Column,
-    rest: &[&DB::Column],
-) -> Result<bool, LookupError> {
-    let assumed = [null_test(first, true), null_test(first, false)];
-    let targets: Vec<Expr> = rest.iter().map(|column| null_test(*column, true)).collect();
-    let mut assumptions = Vec::new();
-    for check in table.check_constraints(database)? {
-        if check.is_enforced() && check.is_validated(database)? {
-            assumptions.push(Assumption::Check(check));
-        }
-    }
-    for (null, assumed) in [true, false].into_iter().zip(&assumed) {
-        assumptions.push(Assumption::Expression {
-            expression: assumed,
-            outcomes: Outcomes::TRUE,
-        });
-        for target in &targets {
-            let outcomes = table
-                .truth_under(database, target, IdentifierCase::AsWritten, &assumptions)?
-                .outcomes;
-            let apart = if null {
-                outcomes.falsity
-            } else {
-                outcomes.truth
-            };
-            if apart {
-                return Ok(false);
-            }
-        }
-        assumptions.pop();
-    }
-    Ok(true)
-}
 
 /// Struct defining a rule that reports a composite foreign key with two or
 /// more nullable columns under `MATCH SIMPLE`. A column the table's enforced
@@ -164,12 +107,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for NullableCompositeForeignKey<DB> {
             return Ok(());
         }
         let nullable = nullable_host_columns(database, foreign_key)?;
-        let [first, rest @ ..] = nullable.as_slice() else {
-            return Ok(());
-        };
-        if rest.is_empty()
-            || null_together(database, foreign_key.host_table(database), first, rest)?
-        {
+        if null_together(database, foreign_key.host_table(database), &nullable)? {
             return Ok(());
         }
         let host = foreign_key.host_table(database).table_name();

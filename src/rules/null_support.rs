@@ -118,6 +118,68 @@ pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
         .truth)
 }
 
+/// `column IS NULL`, or `column IS NOT NULL` when `null` is unset.
+fn null_test<C: ColumnLike>(column: &C, null: bool) -> Expr {
+    let column = Box::new(Expr::Identifier(Ident::with_quote(
+        '"',
+        column.stored_column_name().into_owned(),
+    )));
+    if null {
+        Expr::IsNull(column)
+    } else {
+        Expr::IsNotNull(column)
+    }
+}
+
+/// Whether the enforced and validated checks of `table` keep its `columns`
+/// `NULL` together, so that no row they admit holds one of them `NULL` and
+/// another set. Fewer than two columns are together by themselves.
+///
+/// # Errors
+///
+/// Returns the lookup error reading the checks of `table` raised.
+pub(crate) fn null_together<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    columns: &[&DB::Column],
+) -> Result<bool, LookupError> {
+    let [first, rest @ ..] = columns else {
+        return Ok(true);
+    };
+    if rest.is_empty() {
+        return Ok(true);
+    }
+    let assumed = [null_test(*first, true), null_test(*first, false)];
+    let targets: Vec<Expr> = rest.iter().map(|column| null_test(*column, true)).collect();
+    let mut assumptions = Vec::new();
+    for check in table.check_constraints(database)? {
+        if check.is_enforced() && check.is_validated(database)? {
+            assumptions.push(Assumption::Check(check));
+        }
+    }
+    for (null, assumed) in [true, false].into_iter().zip(&assumed) {
+        assumptions.push(Assumption::Expression {
+            expression: assumed,
+            outcomes: Outcomes::TRUE,
+        });
+        for target in &targets {
+            let outcomes = table
+                .truth_under(database, target, IdentifierCase::AsWritten, &assumptions)?
+                .outcomes;
+            let apart = if null {
+                outcomes.falsity
+            } else {
+                outcomes.truth
+            };
+            if apart {
+                return Ok(false);
+            }
+        }
+        assumptions.pop();
+    }
+    Ok(true)
+}
+
 /// Whether a predicate cannot be true while the column `bound` accepts is
 /// null, reading operators as `types` types them.
 pub(crate) fn rejects_null<DB: DatabaseLike>(
