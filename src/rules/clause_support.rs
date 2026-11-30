@@ -174,7 +174,14 @@ pub(crate) fn selected(select: &Select, position: usize) -> Option<&Expr> {
 /// the number on both engines, so `GROUP BY -(-1)` names column 1. A cast
 /// makes the item a constant, as in `GROUP BY 1::INT`, and so does a plus
 /// sign on PostgreSQL, as in `GROUP BY +1`, which SQLite reads as column 1.
+/// SQLite also reads through collations around the whole item, as in
+/// `GROUP BY 1 COLLATE NOCASE`.
 pub(crate) fn ordinal<'s>(select: &'s Select, mut item: &Expr, engine: Engine) -> Option<&'s Expr> {
+    if engine == Engine::Sqlite {
+        while let Expr::Nested(inner) | Expr::Collate { expr: inner, .. } = item {
+            item = inner;
+        }
+    }
     let mut negative = false;
     loop {
         match item {
@@ -199,8 +206,27 @@ pub(crate) fn ordinal<'s>(select: &'s Select, mut item: &Expr, engine: Engine) -
     let Value::Number(digits, _) = &literal.value else {
         return None;
     };
-    let position: usize = digits.parse().ok()?;
-    selected(select, position.checked_sub(1)?)
+    selected(select, integer(digits)?.checked_sub(1)?)
+}
+
+/// The value of the integer literal `digits`, decimal or with a `0x`, `0o`
+/// or `0b` prefix in either case, with underscores between digits.
+fn integer(digits: &str) -> Option<usize> {
+    let (radix, digits) = match digits.get(..2) {
+        Some("0x" | "0X") => (16, &digits[2..]),
+        Some("0o" | "0O") => (8, &digits[2..]),
+        Some("0b" | "0B") => (2, &digits[2..]),
+        _ => (10, digits),
+    };
+    digits
+        .chars()
+        .filter(|&digit| digit != '_')
+        .try_fold(0_usize, |value, digit| {
+            let digit = usize::try_from(digit.to_digit(radix)?).ok()?;
+            value
+                .checked_mul(usize::try_from(radix).ok()?)?
+                .checked_add(digit)
+        })
 }
 
 /// Whether the set operation `op` with `quantifier` compares rows for
