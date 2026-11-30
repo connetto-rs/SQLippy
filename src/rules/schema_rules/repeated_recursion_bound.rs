@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, convert::Infallible, ops::ControlFlow};
 
-use sql_traits::traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike};
+use sql_traits::{
+    traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, TableFactor, Visit, Visitor};
 
 use crate::{
@@ -15,7 +18,6 @@ use crate::{
         literal_support::number_literal,
         policy_support::{conjuncts, unnested, walked_clauses},
         statement_support::selects,
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };

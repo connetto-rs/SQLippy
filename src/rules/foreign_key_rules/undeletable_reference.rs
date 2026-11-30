@@ -9,11 +9,12 @@ use sql_traits::{
         CheckConstraintLike, ColumnLike, DataTypeLike, DatabaseLike, ForeignKeyLike, FunctionLike,
         TableLike, TriggerLike,
     },
+    utils::walk::{walk, walk_expressions},
 };
 use sqlparser::ast::{
     AssignmentTarget, BinaryOperator, Expr, FromTable, FunctionSecurity, Ident, InTarget,
     ObjectName, ReferentialAction, Statement, TableFactor, TableWithJoins, TriggerEvent,
-    TriggerPeriod, Value, Visitor, visit_expressions,
+    TriggerPeriod, Value, Visitor,
 };
 
 use crate::{
@@ -28,7 +29,6 @@ use crate::{
         key_support::key_pairs,
         null_support::may_hold_null,
         policy_support::{acting, client_roles},
-        walk_support::walk,
     },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
@@ -225,7 +225,7 @@ fn candidate_values<DB: DatabaseLike>(
     }
     let mut values = Vec::new();
     let mut collect = |expression: &Expr| {
-        let _ = visit_expressions(expression, |node| {
+        let _ = walk_expressions(expression, |node| {
             if let Expr::Value(value) = node
                 && value.value != Value::Null
                 && !values.contains(node)

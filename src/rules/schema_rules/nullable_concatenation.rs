@@ -6,6 +6,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, OperandType},
     traits::{ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, TableLike, ViewLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{BinaryOperator, Expr, Query, Statement, Visit, Visitor};
 
@@ -17,7 +18,6 @@ use crate::{
         null_support::may_hold_null,
         policy_support::unnested,
         statement_support::selects,
-        walk_support::walk,
     },
     traits::{
         Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule, reporter::signature,

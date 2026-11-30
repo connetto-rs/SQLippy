@@ -9,6 +9,7 @@ use sql_traits::{
     structs::FunctionKind,
     traits::{DatabaseLike, FunctionLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::{
     ast::{
@@ -23,7 +24,7 @@ use super::{
     function_body_support::parameter,
     policy_support::sql_set_body,
     volatility_support::runs_volatile,
-    walk_support::{stop_on, stopped, walk},
+    walk_support::{stop_on, stopped},
 };
 
 /// Whether `function` is `LANGUAGE sql`, runs as its caller and sets no

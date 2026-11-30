@@ -8,6 +8,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnScope, IdentifierCase},
     traits::DatabaseLike,
+    utils::walk::walk,
 };
 use sqlparser::ast::{BinaryOperator, Expr, Query, Visit, Visitor};
 
@@ -19,7 +20,6 @@ use crate::{
         policy_support::{
             conjuncts, derives_from_caller, holds_caller, is_column_reference, unnested,
         },
-        walk_support::walk,
     },
 };
 

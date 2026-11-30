@@ -3,7 +3,10 @@
 
 use std::{collections::HashSet, ops::ControlFlow};
 
-use sql_traits::traits::{DatabaseLike, FunctionLike};
+use sql_traits::{
+    traits::{DatabaseLike, FunctionLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, InTarget, Query, Visitor};
 use sqlparser_plpgsql::{
     embedded::{Block, Node, NodeKind},
@@ -16,7 +19,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         literal_support::text_literal, plpgsql_flow_support::plpgsql_block,
-        trigger_support::evaluated, walk_support::walk,
+        trigger_support::evaluated,
     },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };

@@ -5,6 +5,7 @@ use std::{ops::ControlFlow, time::Duration};
 use sql_traits::{
     errors::LookupError,
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, TableLike, TriggerLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
@@ -29,7 +30,6 @@ use crate::{
         trigger_support::{
             Written, fires_for_clients, names_record, new_field_write, shadows_new, stored,
         },
-        walk_support::walk,
     },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };

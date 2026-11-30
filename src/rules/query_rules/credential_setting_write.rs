@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::DatabaseLike;
+use sql_traits::{traits::DatabaseLike, utils::walk::walk};
 use sqlparser::{
     ast::{
         DiscardObject, Expr, Function, ObjectName, Reset, ResetStatement, Set, Statement, Visitor,
@@ -11,7 +11,6 @@ use sqlparser::{
     tokenizer::{Token, Word},
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     deployment::{Declaration, Deployment},
     engine::Engine,

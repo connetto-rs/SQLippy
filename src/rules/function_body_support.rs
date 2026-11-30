@@ -5,11 +5,11 @@ use std::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     traits::{DatabaseLike, FunctionLike},
-    utils::identifier_resolution::normalize_identifier,
+    utils::{identifier_resolution::normalize_identifier, walk::walk},
 };
 use sqlparser::ast::{Expr, Statement, Value, Visitor};
 
-use super::{expression_site_support::body_statements, walk_support::walk};
+use super::expression_site_support::body_statements;
 
 /// A parsed function body node.
 pub(crate) enum BodyNode<'body> {

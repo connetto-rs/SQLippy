@@ -9,6 +9,7 @@ use sql_traits::{
         RangeTableEntry, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike, ViewLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SetExpr,
@@ -28,7 +29,6 @@ use crate::{
         policy_support::{conjuncts, disjuncts, is_column_reference, unnested},
         statement_support::{OwnLevel, root_query},
         trigger_support::stored,
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

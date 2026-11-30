@@ -6,6 +6,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{CommonTypeResolution, ExpressionContext, ExpressionScope, IdentifierCase, Operand},
     traits::DatabaseLike,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Distinct, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr,
@@ -26,7 +27,6 @@ use crate::{
         interval_class_support::{ClassReader, Classes, called},
         operand_support::right_values,
         typed_site_support::{Findings, Located, TypedFinder, TypedFinding, check_typed_sites},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

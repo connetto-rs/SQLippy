@@ -6,6 +6,7 @@ use sql_traits::{
     errors::LookupError,
     structs::IdentifierCase,
     traits::{ColumnLike, DatabaseLike, FunctionLike, Relation, TableLike, TriggerLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Delete, Expr, FromTable, Function, FunctionBehavior, GroupByExpr, Ident,
@@ -24,7 +25,7 @@ use crate::{
         plpgsql_flow_support::plpgsql_block,
         policy_support::conjuncts,
         trigger_support::{evaluated, last_name, row, row_trigger, stored},
-        walk_support::{canonical, walk},
+        walk_support::canonical,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };

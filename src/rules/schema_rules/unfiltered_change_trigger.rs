@@ -2,7 +2,10 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::{DatabaseLike, Relation, TableLike, TriggerLike};
+use sql_traits::{
+    traits::{DatabaseLike, Relation, TableLike, TriggerLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{Expr, Query, Statement, TriggerPeriod, Visitor};
 
 use crate::{
@@ -15,7 +18,6 @@ use crate::{
         trigger_support::{
             WritesElsewhere, evaluated, fires_on_update, row, row_trigger, triggers_with_functions,
         },
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };

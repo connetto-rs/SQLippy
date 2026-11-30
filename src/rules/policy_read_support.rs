@@ -9,12 +9,11 @@ use sql_traits::{
         DataStatementLike, DatabaseLike, FunctionLike, PolicyLike, Relation, RoleLike, TableLike,
         ViewLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, FunctionSecurity, Query, Visit, Visitor};
 
-use crate::rules::{
-    function_rules::unreadable_body, policy_support::held_by_name, walk_support::walk,
-};
+use crate::rules::{function_rules::unreadable_body, policy_support::held_by_name};
 
 /// The roles a querying role holds the privileges of.
 #[derive(Clone, PartialEq)]

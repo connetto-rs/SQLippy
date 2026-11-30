@@ -6,6 +6,7 @@ use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{RowSecurity, RowSecurityExemption, RowStatement},
     traits::{DataStatementLike, DatabaseLike, PolicyLike, Relation, RoleLike, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, FunctionArguments, GroupByExpr, InTarget, JoinOperator, Query,
@@ -19,7 +20,6 @@ use crate::{
     rules::{
         policy_read_support::sublink_reads,
         policy_support::{acting, may_aggregate, walked_clauses},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };

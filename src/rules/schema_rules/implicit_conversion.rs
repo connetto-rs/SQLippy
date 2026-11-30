@@ -14,6 +14,7 @@ use sql_traits::{
         SqliteConversion, StorageClasses,
     },
     traits::DatabaseLike,
+    utils::walk::walk,
 };
 use sqlparser::ast::{self, Expr, Query, SetExpr, Statement, UnaryOperator, Visit, Visitor};
 
@@ -24,7 +25,6 @@ use crate::{
     rules::{
         clause_support::{flow, projected},
         typed_site_support::{Findings, Located, TypedFinder, TypedFinding, check_typed_sites},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

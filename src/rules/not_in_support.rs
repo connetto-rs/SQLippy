@@ -8,6 +8,7 @@ use sql_traits::{
     structs::{ColumnDefinition, ExpressionContext, IdentifierCase, RangeTableEntry, TargetName},
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::identifier_resolution::identifiers_match,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, CastKind, Cte, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
@@ -23,7 +24,6 @@ use crate::rules::{
         yields_value_for_values,
     },
     policy_support::conjuncts,
-    walk_support::walk,
 };
 
 /// One `NOT IN`, or `<> ALL` over an array.

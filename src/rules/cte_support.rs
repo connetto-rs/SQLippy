@@ -9,6 +9,7 @@ use sql_traits::{
     structs::{IdentifierCase, TargetName},
     traits::{ColumnLike, DatabaseLike, Relation, TableLike},
     utils::identifier_resolution::identifiers_match,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Cte, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart,
@@ -16,10 +17,7 @@ use sqlparser::ast::{
     Visitor,
 };
 
-use crate::rules::{
-    policy_support::{conjuncts, unnested},
-    walk_support::walk,
-};
+use crate::rules::policy_support::{conjuncts, unnested};
 
 /// The `WITH` items visible where a walk over a query stands, scoped as
 /// PostgreSQL scopes them.

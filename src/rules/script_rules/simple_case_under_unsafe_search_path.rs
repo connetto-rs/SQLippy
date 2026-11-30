@@ -2,17 +2,14 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::DatabaseLike;
+use sql_traits::{traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{Expr, Statement, Visitor};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        script_support::{Untrusted, untrusted},
-        walk_support::walk,
-    },
+    rules::script_support::{Untrusted, untrusted},
     traits::{Constrainer, GenericConstrainer, Reporter, ScriptRule},
 };
 

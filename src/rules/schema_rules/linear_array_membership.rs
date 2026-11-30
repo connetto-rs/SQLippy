@@ -8,6 +8,7 @@ use sql_traits::{
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, CreatePolicyCommand, CreatePolicyType, Expr, FunctionArguments, JoinConstraint,
@@ -27,7 +28,6 @@ use crate::{
         },
         set_call_support::{SetCall, bare_select, item_expression},
         statement_support::{OwnLevel, check_query_selects, check_scoped_selects},
-        walk_support::walk,
     },
     traits::{
         Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule, reporter::signature,

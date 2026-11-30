@@ -2,7 +2,7 @@
 
 use std::{convert::Infallible, ops::ControlFlow};
 
-use sql_traits::{errors::LookupError, traits::DatabaseLike};
+use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, Statement, Visit, Visitor};
 
 use crate::{
@@ -13,7 +13,6 @@ use crate::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         function_reach_support::{call_arguments, calls_builtin, calls_catalog, literal_key},
         type_support::cast_applies_modifier,
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

@@ -12,6 +12,7 @@ use sql_traits::{
     },
     traits::{DatabaseLike, Enumeration, FunctionLike, UserDefinedTypeLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     ArgMode, BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -25,7 +26,6 @@ use crate::rules::{
     literal_support::{literal, text_literal},
     policy_support::{sets_only_search_path, sql_query_body, unwrapped},
     type_support::user_type_named,
-    walk_support::walk,
 };
 
 /// An input parameter of a function, by the function's address and the

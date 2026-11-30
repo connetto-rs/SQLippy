@@ -6,6 +6,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, WrittenCall},
     traits::{DatabaseLike, FunctionLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Select, TableFactor, Visit, Visitor};
 
@@ -22,7 +23,6 @@ use crate::{
         function_body_support::{BodyNode, function_body, parameter},
         function_reach_support::{policy_functions, reachable_functions},
         function_rules::readable,
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };

@@ -11,11 +11,12 @@ use sql_traits::{
     errors::LookupError,
     structs::IdentifierCase,
     traits::{DatabaseLike, FunctionLike, PolicyLike, Relation, TableLike, TriggerLike},
+    utils::walk::{walk, walk_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FromTable, JoinConstraint, JoinOperator, ObjectName, Query, Select,
     SetExpr, Statement, TableFactor, TableWithJoins, TriggerEvent, UnaryOperator,
-    UpdateTableFromKind, VisitMut, Visitor, VisitorMut,
+    UpdateTableFromKind, Visitor, VisitorMut,
 };
 use sqlparser_plpgsql::{
     condition::errcode,
@@ -36,7 +37,7 @@ use crate::{
         plpgsql_flow_support::plpgsql_block,
         policy_support::{Command, applied, sql_query_body, unnested},
         trigger_support::{evaluated, row, stored, triggers_with_functions},
-        walk_support::{holds_subquery, stopped, walk},
+        walk_support::{holds_subquery, stopped},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -702,7 +703,7 @@ fn standing_terms(condition: &Expr, scanning: bool) -> Vec<(Cow<'_, Expr>, bool)
             scanning: vec![scanning],
             conditions: Vec::new(),
         };
-        let ControlFlow::Continue(()) = VisitMut::visit(&mut term, &mut cut);
+        let ControlFlow::Continue(()) = walk_mut(&mut term, &mut cut);
         for (condition, scanning) in cut.conditions {
             let mut split = Vec::new();
             owned_terms(condition, &mut split);

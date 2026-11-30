@@ -6,6 +6,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ExpressionContext, OperandType},
     traits::{DatabaseLike, FunctionLike, UserDefinedTypeLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Delete, Expr, InTarget, JoinConstraint, JoinOperator, Select, Statement,
@@ -24,7 +25,6 @@ use crate::{
         policy_support::{conjuncts, unnested},
         type_support::user_type_named,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };

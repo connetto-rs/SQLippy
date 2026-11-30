@@ -10,6 +10,7 @@ use sql_traits::{
         OperandType, OperatorResolution,
     },
     traits::{ColumnLike, DatabaseLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     DataType, Expr, FromTable, Join, JoinConstraint, Query, Select, SetExpr, Statement,
@@ -30,7 +31,6 @@ use crate::{
         literal_support::text_literal,
         operand_support::right_values,
         typed_site_support::{TypedFinder, TypedFinding},
-        walk_support::walk,
     },
     traits::Reporter,
 };

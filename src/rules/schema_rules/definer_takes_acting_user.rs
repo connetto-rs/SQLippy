@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 use sql_traits::{
     traits::{DatabaseLike, FunctionLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::{
     ast::{BinaryOperator, Expr, FunctionSecurity, Value, Visitor},
@@ -12,7 +13,6 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     deployment::Declaration,
     engine::Engine,

@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::{errors::LookupError, traits::DatabaseLike};
+use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{Expr, InTarget, Query, Statement, Visit, Visitor};
 
 use crate::{
@@ -12,7 +12,6 @@ use crate::{
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         set_call_support::{SetCall, bare_select, item_expression, unnested},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

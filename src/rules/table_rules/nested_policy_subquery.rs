@@ -5,10 +5,11 @@ use std::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     traits::{DataStatementLike, DatabaseLike, PolicyLike, Relation, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Query, Visitor};
 
-use crate::rules::walk_support::{holds_subquery, walk};
+use crate::rules::walk_support::holds_subquery;
 use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},

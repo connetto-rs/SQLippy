@@ -7,6 +7,7 @@ use sql_traits::{
     traits::{
         CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, TableIndexLike, TableLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::ast::{BinaryOperator, Expr, Value, Visitor};
 
@@ -20,7 +21,6 @@ use crate::{
         literal_support::literal,
         null_support::may_hold_null,
         policy_support::conjuncts,
-        walk_support::walk,
     },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };

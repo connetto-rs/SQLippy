@@ -11,6 +11,7 @@ use sql_traits::{
     traits::{
         ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, Relation, TableLike, TriggerLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Ident, Insert, ObjectName, Query,
@@ -29,7 +30,7 @@ use crate::{
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         policy_support::conjuncts,
         trigger_support::{fires_on_insert, last_name, row_trigger, stored},
-        walk_support::{canonical, walk},
+        walk_support::canonical,
     },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };

@@ -2,12 +2,10 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::DatabaseLike;
+use sql_traits::{traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{Delete, Expr, Statement, Update, Value, Visitor};
 
-use crate::rules::{
-    policy_support::is_column_reference, volatility_support::runs_volatile, walk_support::walk,
-};
+use crate::rules::{policy_support::is_column_reference, volatility_support::runs_volatile};
 use crate::{
     engine::Engine,
     error::Interruption,

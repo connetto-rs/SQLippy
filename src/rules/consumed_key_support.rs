@@ -6,12 +6,13 @@ use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, TriggerRow},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
+    utils::walk::walk_mut,
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, FunctionArg,
     FunctionArgExpr, FunctionArguments, FunctionCalledOnNull, FunctionSecurity, Ident, InTarget,
     ObjectName, Query, ReferentialAction, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, TriggerEvent, TriggerPeriod, Update, VisitMut, VisitorMut,
+    TableWithJoins, TriggerEvent, TriggerPeriod, Update, VisitorMut,
 };
 use sqlparser_plpgsql::embedded::{Node, NodeKind};
 
@@ -375,7 +376,7 @@ fn with_arguments<DB: DatabaseLike>(
         exposed,
         columns,
     };
-    VisitMut::visit(&mut statement, &mut visitor)
+    walk_mut(&mut statement, &mut visitor)
         .is_continue()
         .then_some(statement)
 }
@@ -634,7 +635,7 @@ fn updated_condition(condition: &Expr) -> Option<Expr> {
     }
 
     let mut rewritten = condition.clone();
-    VisitMut::visit(&mut rewritten, &mut Columns)
+    walk_mut(&mut rewritten, &mut Columns)
         .is_continue()
         .then_some(rewritten)
 }
@@ -687,7 +688,7 @@ fn substituted(fact: &Expr, assignments: &[(String, Expr)]) -> Option<Expr> {
     }
 
     let mut replaced = fact.clone();
-    VisitMut::visit(&mut replaced, &mut Substitution { assignments })
+    walk_mut(&mut replaced, &mut Substitution { assignments })
         .is_continue()
         .then_some(replaced)
 }

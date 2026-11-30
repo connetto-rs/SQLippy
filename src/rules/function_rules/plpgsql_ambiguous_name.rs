@@ -10,6 +10,7 @@ use sql_traits::{
         VariableKind,
     },
     traits::{DatabaseLike, FunctionLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     ArgMode, ConflictTarget, Expr, Ident, ObjectNamePart, OnInsert, Query, SelectItem,
@@ -20,7 +21,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{function_rules::readable, walk_support::walk},
+    rules::function_rules::readable,
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 

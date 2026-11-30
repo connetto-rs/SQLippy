@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::DatabaseLike;
+use sql_traits::{traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, FunctionArguments, ObjectName, ObjectNamePart, Query,
     Statement, TableFactor, UnaryOperator, Value, Visitor,
@@ -15,7 +15,6 @@ use crate::{
     rules::{
         cte_support::WithScopes,
         script_support::{Untrusted, untrusted},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, ScriptRule},
 };

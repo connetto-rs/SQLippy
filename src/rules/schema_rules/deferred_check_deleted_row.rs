@@ -7,6 +7,7 @@ use sql_traits::{
     structs::{ConstraintDeferral, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, FunctionLike, Relation, TableLike, TriggerLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Query,
@@ -28,7 +29,6 @@ use crate::{
             evaluated, fires_on_insert, fires_on_update, new_field, row_trigger, stored,
             triggers_with_functions,
         },
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };

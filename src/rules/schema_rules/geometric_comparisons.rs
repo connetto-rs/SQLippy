@@ -7,6 +7,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{ExpressionContext, ExpressionScope, IdentifierCase, OperatorResolution},
     traits::{DatabaseLike, FunctionLike, OperatorLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, Statement, Visit, Visitor};
 
@@ -14,10 +15,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
-        walk_support::walk,
-    },
+    rules::typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 
