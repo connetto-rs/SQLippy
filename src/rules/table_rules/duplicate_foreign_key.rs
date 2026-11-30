@@ -24,11 +24,13 @@ use crate::{
 /// A narrower foreign key is implied when its column pairs are a strict
 /// subset of a wider key to the same table, the wider key checks every row
 /// the narrower one checks, and both act the same way on parent writes.
-/// The wider key checks every such row when its extra host columns are
-/// `NOT NULL` or it is `MATCH FULL`. Both keys must share their `ON DELETE`
-/// action among `NO ACTION`, `RESTRICT` and `CASCADE`, their `ON UPDATE`
-/// action among `NO ACTION` and `RESTRICT`, and their deferral, unless the
-/// wider key is not deferrable.
+/// The wider key checks every such row when it is `MATCH FULL` or its extra
+/// host columns cannot hold `NULL` while the narrower key's columns hold
+/// values, being `NOT NULL` or kept set by a check such as
+/// `CHECK ((account_id IS NULL) = (tenant_id IS NULL))`. Both keys must
+/// share their `ON DELETE` action among `NO ACTION`, `RESTRICT` and
+/// `CASCADE`, their `ON UPDATE` action among `NO ACTION` and `RESTRICT`, and
+/// their deferral, unless the wider key is not deferrable.
 ///
 /// # Example
 ///

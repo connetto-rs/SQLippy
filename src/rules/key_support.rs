@@ -675,8 +675,9 @@ pub(crate) fn holds_through_references<'db, DB: DatabaseLike>(
 
 /// Whether `wider` checks every row `narrower` holds against the same
 /// referenced columns: it is enforced, its column pairs contain those of
-/// `narrower`, and `MATCH SIMPLE` on a `NULL` extra column does not let a
-/// row escape it.
+/// `narrower`, and no extra column of `wider` may hold `NULL` while a column
+/// of `narrower` holds a value, since `MATCH SIMPLE` lets a row with a
+/// `NULL` extra column escape it.
 pub(crate) fn checks_every_row_of<DB: DatabaseLike>(
     database: &DB,
     wider: &DB::ForeignKey,
@@ -693,12 +694,19 @@ pub(crate) fn checks_every_row_of<DB: DatabaseLike>(
     if wider.match_full(database) {
         return Ok(true);
     }
+    let narrower_hosts: Vec<&DB::Column> = narrower_pairs.iter().map(|(host, _)| *host).collect();
     for (host_column, _) in &wider_pairs {
-        if !narrower_pairs
-            .iter()
-            .any(|(narrower_host, _)| narrower_host == host_column)
-            && may_hold_null(database, host_column)?
-        {
+        if narrower_hosts.contains(host_column) {
+            continue;
+        }
+        let mut set_beside = false;
+        for narrower_host in &narrower_hosts {
+            if !may_hold_null_beside(database, host_column, narrower_host)? {
+                set_beside = true;
+                break;
+            }
+        }
+        if !set_beside {
             return Ok(false);
         }
     }
