@@ -74,6 +74,7 @@ mod json_text_columns;
 mod key_equality;
 mod keys_and_indexes;
 mod leakproof_functions;
+mod linear_array_memberships;
 mod lint_candidates;
 mod lint_levels;
 mod mixed_interval_units;

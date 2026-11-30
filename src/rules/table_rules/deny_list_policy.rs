@@ -10,7 +10,7 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{Command, applied, held_by_name, is_tautology, policy_roles, unnested},
+    rules::policy_support::{Command, applied, is_tautology, policy_callers, reaches, unnested},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -37,19 +37,6 @@ fn is_deny_list(expression: &Expr) -> bool {
                 }
         ),
         _ => false,
-    }
-}
-
-/// Whether a policy reaches a caller acting as `role`, or as a role no policy
-/// names when `role` is `None`.
-fn reaches<DB: DatabaseLike>(database: &DB, policy: &DB::Policy, role: Option<&str>) -> bool {
-    match (policy_roles(database, policy), role) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(names), Some(role)) => {
-            let held = held_by_name(database, role);
-            names.iter().any(|name| held.contains(name))
-        }
     }
 }
 
@@ -170,14 +157,7 @@ impl<DB: DatabaseLike> TableRule for DenyListPolicy<DB> {
         let (permissive, restrictive): (Vec<&DB::Policy>, Vec<&DB::Policy>) = table
             .policies(database)?
             .partition(|policy| policy.policy_type() == CreatePolicyType::Permissive);
-        let mut roles: Vec<Option<String>> = permissive
-            .iter()
-            .chain(&restrictive)
-            .filter_map(|policy| policy_roles(database, policy))
-            .flatten()
-            .map(Some)
-            .collect();
-        roles.push(None);
+        let roles = policy_callers(database, permissive.iter().chain(&restrictive).copied());
         for deny in restrictive {
             let mut sites: Vec<PolicySite<DB>> = Vec::new();
             for command in Command::ALL {

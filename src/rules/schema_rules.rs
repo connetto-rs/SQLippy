@@ -29,6 +29,7 @@ pub use geometric_comparisons::{FuzzyGeometricEquality, GeometricMeasureComparis
 mod implicit_conversion;
 mod implicit_precedence;
 mod inner_join_nullable_foreign_key;
+mod linear_array_membership;
 mod mixed_interval_unit_comparison;
 mod nil_uuid_sentinel;
 mod not_in_null_list;
@@ -58,6 +59,7 @@ pub use float_equality::FloatEquality;
 pub use implicit_conversion::ImplicitConversion;
 pub use implicit_precedence::ImplicitPrecedence;
 pub use inner_join_nullable_foreign_key::InnerJoinNullableForeignKey;
+pub use linear_array_membership::LinearArrayMembership;
 pub use mixed_interval_unit_comparison::MixedIntervalUnitComparison;
 pub use nil_uuid_sentinel::NilUuidSentinel;
 pub use not_in_null_list::NotInNullList;

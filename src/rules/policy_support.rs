@@ -172,6 +172,39 @@ pub(crate) fn held_by_name<DB: DatabaseLike>(database: &DB, role: &str) -> BTree
     )
 }
 
+/// Whether a policy reaches a caller acting as `role`, or as a role no policy
+/// names when `role` is `None`.
+pub(crate) fn reaches<DB: DatabaseLike>(
+    database: &DB,
+    policy: &DB::Policy,
+    role: Option<&str>,
+) -> bool {
+    match (policy_roles(database, policy), role) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(names), Some(role)) => {
+            let held = held_by_name(database, role);
+            names.iter().any(|name| held.contains(name))
+        }
+    }
+}
+
+/// The callers worth telling `policies` apart for: each role one of them
+/// names, then `None` for a caller acting as a role none of them names.
+pub(crate) fn policy_callers<'p, DB: DatabaseLike + 'p>(
+    database: &DB,
+    policies: impl IntoIterator<Item = &'p DB::Policy>,
+) -> Vec<Option<String>> {
+    let mut callers: Vec<Option<String>> = policies
+        .into_iter()
+        .filter_map(|policy| policy_roles(database, policy))
+        .flatten()
+        .map(Some)
+        .collect();
+    callers.push(None);
+    callers
+}
+
 /// The roles each anonymous caller holds: one set per declared anonymous
 /// role, with the roles it inherits, and an empty set for a caller holding
 /// only `PUBLIC`.
