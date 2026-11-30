@@ -170,13 +170,22 @@ pub(crate) fn selected(select: &Select, position: usize) -> Option<&Expr> {
 }
 
 /// The projection item of `select` an output ordinal such as the `1` of
-/// `GROUP BY 1` or `ORDER BY (1)` names on `engine`. A cast makes the item a
-/// constant, as in `GROUP BY 1::INT`, and so does a sign on PostgreSQL, as
-/// in `GROUP BY +1`, which SQLite reads as column 1.
+/// `GROUP BY 1` or `ORDER BY (1)` names on `engine`. Minus signs fold into
+/// the number on both engines, so `GROUP BY -(-1)` names column 1. A cast
+/// makes the item a constant, as in `GROUP BY 1::INT`, and so does a plus
+/// sign on PostgreSQL, as in `GROUP BY +1`, which SQLite reads as column 1.
 pub(crate) fn ordinal<'s>(select: &'s Select, mut item: &Expr, engine: Engine) -> Option<&'s Expr> {
+    let mut negative = false;
     loop {
         match item {
             Expr::Nested(inner) => item = inner,
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => {
+                negative = !negative;
+                item = expr;
+            }
             Expr::UnaryOp {
                 op: UnaryOperator::Plus,
                 expr,
@@ -184,7 +193,7 @@ pub(crate) fn ordinal<'s>(select: &'s Select, mut item: &Expr, engine: Engine) -
             _ => break,
         }
     }
-    let Expr::Value(literal) = item else {
+    let (false, Expr::Value(literal)) = (negative, item) else {
         return None;
     };
     let Value::Number(digits, _) = &literal.value else {

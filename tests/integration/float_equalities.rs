@@ -161,6 +161,10 @@ fn clauses_over_computed_values_are_suspicious() {
             "`GROUP BY 1`, which groups rows by exact equality of the computed floating-point value `d * 3`",
         ),
         (
+            "SELECT d * 3 AS t, count(*) FROM m GROUP BY -(-1)",
+            "`GROUP BY -(-1)`, which groups rows by exact equality of the computed floating-point value `d * 3`",
+        ),
+        (
             "SELECT d * 3 AS t, count(*) FROM m GROUP BY t",
             "`GROUP BY t`, which groups rows by exact equality of the computed floating-point value `t`",
         ),
@@ -471,10 +475,6 @@ fn sqlite_equalities_are_split_by_computed_values() {
             "`GROUP BY d / 3`, which groups rows by exact equality of the computed floating-point value `d / 3`",
         ),
         (
-            "SELECT d / 3, count(*) FROM m GROUP BY +1",
-            "`GROUP BY +1`, which groups rows by exact equality of the computed floating-point value `d / 3`",
-        ),
-        (
             "SELECT avg(d) = 0.7 FROM m",
             "`avg(d) = 0.7`, which compares the computed floating-point value `avg(d)` by exact equality",
         ),
@@ -536,8 +536,6 @@ fn sqlite_equalities_are_split_by_computed_values() {
         "SELECT id FROM m WHERE d * 3 < 0.3",
         "SELECT id FROM m WHERE i = 3",
         "SELECT 1 FROM m JOIN m AS o USING (i)",
-        "SELECT d / 3, count(*) FROM m GROUP BY CAST(1 AS INTEGER)",
-        "SELECT d / 3, count(*) FROM m GROUP BY 'a'",
     ] {
         assert_eq!(
             sqlite_messages(&computed(), sql),
@@ -546,6 +544,28 @@ fn sqlite_equalities_are_split_by_computed_values() {
         );
         assert_eq!(
             sqlite_messages(&stored(), sql),
+            Vec::<String>::new(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn sqlite_output_ordinals_follow_its_reading_of_signs() {
+    for position in ["+1", "-(-1)"] {
+        let sql = format!("SELECT d / 3, count(*) FROM m GROUP BY {position}");
+        assert_eq!(
+            sqlite_messages(&computed(), &sql),
+            [format!(
+                "View 'v' uses `GROUP BY {position}`, which groups rows by exact equality of the computed floating-point value `d / 3`, {COMPUTED}."
+            )],
+            "{sql}"
+        );
+    }
+    for constant in ["CAST(1 AS INTEGER)", "'a'"] {
+        let sql = format!("SELECT d / 3, count(*) FROM m GROUP BY {constant}");
+        assert_eq!(
+            sqlite_messages(&computed(), &sql),
             Vec::<String>::new(),
             "{sql}"
         );

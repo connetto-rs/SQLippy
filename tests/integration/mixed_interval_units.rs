@@ -294,6 +294,10 @@ fn values_of_one_expression_spanning_classes_are_reported_where_they_meet() {
             "SELECT months + stay AS total FROM m ORDER BY (1)",
             "months + stay",
         ),
+        (
+            "SELECT months + stay AS total FROM m ORDER BY -(-1)",
+            "months + stay",
+        ),
         ("SELECT id FROM m ORDER BY months + stay", "months + stay"),
         (
             "SELECT months + stay AS total FROM m ORDER BY 1",
