@@ -449,3 +449,80 @@ fn views_function_bodies_and_statements_are_judged_by_their_where() {
         assert_eq!(statement_findings(sql), [], "{sql}");
     }
 }
+
+#[test]
+fn a_statement_test_is_judged_by_what_its_own_select_resolves() {
+    let scan = |test: &str, rewrite: &str| {
+        (
+            format!("The statement tests `{test}`, {SCAN}."),
+            format!("Write the test as `{rewrite}`, {HASHED}."),
+        )
+    };
+    let shared = "id = ANY(ARRAY(SELECT shared_items()))";
+    for sql in [
+        "SELECT id FROM items WHERE id = ANY (ARRAY(SELECT shared_items()))
+           OR owner_id = (SELECT max(grantee) FROM grants WHERE team IN (SELECT owner_id FROM items))
+           OR owner_id IN ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002')
+           OR ((owner_id = '00000000-0000-0000-0000-000000000003' OR owner_id IS NULL) AND id IS NOT NULL)",
+        "SELECT id FROM items WHERE note = ANY (string_to_array('a,b', ','))",
+        "SELECT s.id FROM (SELECT id FROM items) s WHERE s.id = ANY (ARRAY(SELECT shared_items()))",
+    ] {
+        assert_eq!(statement_findings(sql), [], "{sql}");
+    }
+    assert_eq!(
+        statement_findings(
+            "SELECT id FROM items WHERE id = ANY (ARRAY(SELECT shared_items()))
+               OR owner_id = (SELECT g.grantee FROM grants g WHERE g.item_id = items.id LIMIT 1)"
+        ),
+        [scan(shared, "id IN (SELECT * FROM shared_items())")],
+    );
+    assert_eq!(
+        statement_findings(
+            "SELECT s.k FROM (SELECT id::text AS k FROM items) s WHERE s.k = ANY (ARRAY(SELECT shared_notes()))"
+        ),
+        [scan(
+            "s.k = ANY(ARRAY(SELECT shared_notes()))",
+            "s.k IN (SELECT * FROM shared_notes())",
+        )],
+    );
+    assert_eq!(
+        statement_findings(
+            "SELECT i.id FROM items i JOIN grants g ON g.item_id = i.id
+               WHERE (i.note || g.grantee::text) = ANY (ARRAY(SELECT shared_notes()))"
+        ),
+        [scan(
+            "(i.note || g.grantee::TEXT) = ANY(ARRAY(SELECT shared_notes()))",
+            "(i.note || g.grantee::TEXT) IN (SELECT * FROM shared_notes())",
+        )],
+    );
+    assert_eq!(
+        schema_findings(
+            "CREATE FUNCTION h(who UUID) RETURNS SETOF UUID LANGUAGE sql STABLE
+               AS $$ SELECT id FROM items WHERE id = ANY (ARRAY(SELECT shared_items())) OR owner_id = who $$;"
+        ),
+        [],
+    );
+}
+
+#[test]
+fn an_ambiguous_column_is_a_lookup_error() {
+    for sql in [
+        "SELECT 1 FROM items, items AS other WHERE owner_id = ANY (ARRAY(SELECT teammates()))",
+        "SELECT 1 FROM items, items AS other WHERE items.id = ANY (ARRAY(SELECT shared_items()))
+           OR items.owner_id = (SELECT g.grantee FROM grants g WHERE g.item_id = id LIMIT 1)",
+    ] {
+        let diagnostics = constrainer().statement_diagnostics(&parse(SCHEMA), &statement(sql));
+        assert!(
+            matches!(diagnostics.as_slice(), [Error::Lookup(_)]),
+            "{sql}: {diagnostics:?}"
+        );
+    }
+    let diagnostics = constrainer().diagnostics(&parse(&format!(
+        "{SCHEMA} CREATE POLICY p ON items FOR SELECT USING (EXISTS (
+           SELECT 1 FROM grants, grants AS other WHERE grantee = ANY (ARRAY(SELECT teammates()))));"
+    )));
+    assert!(
+        matches!(diagnostics.as_slice(), [Error::Lookup(_)]),
+        "{diagnostics:?}"
+    );
+}
