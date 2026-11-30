@@ -240,6 +240,52 @@ fn permissive_policies_combine_only_for_the_roles_and_commands_they_share() {
 }
 
 #[test]
+fn a_condition_every_arm_holds_is_judged_outside_the_or() {
+    for policies in [
+        "CREATE POLICY p ON items FOR SELECT
+           USING ((id = ANY (ARRAY(SELECT shared_items())) AND note = 'x')
+             OR (note = 'y' AND (id = ANY (ARRAY(SELECT shared_items())))));",
+        "CREATE POLICY p ON items FOR SELECT TO reader
+           USING (id = ANY (ARRAY(SELECT shared_items())) AND note = 'x');
+         CREATE POLICY q ON items FOR SELECT TO reader
+           USING (id = ANY (ARRAY(SELECT shared_items())) AND note = 'y');",
+    ] {
+        assert_eq!(schema_findings(policies), [], "{policies}");
+    }
+    assert_eq!(
+        schema_findings(
+            "CREATE POLICY p ON items FOR SELECT
+               USING ((note = ANY (ARRAY(SELECT shared_notes())) AND id = ANY (ARRAY(SELECT shared_items())))
+                 OR (note = ANY (ARRAY(SELECT shared_notes())) AND owner_id IS NULL));"
+        ),
+        [policy_finding(
+            "p",
+            "note = ANY(ARRAY(SELECT shared_notes()))",
+            "USING",
+            "note IN (SELECT * FROM shared_notes())",
+        )],
+    );
+}
+
+#[test]
+fn an_own_condition_no_index_serves_exposes_the_test_beside_a_served_policy() {
+    assert_eq!(
+        schema_findings(
+            "CREATE POLICY p ON items FOR SELECT TO reader
+               USING (note = 'x' AND id = ANY (ARRAY(SELECT shared_items())));
+             CREATE POLICY q ON items FOR SELECT TO reader
+               USING (owner_id = (SELECT current_setting('app.owner')::uuid));"
+        ),
+        [policy_finding(
+            "p",
+            "id = ANY(ARRAY(SELECT shared_items()))",
+            "USING",
+            "id IN (SELECT * FROM shared_items())",
+        )],
+    );
+}
+
+#[test]
 fn a_using_clause_reused_as_the_new_row_check_is_reported() {
     let reused = |policy: &str| {
         (

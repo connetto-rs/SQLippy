@@ -4,9 +4,7 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{
-        ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase, PolicyExpression,
-    },
+    structs::{ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase},
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike,
     },
@@ -24,8 +22,8 @@ use crate::{
         expression_site_support::body_statements,
         index_support::{Side, comparison_sides, expression_indexed, indexed},
         policy_support::{
-            Command, disjuncts, is_column_reference, policy_callers, reaches, reads_row, unnested,
-            walked_clauses,
+            Command, conjuncts, disjuncts, is_column_reference, policy_callers, reaches, reads_row,
+            unnested, walked_clauses,
         },
         set_call_support::{SetCall, bare_select, item_expression},
         statement_support::{OwnLevel, check_query_selects, check_scoped_selects},
@@ -307,6 +305,15 @@ struct Finding {
     rewrite: String,
 }
 
+/// One array test, with whether an index serves it.
+struct Tested {
+    finding: Finding,
+    /// The address of the test's node, which tells the tests of one filter
+    /// apart when PostgreSQL plans the filter in several disjunctions.
+    site: usize,
+    served: bool,
+}
+
 /// The `IN` form of the test of `member` against `ARRAY(subquery)`, the
 /// subquery written as `SELECT * FROM call` when it only lists a
 /// set-returning call.
@@ -338,14 +345,14 @@ struct Tests<'r, DB: DatabaseLike> {
     indexable: bool,
     depth: usize,
     /// Each test, with whether an index serves it.
-    found: Vec<(Finding, bool)>,
+    found: Vec<Tested>,
 }
 
 impl<DB: DatabaseLike> Tests<'_, DB> {
     /// The finding `expression` makes when it is a test of a value read from
     /// the rows against an `ARRAY` of a subquery PostgreSQL runs once, of a
     /// type PostgreSQL hashes.
-    fn test(&self, expression: &Expr) -> Result<Option<(Finding, bool)>, LookupError> {
+    fn test(&self, expression: &Expr) -> Result<Option<Tested>, LookupError> {
         let Expr::AnyOp {
             left: member,
             compare_op: BinaryOperator::Eq,
@@ -372,13 +379,14 @@ impl<DB: DatabaseLike> Tests<'_, DB> {
         let served = self.indexable
             && std::ptr::eq(expression, self.operand)
             && indexed_side(self.rows, member)?;
-        Ok(Some((
-            Finding {
+        Ok(Some(Tested {
+            finding: Finding {
                 test: expression.to_string(),
                 rewrite: rewrite(database, member, subquery)?,
             },
+            site: std::ptr::from_ref(expression).addr(),
             served,
-        )))
+        }))
     }
 
     /// Whether `member` is a column of a type whose equality PostgreSQL
@@ -425,13 +433,13 @@ impl<DB: DatabaseLike> Visitor for Tests<'_, DB> {
 /// Each array test of `filter` outside its subqueries, with whether an index
 /// serves it. A test is served when `indexable` says the filter stands where
 /// an index condition can, an index leads with the tested value, and the
-/// test is reached through `AND` operands and through `OR` arms whose every
-/// condition an index serves.
+/// test is reached through `AND` operands and through `OR` arms as
+/// [`disjunction_tests`] reads them.
 fn tests<DB: DatabaseLike>(
     rows: &dyn Rows<DB>,
     filter: &Expr,
     indexable: bool,
-    found: &mut Vec<(Finding, bool)>,
+    found: &mut Vec<Tested>,
 ) -> Result<(), LookupError> {
     match unnested(filter) {
         Expr::BinaryOp {
@@ -446,15 +454,11 @@ fn tests<DB: DatabaseLike>(
             op: BinaryOperator::Or,
             ..
         } => {
-            let arms = disjuncts(disjunction);
-            let mut served = indexable;
-            for arm in &arms {
-                served = served && servable(rows, arm)?;
-            }
-            for arm in arms {
-                tests(rows, arm, served, found)?;
-            }
-            Ok(())
+            let arms: Vec<Arm<'_>> = disjuncts(disjunction)
+                .into_iter()
+                .map(|arm| Arm::new(arm, true))
+                .collect();
+            disjunction_tests(rows, &arms, indexable, found)
         }
         operand => {
             let mut visitor = Tests {
@@ -471,6 +475,74 @@ fn tests<DB: DatabaseLike>(
             Ok(())
         }
     }
+}
+
+/// Whether two conditions are the same expression, parentheses aside.
+fn same(left: &Expr, right: &Expr) -> bool {
+    unnested(left) == unnested(right)
+}
+
+/// One operand of an `OR`, split into its `AND` chain.
+struct Arm<'e> {
+    conditions: Vec<&'e Expr>,
+    /// Whether the array tests of this arm are wanted.
+    own: bool,
+}
+
+impl<'e> Arm<'e> {
+    fn new(arm: &'e Expr, own: bool) -> Self {
+        Self {
+            conditions: conjuncts(arm),
+            own,
+        }
+    }
+}
+
+/// The array tests of the `own` arms of one `OR`. PostgreSQL first moves a
+/// condition every arm holds out of the `OR` into the enclosing `AND` chain,
+/// and drops the `OR` when an arm holds nothing else, as
+/// `process_duplicate_ors` in `prepqual.c` does. A `BitmapOr` serves what
+/// remains only when an index serves every condition of every arm, and
+/// otherwise leaves the whole `OR` in the scan filter.
+fn disjunction_tests<DB: DatabaseLike>(
+    rows: &dyn Rows<DB>,
+    arms: &[Arm<'_>],
+    indexable: bool,
+    found: &mut Vec<Tested>,
+) -> Result<(), LookupError> {
+    let common = |condition: &Expr| {
+        arms.iter()
+            .all(|arm| arm.conditions.iter().any(|other| same(other, condition)))
+    };
+    if let Some(own) = arms.iter().find(|arm| arm.own) {
+        for condition in &own.conditions {
+            if common(condition) {
+                tests(rows, condition, indexable, found)?;
+            }
+        }
+    }
+    let remaining: Vec<Vec<&Expr>> = arms
+        .iter()
+        .map(|arm| {
+            let conditions = arm.conditions.iter().copied();
+            conditions.filter(|condition| !common(condition)).collect()
+        })
+        .collect();
+    if remaining.iter().any(Vec::is_empty) {
+        return Ok(());
+    }
+    let mut served = indexable;
+    for condition in remaining.iter().flatten() {
+        served = served && servable(rows, condition)?;
+    }
+    for (arm, conditions) in arms.iter().zip(&remaining) {
+        if arm.own {
+            for condition in conditions {
+                tests(rows, condition, served, found)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The array tests no index serves in the `WHERE` of `select` and in the
@@ -499,7 +571,7 @@ fn select_findings<DB: DatabaseLike>(
     found.extend(
         tested
             .into_iter()
-            .filter_map(|(finding, served)| (!served).then_some(finding)),
+            .filter_map(|tested| (!tested.served).then_some(tested.finding)),
     );
     Ok(())
 }
@@ -585,51 +657,55 @@ enum PolicyCost {
     ReusedCheck,
 }
 
-/// Whether, for some command `policy` filters rows for and some caller it
-/// reaches, another permissive policy PostgreSQL combines with it by `OR`
-/// filters by a `USING` clause no index serves.
-fn shares_an_unservable_arm<DB: DatabaseLike>(
-    row: &PolicyRow<'_, DB>,
-    policies: &[&DB::Policy],
+/// The other permissive policies PostgreSQL combines with `policy` by `OR`,
+/// one list for each command `policy` filters rows for and each caller it
+/// reaches, without repeats. A restrictive policy is combined by `AND`.
+fn disjunctions<'p, DB: DatabaseLike>(
+    database: &DB,
+    policies: &[&'p DB::Policy],
     policy: &DB::Policy,
     callers: &[Option<String>],
-) -> Result<bool, LookupError> {
-    if policy.policy_type() != CreatePolicyType::Permissive {
-        return Ok(false);
-    }
-    let database = row.database;
-    for command in [Command::Select, Command::Update, Command::Delete] {
-        if !command.covered_by(policy.command()) {
-            continue;
-        }
-        for caller in callers {
-            if !reaches(database, policy, caller.as_deref()) {
+) -> Vec<Vec<&'p DB::Policy>> {
+    let mut combined: Vec<Vec<&DB::Policy>> = Vec::new();
+    if policy.policy_type() == CreatePolicyType::Permissive {
+        for command in [Command::Select, Command::Update, Command::Delete] {
+            if !command.covered_by(policy.command()) {
                 continue;
             }
-            for other in policies {
-                if std::ptr::eq(*other, policy)
-                    || other.policy_type() != CreatePolicyType::Permissive
-                    || !command.covered_by(other.command())
-                    || !reaches(database, *other, caller.as_deref())
-                {
+            for caller in callers {
+                if !reaches(database, policy, caller.as_deref()) {
                     continue;
                 }
-                if let Some(using) = other
-                    .using_clause(database)?
-                    .as_ref()
-                    .map(PolicyExpression::expression)
-                    && !servable(row, using)?
-                {
-                    return Ok(true);
+                let others: Vec<&DB::Policy> = policies
+                    .iter()
+                    .copied()
+                    .filter(|other| {
+                        !std::ptr::eq(*other, policy)
+                            && other.policy_type() == CreatePolicyType::Permissive
+                            && command.covered_by(other.command())
+                            && reaches(database, *other, caller.as_deref())
+                    })
+                    .collect();
+                let repeat = combined.iter().any(|seen| {
+                    seen.len() == others.len()
+                        && seen.iter().zip(&others).all(|(a, b)| std::ptr::eq(*a, *b))
+                });
+                if !repeat {
+                    combined.push(others);
                 }
             }
         }
     }
-    Ok(false)
+    if combined.is_empty() {
+        combined.push(Vec::new());
+    }
+    combined
 }
 
 /// Each array test of a policy clause outside its subqueries the rule
-/// reports, with why.
+/// reports, with why. A `USING` test is served when an index serves it in
+/// every `OR` PostgreSQL forms with the `USING` clauses of the permissive
+/// policies it combines `policy` with.
 fn policy_findings<DB: DatabaseLike>(
     row: &PolicyRow<'_, DB>,
     policies: &[&DB::Policy],
@@ -639,28 +715,48 @@ fn policy_findings<DB: DatabaseLike>(
     callers: &[Option<String>],
 ) -> Result<Vec<(Finding, PolicyCost)>, LookupError> {
     let database = row.database;
-    let filters = matches!(clause, PolicyClause::Using);
     let mut tested = Vec::new();
-    tests(row, expression, filters, &mut tested)?;
-    if !filters {
+    if !matches!(clause, PolicyClause::Using) {
+        tests(row, expression, false, &mut tested)?;
         return Ok(tested
             .into_iter()
-            .map(|(finding, _)| (finding, PolicyCost::Check))
+            .map(|tested| (tested.finding, PolicyCost::Check))
             .collect());
     }
-    let exposed = shares_an_unservable_arm(row, policies, policy, callers)?;
+    for others in disjunctions(database, policies, policy, callers) {
+        let mut clauses = Vec::new();
+        for other in others {
+            clauses.extend(other.using_clause(database)?);
+        }
+        let own = disjuncts(expression)
+            .into_iter()
+            .map(|arm| Arm::new(arm, true));
+        let combined = clauses
+            .iter()
+            .flat_map(|clause| disjuncts(clause.expression()))
+            .map(|arm| Arm::new(arm, false));
+        let arms: Vec<Arm<'_>> = own.chain(combined).collect();
+        disjunction_tests(row, &arms, true, &mut tested)?;
+    }
+    let mut merged: Vec<Tested> = Vec::new();
+    for test in tested {
+        match merged.iter_mut().find(|seen| seen.site == test.site) {
+            Some(seen) => seen.served &= test.served,
+            None => merged.push(test),
+        }
+    }
     let reused = policy.check_clause(database)?.is_none()
         && matches!(
             policy.command(),
             CreatePolicyCommand::All | CreatePolicyCommand::Update
         );
-    Ok(tested
+    Ok(merged
         .into_iter()
-        .filter_map(|(finding, served)| {
-            if !served || exposed {
-                Some((finding, PolicyCost::Scan))
+        .filter_map(|tested| {
+            if tested.served {
+                reused.then_some((tested.finding, PolicyCost::ReusedCheck))
             } else {
-                reused.then_some((finding, PolicyCost::ReusedCheck))
+                Some((tested.finding, PolicyCost::Scan))
             }
         })
         .collect())
@@ -685,8 +781,10 @@ fn policy_findings<DB: DatabaseLike>(
 /// with, that an index without a predicate, a unique constraint or the
 /// primary key leads with, and the test stands in the top-level `AND` chain
 /// of a filter or in an `OR` there whose arms an index serves whole, every
-/// condition of every arm. The permissive policies PostgreSQL combines by
-/// `OR` for one command and one calling role count as such arms. A
+/// condition of every arm. A condition every arm of an `OR` holds counts as
+/// one of the enclosing `AND` chain, since PostgreSQL factors it out before
+/// planning. The permissive policies PostgreSQL combines by `OR` for one
+/// command and one calling role count as such arms. A
 /// `WITH CHECK` clause tests each new row as an expression and is never
 /// served, and neither is a `USING` clause PostgreSQL reuses as the check of
 /// new rows for want of a `WITH CHECK`, which a `WITH CHECK` in the `IN`
