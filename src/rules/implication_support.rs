@@ -1567,12 +1567,12 @@ fn value_members(value: &Expr) -> Option<Cow<'_, Expr>> {
 }
 
 /// The expression yielding the rows of `query`, when the query projects it
-/// alone, selects every column of one call or one column of one call, and
-/// filters and limits nothing.
+/// alone, selects every column of one call, one column of one call or a row
+/// of several, and filters and limits nothing.
 pub(crate) fn query_members(query: &Query) -> Option<Cow<'_, Expr>> {
     match query.body.as_ref() {
         SetExpr::Select(select) if query.with.is_none() && limits_nothing(query) => {
-            select_members(select)
+            select_members(select).or_else(|| projected_row(select).map(Cow::Owned))
         }
         _ => None,
     }
@@ -1653,11 +1653,36 @@ fn sole_call(select: &Select) -> Option<Expr> {
 /// it reads that call alone under an alias renaming no column and names the
 /// column through the alias, so it yields every value of the column.
 fn sole_column(select: &Select) -> Option<Expr> {
-    let (call, alias, column) = aliased_column(select)?;
+    let (call, alias, columns) = aliased_columns(select)?;
+    let [column] = columns.as_slice() else {
+        return None;
+    };
     alias
         .columns
         .is_empty()
-        .then(|| column_of(Expr::Function(call), &column))
+        .then(|| column_of(Expr::Function(call), column))
+}
+
+/// The row of the columns of one call `select` projects, written
+/// `((call).column, ...)`, when it projects several, reads that call alone
+/// under an alias renaming no column, names each column through the alias
+/// and filters nothing. It yields those columns of every row of the call,
+/// the values of one row together.
+pub(crate) fn projected_row(select: &Select) -> Option<Expr> {
+    if !filters_nothing(select) {
+        return None;
+    }
+    let (call, alias, columns) = aliased_columns(select)?;
+    if columns.len() < 2 || !alias.columns.is_empty() {
+        return None;
+    }
+    let call = Expr::Function(call);
+    Some(Expr::Tuple(
+        columns
+            .iter()
+            .map(|column| column_of(call.clone(), column))
+            .collect(),
+    ))
 }
 
 /// The call `select` reads alone under an alias naming one column, when it
@@ -1667,11 +1692,11 @@ pub(crate) fn renamed_column_call(select: &Select) -> Option<Function> {
     if !filters_nothing(select) {
         return None;
     }
-    let (call, alias, column) = aliased_column(select)?;
-    match alias.columns.as_slice() {
-        [renamed]
+    let (call, alias, columns) = aliased_columns(select)?;
+    match (alias.columns.as_slice(), columns.as_slice()) {
+        ([renamed], [column])
             if normalize_identifier(&renamed.name.value, renamed.name.quote_style.is_some())
-                == column =>
+                == *column =>
         {
             Some(call)
         }
@@ -1679,37 +1704,40 @@ pub(crate) fn renamed_column_call(select: &Select) -> Option<Function> {
     }
 }
 
-/// The call `select` reads alone, with its alias and the stored name of the
-/// column it projects alone through that alias. The call reads no column or
-/// parameter, which could stand for another row's value.
-fn aliased_column(select: &Select) -> Option<(Function, &TableAlias, String)> {
-    let [
-        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts))
+/// The call `select` reads alone, with its alias and the stored name of
+/// each column it projects through that alias, when it projects nothing
+/// else. The call reads no column or parameter, which could stand for
+/// another row's value.
+fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
+    let mut relations = Vec::with_capacity(select.projection.len());
+    let mut columns = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let (SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts))
         | SelectItem::ExprWithAlias {
             expr: Expr::CompoundIdentifier(parts),
             ..
-        },
-    ] = select.projection.as_slice()
-    else {
-        return None;
-    };
-    let [relation, column] = parts.as_slice() else {
-        return None;
-    };
+        }) = item
+        else {
+            return None;
+        };
+        let [relation, column] = parts.as_slice() else {
+            return None;
+        };
+        relations.push(relation);
+        columns
+            .push(normalize_identifier(&column.value, column.quote_style.is_some()).into_owned());
+    }
     let (call, Some(alias)) = sole_relation_call(select)? else {
         return None;
     };
-    if normalize_identifier(&alias.name.value, alias.name.quote_style.is_some())
-        != normalize_identifier(&relation.value, relation.quote_style.is_some())
-        || reads_column_or_parameter(&call)
+    let exposed = normalize_identifier(&alias.name.value, alias.name.quote_style.is_some());
+    if relations.iter().any(|relation| {
+        normalize_identifier(&relation.value, relation.quote_style.is_some()) != exposed
+    }) || reads_column_or_parameter(&call)
     {
         return None;
     }
-    Some((
-        call,
-        alias,
-        normalize_identifier(&column.value, column.quote_style.is_some()).into_owned(),
-    ))
+    Some((call, alias, columns))
 }
 
 /// The values the column stored as `column` takes among the rows `call`

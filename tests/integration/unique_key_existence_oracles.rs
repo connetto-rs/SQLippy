@@ -462,6 +462,89 @@ fn a_projected_helper_column_is_declared_within_a_set_as_a_field_of_the_call() {
     );
 }
 
+/// A `grants` table keyed by the namespace and id of a resource, whose rows
+/// `app` reads under `read` and inserts under `check`, beside helpers
+/// drawing the resources a caller may share from the rows of `owned()` and
+/// `delegated()`.
+fn namespaced_grants(read: &str, check: &str) -> String {
+    format!(
+        "CREATE TABLE resources (namespace_id INT, id INT, owner_id INT NOT NULL,
+           delegate_id INT, PRIMARY KEY (namespace_id, id));
+         CREATE FUNCTION owned() RETURNS TABLE (namespace_id INT, id INT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT resource.namespace_id, resource.id
+           FROM resources resource WHERE resource.owner_id = current_setting('app.user_id')::int $$;
+         CREATE FUNCTION delegated() RETURNS TABLE (namespace_id INT, id INT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT resource.namespace_id, resource.id
+           FROM resources resource WHERE resource.delegate_id = current_setting('app.user_id')::int $$;
+         CREATE FUNCTION sharable_grants()
+           RETURNS TABLE (resource_namespace_id INT, resource_id INT, role TEXT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$
+           SELECT resource.namespace_id, resource.id, allowed.role FROM owned() resource
+             CROSS JOIN unnest(ARRAY['reader', 'writer']) allowed(role)
+           UNION SELECT resource.namespace_id, resource.id, 'reader' FROM delegated() resource $$;
+         CREATE FUNCTION sharable_resources() RETURNS TABLE (namespace_id INT, id INT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$
+           SELECT resource.namespace_id, resource.id FROM owned() resource
+           UNION SELECT resource.namespace_id, resource.id FROM delegated() resource $$;
+         CREATE FUNCTION granted_resources() RETURNS TABLE (namespace_id INT, id INT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$
+           SELECT share.resource_namespace_id, share.resource_id FROM sharable_grants() share $$;
+         CREATE FUNCTION crossed_grants()
+           RETURNS TABLE (resource_namespace_id INT, resource_id INT, role TEXT)
+           LANGUAGE sql STABLE SECURITY DEFINER AS $$
+           SELECT namespace.namespace_id, resource.id, 'reader' FROM owned() namespace
+             CROSS JOIN owned() resource $$;
+         CREATE TABLE grants (resource_namespace_id INT, resource_id INT, grantee_id INT,
+           role TEXT, PRIMARY KEY (resource_namespace_id, resource_id, grantee_id));
+         ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY grants_read ON grants FOR SELECT TO app USING ({read});
+         CREATE POLICY grants_write ON grants FOR INSERT TO app WITH CHECK ({check});
+         GRANT SELECT, INSERT ON grants TO app;"
+    )
+}
+
+const SHARABLE_PAIR: &str =
+    "(resource_namespace_id, resource_id, role) IN (SELECT * FROM sharable_grants())";
+
+#[test]
+fn a_key_pair_drawn_from_one_row_the_read_policy_projects_is_clean() {
+    for read in [
+        "(resource_namespace_id, resource_id) IN (SELECT share.resource_namespace_id, share.resource_id FROM sharable_grants() share)",
+        "(resource_namespace_id, resource_id) IN (SELECT * FROM sharable_resources())",
+        "(resource_namespace_id, resource_id) IN (SELECT * FROM granted_resources())",
+    ] {
+        assert_eq!(
+            objects(&namespaced_grants(read, SHARABLE_PAIR)),
+            Vec::<String>::new(),
+            "{read}"
+        );
+    }
+}
+
+#[test]
+fn a_key_pair_the_read_policy_does_not_project_together_is_reported() {
+    let shared = "(resource_namespace_id, resource_id) IN (SELECT * FROM sharable_resources())";
+    let owned = "(resource_namespace_id, resource_id) IN (SELECT * FROM owned())";
+    for (read, check) in [
+        (shared, "true"),
+        (
+            "(resource_namespace_id, resource_id) IN (SELECT share.resource_id, share.resource_namespace_id FROM sharable_grants() share)",
+            SHARABLE_PAIR,
+        ),
+        (owned, SHARABLE_PAIR),
+        (
+            owned,
+            "(resource_namespace_id, resource_id, role) IN (SELECT * FROM crossed_grants())",
+        ),
+    ] {
+        assert_eq!(
+            objects(&namespaced_grants(read, check)),
+            vec!["grants.grants_pkey"],
+            "{read} / {check}"
+        );
+    }
+}
+
 #[test]
 fn a_key_drawn_from_the_seed_of_a_recursive_helper_it_is_read_through_is_clean() {
     let walked = "CREATE FUNCTION walked_resources() RETURNS SETOF INT LANGUAGE sql STABLE

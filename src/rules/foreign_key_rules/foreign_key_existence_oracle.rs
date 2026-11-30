@@ -84,12 +84,17 @@ use crate::{
 /// as the rule `exposed_definer_over_protected_table` reads it. A body
 /// selecting the one column of a call returning a set of one column, through
 /// an alias naming that column, as `SELECT g.id FROM f() g (id)`, selects
-/// the call.
+/// the call, and so does a body selecting every column of a call in order
+/// through an alias, as `SELECT g.namespace_id, g.id FROM f() g` when `f`
+/// returns those two columns.
 /// A check may draw the key from the rows of a set-returning `LANGUAGE sql`
 /// helper, as `IN (SELECT helper())`, `= ANY (ARRAY(SELECT helper()))` or
 /// `IN (SELECT ... FROM helper())`. Every arm of the helper's body must then
 /// draw the key column from a set the referenced policies admit, or draw the
-/// key from one row of the referenced table its filters make readable, or
+/// key columns a referenced policy tests together as a row value from one
+/// row of a call whose rows, cut to those columns, lie within the set the
+/// policy tests them against, or draw the key from one row of the
+/// referenced table its filters make readable, or
 /// draw the key column from a row of a table a referenced policy reads the
 /// key from, which the role reads and which meets that read's filters.
 /// Foreign keys carry the filters of the row an arm draws the key from onto

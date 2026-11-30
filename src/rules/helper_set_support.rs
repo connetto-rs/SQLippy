@@ -12,7 +12,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity,
-    ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
     TableAlias, TableFactor, TableFunctionArgs, Value, Visitor, WildcardAdditionalOptions,
     visit_expressions, visit_expressions_mut,
 };
@@ -22,7 +22,8 @@ use crate::{
     rules::{
         existence_oracle_support::{identifier, resolves_alike},
         implication_support::{
-            filters_nothing, limits_nothing, parameter_ordinal, renamed_column_call, select_members,
+            filters_nothing, limits_nothing, parameter_ordinal, projected_row, renamed_column_call,
+            select_members,
         },
         ladder_support::{Ladders, called, listed_arguments, positional_arguments},
         literal_support::literal,
@@ -120,30 +121,34 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     }
 
     /// [`Self::unfolded`] uncached. The one column of a call, written
-    /// `(call).column`, is the call. A call passing no argument to a helper
-    /// [`Self::helper_body`] reads is the set its body selects, when the body
-    /// selects one set expression that yields there what it yields to the
-    /// caller. A call passing arguments keeps its spelling, so that a ladder
-    /// still compares it with another call of its helper.
+    /// `(call).column`, is the call, and so is the row `((call).column, ...)`
+    /// of every column of a call in order. A call passing no argument to a
+    /// helper [`Self::helper_body`] reads is the set its body selects, when
+    /// the body selects one set expression that yields there what it yields
+    /// to the caller. A call passing arguments keeps its spelling, so that a
+    /// ladder still compares it with another call of its helper.
     fn read_unfolded(&self, set: &Expr) -> Result<Option<Expr>, LookupError> {
-        if let Expr::CompoundFieldAccess { root, access_chain } = set
-            && let (Expr::Nested(call), [AccessExpr::Dot(Expr::Identifier(column))]) =
-                (root.as_ref(), access_chain.as_slice())
-            && let Expr::Function(function_call) = call.as_ref()
+        let fields = match set {
+            Expr::Tuple(fields) => fields.as_slice(),
+            field => std::slice::from_ref(field),
+        };
+        if let Some((call, _)) = fields.first().and_then(call_field)
+            && let Expr::Function(function_call) = call
         {
+            let mut columns = Vec::with_capacity(fields.len());
+            for field in fields {
+                match call_field(field) {
+                    Some((root, column)) if root == call => columns.push(identifier(column)),
+                    _ => return Ok(None),
+                }
+            }
             let Some(function) = called(self.database, function_call)? else {
                 return Ok(None);
             };
-            let mut returned = function.returned_columns(self.database);
-            return Ok(match (returned.next(), returned.next()) {
-                (Some((name, _)), None)
-                    if normalize_identifier(name.name(), name.name_is_quoted())
-                        == identifier(column) =>
-                {
-                    Some(call.as_ref().clone())
-                }
-                _ => None,
+            let returned = function.returned_columns(self.database).map(|(name, _)| {
+                normalize_identifier(name.name(), name.name_is_quoted()).into_owned()
             });
+            return Ok(returned.eq(columns).then(|| call.clone()));
         }
         if !matches!(set, Expr::Function(call) if listed_arguments(call).is_some_and(|arguments| arguments.is_empty()))
         {
@@ -248,14 +253,17 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     }
 
     /// The expression yielding the rows of the arm `arm`, as
-    /// [`select_members`] reads a select, or the call a select projects the
-    /// one column of through an alias naming that column, when the call
-    /// yields one column.
+    /// [`select_members`] or [`projected_row`] reads a select, or the call a
+    /// select projects the one column of through an alias naming that
+    /// column, when the call yields one column.
     fn arm_members<'q>(&self, arm: &'q SetExpr) -> Result<Option<Cow<'q, Expr>>, LookupError> {
         match arm {
             SetExpr::Select(select) => {
                 if let Some(members) = select_members(select) {
                     return Ok(Some(members));
+                }
+                if let Some(row) = projected_row(select) {
+                    return Ok(Some(Cow::Owned(row)));
                 }
                 let Some(call) = renamed_column_call(select) else {
                     return Ok(None);
@@ -400,6 +408,18 @@ impl<DB: DatabaseLike> Visitor for Inadmissible<'_, '_, DB> {
         } else {
             ControlFlow::Continue(())
         }
+    }
+}
+
+/// The call and the column `field` names, written `(call).column`.
+fn call_field(field: &Expr) -> Option<(&Expr, &Ident)> {
+    if let Expr::CompoundFieldAccess { root, access_chain } = field
+        && let (Expr::Nested(call), [AccessExpr::Dot(Expr::Identifier(column))]) =
+            (root.as_ref(), access_chain.as_slice())
+    {
+        Some((call, column))
+    } else {
+        None
     }
 }
 
