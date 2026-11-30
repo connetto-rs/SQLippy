@@ -3,11 +3,14 @@
 
 use std::{borrow::Cow, convert::Infallible, iter, ops::ControlFlow};
 
-use sql_traits::{traits::FunctionLike, utils::identifier_resolution::normalize_identifier};
+use sql_traits::{
+    traits::FunctionLike, utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk_expressions_mut,
+};
 use sqlparser::{
     ast::{
         Expr, Ident, Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
-        TableFactor, TableWithJoins, UnaryOperator, VisitMut, visit_expressions_mut,
+        TableFactor, TableWithJoins, UnaryOperator, VisitMut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -434,7 +437,7 @@ fn record_fields<N: VisitMut>(
     fn named(name: &Ident) -> Cow<'_, str> {
         normalize_identifier(&name.value, name.quote_style.is_some())
     }
-    let flow = visit_expressions_mut(node, |expression| {
+    let flow = walk_expressions_mut(node, |expression| {
         match expression {
             Expr::Identifier(name) if named(name) == record => return ControlFlow::Break(()),
             Expr::CompoundIdentifier(parts)
@@ -566,7 +569,7 @@ fn union_all(left: Box<Query>, right: Box<Query>) -> Box<Query> {
 /// `node` with every name of a variable in `defaults` replaced by that
 /// variable's default.
 fn substitute<N: VisitMut>(node: &mut N, defaults: &[(String, Expr)]) {
-    let ControlFlow::Continue(()) = visit_expressions_mut(node, |expression| {
+    let ControlFlow::Continue(()) = walk_expressions_mut(node, |expression| {
         if let Expr::Identifier(name) = expression
             && let Some((_, default)) = defaults.iter().find(|(variable, _)| {
                 *variable == normalize_identifier(&name.value, name.quote_style.is_some())

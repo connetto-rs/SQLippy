@@ -8,13 +8,13 @@ use sql_traits::{
     structs::{ColumnDefinitionScope, ColumnScope, ConstraintDeferral, IdentifierCase, TargetName},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, TableIndexLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, OrderBy, OrderByKind, Query, Select,
     SelectItem, SelectItemQualifiedWildcardKind, TableFactor, Value, ValueWithSpan, Visit, Visitor,
 };
 
-use crate::rules::walk_support::walk;
 use crate::rules::{
     null_support::{may_hold_null, may_hold_null_beside},
     policy_support::conjuncts,

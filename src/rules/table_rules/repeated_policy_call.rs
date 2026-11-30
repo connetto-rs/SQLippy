@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, FunctionBehavior, Query, Visitor};
 
@@ -12,7 +13,7 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{policy_support::walked_clauses, walk_support::walk},
+    rules::policy_support::walked_clauses,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 

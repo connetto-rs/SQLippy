@@ -2,16 +2,13 @@
 
 use std::{convert::Infallible, fmt, ops::ControlFlow};
 
-use sql_traits::{errors::LookupError, traits::DatabaseLike};
+use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator, Visit, Visitor};
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        walk_support::walk,
-    },
+    rules::expression_site_support::{ExpressionFinder, check_schema, check_statement},
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 

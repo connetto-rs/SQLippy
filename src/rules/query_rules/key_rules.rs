@@ -8,6 +8,7 @@ use sql_traits::{
     structs::{ColumnDefinitionScope, ColumnScope, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Distinct, DuplicateTreatment, Expr, FunctionArguments, GroupByExpr, Join,
@@ -15,7 +16,6 @@ use sqlparser::ast::{
     SelectItemQualifiedWildcardKind, SetExpr, Statement, Visit, Visitor,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     engine::Engine,
     error::Interruption,

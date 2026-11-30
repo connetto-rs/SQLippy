@@ -2,14 +2,15 @@
 
 use std::{borrow::Cow, ops::ControlFlow};
 
-use sql_traits::{traits::DatabaseLike, utils::identifier_resolution::stored_ident_name};
+use sql_traits::{
+    traits::DatabaseLike, utils::identifier_resolution::stored_ident_name, utils::walk::walk,
+};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, DoUpdate, Insert, Merge, MergeAction, MergeInsertExpr,
     MergeUpdateExpr, MergeUpdateKind, ObjectName, OnConflict, OnConflictAction, OnInsert,
     Statement, Update, Visitor,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     engine::Engine,
     error::Interruption,

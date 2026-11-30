@@ -7,13 +7,13 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, FunctionLike, PolicyLike, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArguments, InTarget, JoinConstraint, JoinOperator,
     Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value, Visitor,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     deployment::Deployment,
     error::PolicyClause,

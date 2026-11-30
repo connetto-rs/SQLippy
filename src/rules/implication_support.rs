@@ -4,14 +4,17 @@
 use std::{borrow::Cow, convert::Infallible, iter, mem, ops::ControlFlow, ptr, slice};
 
 use sql_traits::{
-    errors::LookupError, structs::RowGate, utils::identifier_resolution::normalize_identifier,
+    errors::LookupError,
+    structs::RowGate,
+    utils::identifier_resolution::normalize_identifier,
+    utils::walk::{walk, walk_expressions, walk_expressions_mut, walk_mut},
 };
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, JoinConstraint,
     JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr,
-    TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, visit_expressions, visit_expressions_mut,
+    TableAlias, TableFactor, UnaryOperator, Value, Visit, Visitor, VisitorMut,
+    WildcardAdditionalOptions,
 };
 
 use crate::rules::{
@@ -19,7 +22,6 @@ use crate::rules::{
     ladder_support::{listed_arguments, plain},
     literal_support::{literal, string_value},
     policy_support::{conjuncts, disjuncts, is_column_reference, unnested, unwrapped},
-    walk_support::walk,
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -382,7 +384,7 @@ pub(crate) fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> E
             *operand = Expr::Value(value.clone());
         }
     };
-    let _ = visit_expressions_mut(&mut expression, |node| {
+    let _ = walk_expressions_mut(&mut expression, |node| {
         match node {
             Expr::BinaryOp {
                 left,
@@ -494,7 +496,7 @@ fn erroring_setting(expression: &Expr) -> Option<&Expr> {
 /// `expression` with every setting [`erroring_setting`] reads passed
 /// `missing_ok` as `true`, when it reads one.
 fn missing_ok(expression: &Expr) -> Option<Expr> {
-    visit_expressions(expression, |expression| {
+    walk_expressions(expression, |expression| {
         if erroring_setting(expression).is_some() {
             ControlFlow::Break(())
         } else {
@@ -504,7 +506,7 @@ fn missing_ok(expression: &Expr) -> Option<Expr> {
     .is_break()
     .then(|| {
         let mut written = expression.clone();
-        let _ = visit_expressions_mut(&mut written, |expression| {
+        let _ = walk_expressions_mut(&mut written, |expression| {
             if erroring_setting(expression).is_some()
                 && let Expr::Function(Function {
                     args: FunctionArguments::List(list),
@@ -574,7 +576,7 @@ pub(crate) fn left_to_prove(condition: &Expr, written: &[(&Expr, bool)]) -> Opti
 /// Whether `condition` is never true while a setting [`erroring_setting`]
 /// finds in it is `NULL`, since for each such setting [`rejected`] holds.
 fn rejects_unset(condition: &Expr) -> bool {
-    visit_expressions(condition, |expression| match erroring_setting(expression) {
+    walk_expressions(condition, |expression| match erroring_setting(expression) {
         Some(setting) if !rejected(condition, setting) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -681,7 +683,7 @@ pub(crate) fn is_column(expression: &Expr) -> bool {
 /// Whether `node` mentions a column, which in a policy can be one of the
 /// row's.
 fn references_column<V: Visit>(node: &V) -> bool {
-    visit_expressions(node, |expression| {
+    walk_expressions(node, |expression| {
         if is_column(expression) {
             ControlFlow::Break(())
         } else {
@@ -694,7 +696,7 @@ fn references_column<V: Visit>(node: &V) -> bool {
 /// Whether `node` mentions a column or reads an input parameter as `$n`,
 /// either of which may hold another value where it is read again.
 pub(crate) fn reads_column_or_parameter<V: Visit>(node: &V) -> bool {
-    visit_expressions(node, |expression| {
+    walk_expressions(node, |expression| {
         if is_column(expression) || parameter_ordinal(expression).is_some() {
             ControlFlow::Break(())
         } else {
@@ -767,7 +769,7 @@ pub(crate) fn renamed(
         return None;
     }
     let mut renamed = expression.clone();
-    let ControlFlow::Continue(()) = VisitMut::visit(
+    let ControlFlow::Continue(()) = walk_mut(
         &mut renamed,
         &mut Renamer {
             resolved: resolver.resolved.into_iter(),
@@ -1149,7 +1151,7 @@ const MAPS: usize = 256;
 /// [`clause_implies`] tells their references apart by name.
 fn flattened(renamed: &Expr) -> Expr {
     let mut flattened = renamed.clone();
-    let _ = visit_expressions_mut(&mut flattened, |expression| {
+    let _ = walk_expressions_mut(&mut flattened, |expression| {
         match expression {
             Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
                 *expression = Expr::Identifier(Ident::with_quote(
@@ -1355,7 +1357,7 @@ fn finds_within(
 /// through the alias it maps to.
 fn relabelled(conjunct: &Expr, images: &[(&str, &str)]) -> Expr {
     let mut relabelled = conjunct.clone();
-    let _ = visit_expressions_mut(&mut relabelled, |expression| {
+    let _ = walk_expressions_mut(&mut relabelled, |expression| {
         if let Expr::Identifier(reference) = expression
             && let Some((alias, column)) = reference.value.split_once(SEPARATOR)
             && let Some((_, image)) = images.iter().find(|(from, _)| *from == alias)
@@ -1485,7 +1487,7 @@ pub(crate) fn is_within<C: Columns>(
     wider: &Expr,
 ) -> Result<bool, LookupError> {
     let mut ordinals = Vec::new();
-    let _ = visit_expressions(narrower, |expression| {
+    let _ = walk_expressions(narrower, |expression| {
         if let Some(ordinal) = parameter_ordinal(expression)
             && !ordinals.contains(&ordinal)
         {
@@ -1513,7 +1515,7 @@ pub(crate) fn is_within<C: Columns>(
     let mut choice = vec![0; ordinals.len()];
     loop {
         let mut expanded = narrower.clone();
-        let _ = visit_expressions_mut(&mut expanded, |expression| {
+        let _ = walk_expressions_mut(&mut expanded, |expression| {
             if let Some(ordinal) = parameter_ordinal(expression)
                 && let Some(position) = ordinals.iter().position(|&seen| seen == ordinal)
                 && let Some(label) = values[position].labels.get(choice[position])

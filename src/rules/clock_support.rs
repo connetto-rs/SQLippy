@@ -2,6 +2,7 @@
 
 use std::ops::ControlFlow;
 
+use sql_traits::utils::walk::walk;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, Visitor};
 
 use crate::engine::Engine;
@@ -9,7 +10,6 @@ use crate::rules::function_reach_support::{calls_builtin, calls_catalog};
 use crate::rules::ladder_support::listed_arguments;
 use crate::rules::literal_support::text_literal;
 use crate::rules::policy_support::is_column_reference;
-use crate::rules::walk_support::walk;
 
 /// Whether the expression calls a built-in function reading the current
 /// time on `engine`.

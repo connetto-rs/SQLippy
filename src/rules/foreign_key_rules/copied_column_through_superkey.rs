@@ -9,8 +9,9 @@ use sql_traits::{
         CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, TableIndexLike,
         TableLike,
     },
+    utils::walk::walk_expressions_mut,
 };
-use sqlparser::ast::{Expr, Ident, ReferentialAction, visit_expressions_mut};
+use sqlparser::ast::{Expr, Ident, ReferentialAction};
 
 use crate::{
     error::Interruption,
@@ -124,7 +125,7 @@ fn renamed_to_host<DB: DatabaseLike>(
         }
     };
     let mut expression = expression.clone();
-    let _ = visit_expressions_mut(&mut expression, |node| {
+    let _ = walk_expressions_mut(&mut expression, |node| {
         match node {
             Expr::Identifier(ident) => rename(ident),
             Expr::CompoundIdentifier(parts) => parts.last_mut().into_iter().for_each(&rename),

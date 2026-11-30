@@ -11,6 +11,7 @@ use sql_traits::{
         CheckConstraintLike, ColumnLike, DataTypeLike, DatabaseLike, DomainLike, FunctionLike,
         PolicyLike, TableLike, UserDefinedTypeLike, ViewLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::{
     ast::{
@@ -21,7 +22,6 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{deployment::Deployment, error::PolicyClause, rules::grant_support::is_client_written};
 
 /// A type or temporal construct a type rule reports.

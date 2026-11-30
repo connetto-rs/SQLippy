@@ -2,12 +2,11 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::DatabaseLike;
+use sql_traits::{traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{
     Expr, LimitClause, Offset, OrderByKind, Query, Statement, Value, ValueWithSpan, Visitor,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     engine::Engine,
     error::Interruption,

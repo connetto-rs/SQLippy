@@ -8,6 +8,7 @@ use sql_traits::{
         CheckConstraintLike, ColumnLike, DatabaseLike, DomainLike, FunctionLike, IndexLike,
         PolicyLike, TableLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, Function, FunctionSecurity, Visitor};
 
@@ -15,7 +16,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{function_reach_support::reaches_function, walk_support::walk},
+    rules::function_reach_support::reaches_function,
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 

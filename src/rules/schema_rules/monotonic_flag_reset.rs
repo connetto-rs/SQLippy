@@ -8,6 +8,7 @@ use sql_traits::{
         ActingRole, ColumnDefinition, ColumnScope, IdentifierCase, PolicyExpression, TargetName,
     },
     traits::{ColumnLike, DataTypeLike, DatabaseLike, PolicyLike, TableLike, TriggerLike},
+    utils::walk::walk,
     utils::{identifier_resolution::normalize_identifier, scalar_family::ScalarFamily},
 };
 use sqlparser::ast::{
@@ -23,7 +24,6 @@ use crate::{
     rules::{
         expression_site_support::body_statements,
         policy_support::{Command, applies_to, conjuncts, held_by_name, is_column_reference},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };

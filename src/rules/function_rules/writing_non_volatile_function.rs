@@ -2,14 +2,17 @@
 
 use std::{borrow::Cow, ops::ControlFlow};
 
-use sql_traits::traits::{DatabaseLike, FunctionLike};
+use sql_traits::{
+    traits::{DatabaseLike, FunctionLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{FunctionBehavior, LockType, Query, SetExpr, Statement, Visitor};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{expression_site_support::body_statements, walk_support::walk},
+    rules::expression_site_support::body_statements,
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 

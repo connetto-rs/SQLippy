@@ -1,4 +1,11 @@
 doc-valid-idents = ["SQLippy", ".."]
 disallowed-methods = [
-    { path = "sqlparser::ast::Visit::visit", reason = "walk through rules::walk_support::walk, which compiles the traversal once per break type" },
+    { path = "sqlparser::ast::Visit::visit", reason = "walk through sql_traits::utils::walk::walk, which compiles the traversal once" },
+    { path = "sqlparser::ast::VisitMut::visit", reason = "walk through sql_traits::utils::walk::walk_mut, which compiles the traversal once" },
+    { path = "sqlparser::ast::visit_expressions", reason = "walk through sql_traits::utils::walk::walk_expressions, which compiles the traversal once" },
+    { path = "sqlparser::ast::visit_expressions_mut", reason = "walk through sql_traits::utils::walk::walk_expressions_mut, which compiles the traversal once" },
+    { path = "sqlparser::ast::visit_relations", reason = "walk through sql_traits::utils::walk::walk_relations, which compiles the traversal once" },
+    { path = "sqlparser::ast::visit_relations_mut", reason = "walks every relation with its own copy of the rewriting traversal" },
+    { path = "sqlparser::ast::visit_statements", reason = "walks every statement with its own copy of the traversal" },
+    { path = "sqlparser::ast::visit_statements_mut", reason = "walks every statement with its own copy of the rewriting traversal" },
 ]

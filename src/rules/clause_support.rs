@@ -3,17 +3,14 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::errors::LookupError;
+use sql_traits::{errors::LookupError, utils::walk::walk};
 use sqlparser::ast::{
     Expr, FromTable, JoinConstraint, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
     Statement, TableFactor, TableWithJoins, UnaryOperator, UpdateTableFromKind, Value, Visit,
     Visitor,
 };
 
-use crate::{
-    engine::Engine,
-    rules::{cte_support::join_constraint, walk_support::walk},
-};
+use crate::{engine::Engine, rules::cte_support::join_constraint};
 
 /// Where a query or statement reads an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

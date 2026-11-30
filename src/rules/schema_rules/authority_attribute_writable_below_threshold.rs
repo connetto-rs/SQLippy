@@ -6,6 +6,7 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase},
     traits::{ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, PolicyLike, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, CreatePolicyType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query,
@@ -23,7 +24,6 @@ use crate::{
         function_reach_support::policy_functions,
         grant_support::withheld,
         policy_support::{Command, Stage, applied, conjuncts, sql_query_body, walked_clauses},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };

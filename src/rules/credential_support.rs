@@ -8,6 +8,7 @@ use sql_traits::{
     structs::{ExpressionContext, ExpressionScope, IdentifierCase, WrittenCall},
     traits::{DatabaseLike, FunctionLike, PolicyLike, Relation, ViewLike},
     utils::identifier_resolution::SearchPath,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     ArgMode, BinaryOperator, Cte, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -16,7 +17,7 @@ use sqlparser::ast::{
     TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, With,
 };
 
-use crate::rules::{null_support::strictness, walk_support::walk};
+use crate::rules::null_support::strictness;
 use crate::{
     deployment::Deployment,
     engine::Engine,

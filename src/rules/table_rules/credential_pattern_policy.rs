@@ -2,7 +2,10 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::{DatabaseLike, PolicyLike, TableLike};
+use sql_traits::{
+    traits::{DatabaseLike, PolicyLike, TableLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{BinaryOperator, Expr, Visitor};
 
 use crate::{
@@ -10,7 +13,6 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicyClause, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::walk_support::walk,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 

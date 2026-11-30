@@ -19,12 +19,13 @@ use sql_traits::{
     },
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::{walk_expressions, walk_mut, walk_relations},
 };
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
         IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr,
-        SetOperator, TableAlias, TableFactor, Visit, VisitMut, VisitorMut, visit_expressions,
+        SetOperator, TableAlias, TableFactor, Visit, VisitorMut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -289,7 +290,7 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
     /// Whether every written row meeting `clause` holds a key column `NULL`
     /// under the checks, which a clause the checks leave no row for does.
     fn forces(&self, database: &DB, clause: &Expr) -> Result<bool, LookupError> {
-        let reads_linked = visit_expressions(clause, |expression| {
+        let reads_linked = walk_expressions(clause, |expression| {
             if stored_name(expression).is_some_and(|name| self.linked.contains(&name)) {
                 ControlFlow::Break(())
             } else {
@@ -2214,11 +2215,11 @@ pub(crate) fn resolves_alike<DB: DatabaseLike, V: Visit>(
     path: &[(Cow<'_, str>, bool)],
 ) -> Result<bool, LookupError> {
     let mut names: Vec<ObjectName> = Vec::new();
-    let _ = sqlparser::ast::visit_relations(body, |relation| {
+    let _ = walk_relations(body, |relation| {
         names.push(relation.clone());
         ControlFlow::<()>::Continue(())
     });
-    let _ = visit_expressions(body, |expression| {
+    let _ = walk_expressions(body, |expression| {
         if let Expr::Function(call) = expression {
             names.push(call.name.clone());
         }
@@ -2526,7 +2527,7 @@ fn requalified(expression: &Expr, rename: impl FnMut(&Expr) -> Option<String>) -
     }
 
     let mut renamed = expression.clone();
-    VisitMut::visit(&mut renamed, &mut Renamer { rename, depth: 0 })
+    walk_mut(&mut renamed, &mut Renamer { rename, depth: 0 })
         .is_continue()
         .then_some(renamed)
 }
@@ -2570,7 +2571,7 @@ fn normalized(expression: &Expr) -> Expr {
     }
 
     let mut normalized = expression.clone();
-    let _ = VisitMut::visit(&mut normalized, &mut Normalizer { depth: 0 });
+    let _ = walk_mut(&mut normalized, &mut Normalizer { depth: 0 });
     normalized
 }
 
@@ -2760,7 +2761,7 @@ fn selected(mut expression: &Expr) -> &Expr {
 
 /// Whether `expression` names a column anywhere, its subqueries included.
 fn reads_any_column(expression: &Expr) -> bool {
-    visit_expressions(expression, |inner| {
+    walk_expressions(expression, |inner| {
         if is_column_reference(inner) {
             ControlFlow::Break(())
         } else {

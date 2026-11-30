@@ -5,10 +5,10 @@ use std::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     traits::{CheckConstraintLike, DatabaseLike, FunctionLike, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, FunctionArguments, FunctionBehavior, Visitor};
 
-use crate::rules::walk_support::walk;
 use crate::{
     engine::Engine,
     error::Interruption,

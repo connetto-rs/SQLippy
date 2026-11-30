@@ -12,6 +12,7 @@ use sql_traits::{
     structs::FunctionBody,
     traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::{
     ast::{
@@ -22,11 +23,7 @@ use sqlparser::{
     tokenizer::{Token, Tokenizer},
 };
 
-use crate::{
-    engine::Engine,
-    rules::{grant_support::schema_of, walk_support::walk},
-    traits::reporter::signature,
-};
+use crate::{engine::Engine, rules::grant_support::schema_of, traits::reporter::signature};
 
 /// Whether a bound root reaches `target` through its callees.
 pub(crate) fn reaches_function<DB: DatabaseLike>(

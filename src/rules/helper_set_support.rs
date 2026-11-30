@@ -8,13 +8,13 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, WrittenCall},
     traits::{DatabaseLike, FunctionLike},
+    utils::walk::{walk, walk_expressions, walk_expressions_mut},
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
     AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity,
     Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
     TableAlias, TableFactor, TableFunctionArgs, Value, Visitor, WildcardAdditionalOptions,
-    visit_expressions, visit_expressions_mut,
 };
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
         ladder_support::{Ladders, called, listed_arguments, positional_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_set_body},
-        walk_support::{stop_on, stopped, walk},
+        walk_support::{stop_on, stopped},
     },
 };
 
@@ -446,7 +446,7 @@ fn bound_body<DB: DatabaseLike>(
         IdentifierCase::AsWritten,
     )
     .is_ok_and(|context| {
-        visit_expressions(&statement, |expression| {
+        walk_expressions(&statement, |expression| {
             let ordinal = match expression {
                 Expr::Value(_) => parameter_ordinal(expression),
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
@@ -469,7 +469,7 @@ fn bound_body<DB: DatabaseLike>(
     });
     if settled {
         let mut met = references.into_iter();
-        let _ = visit_expressions_mut(&mut statement, |expression| {
+        let _ = walk_expressions_mut(&mut statement, |expression| {
             if matches!(
                 expression,
                 Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)

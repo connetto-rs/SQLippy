@@ -23,6 +23,7 @@ use sql_traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
         PolicyLike, Relation, TableLike, TriggerLike, UserDefinedTypeLike,
     },
+    utils::walk::{walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
     utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
 use sqlparser::{
@@ -34,9 +35,8 @@ use sqlparser::{
         ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
         SetOperator, SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance,
         TableObject, TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
-        UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, VisitMut,
-        Visitor, VisitorMut, With, helpers::attached_token::AttachedToken, visit_expressions,
-        visit_expressions_mut, visit_relations,
+        UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, Visitor,
+        VisitorMut, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -81,7 +81,7 @@ use crate::{
         table_rules::redundant_term::{assumed, guaranteed_checks},
         trigger_support::stored,
         type_support::user_type_named,
-        walk_support::{holds_subquery, walk},
+        walk_support::holds_subquery,
     },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
@@ -3769,7 +3769,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .collect();
         for condition in part {
             let mut condition = condition.clone();
-            let _ = visit_expressions_mut(&mut condition, |expression| {
+            let _ = walk_expressions_mut(&mut condition, |expression| {
                 let column = match expression {
                     Expr::Identifier(column) => column.clone(),
                     Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -4221,7 +4221,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             let Some(using) = policy.using_clause(database)? else {
                 continue;
             };
-            let _ = visit_expressions(using.expression(), |expression| {
+            let _ = walk_expressions(using.expression(), |expression| {
                 if let Some((_, members)) = membership(expression)
                     && matches!(members.as_ref(), Expr::Function(written) if !calls.contains(written))
                     && let Expr::Function(written) = members.into_owned()
@@ -4696,7 +4696,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         }
         let present = present_relations(query);
         let mut tested = Vec::new();
-        let walked = visit_expressions(query, |expression| {
+        let walked = walk_expressions(query, |expression| {
             match self.key_test(expression, callee, keyed, &present) {
                 Ok(Some(call)) => tested.push(call),
                 Ok(None) => {}
@@ -5800,7 +5800,7 @@ fn column_named<'db, DB: DatabaseLike>(
 
 /// Whether `condition` reads an input parameter, written `$n`.
 fn reads_parameter(condition: &Expr) -> bool {
-    visit_expressions(condition, |expression| {
+    walk_expressions(condition, |expression| {
         if let Expr::Value(value) = expression
             && matches!(value.value, Value::Placeholder(_))
         {
@@ -5867,7 +5867,7 @@ fn enum_labels<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Option<V
 /// bare or, inside a subquery, through `"0"`, as [`renamed`] names them.
 fn row_columns(expression: &Expr) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let _ = visit_expressions(expression, |node| {
+    let _ = walk_expressions(expression, |node| {
         let name = match node {
             Expr::Identifier(_) => stored_name(node),
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -5889,7 +5889,7 @@ fn row_columns(expression: &Expr) -> Vec<String> {
 /// Whether a subquery of `expression` reads the tested row, which
 /// [`renamed`] names through `"0"` there.
 fn reads_row_in_subquery(expression: &Expr) -> bool {
-    visit_expressions(expression, |node| match node {
+    walk_expressions(expression, |node| match node {
         Expr::CompoundIdentifier(parts)
             if matches!(parts.as_slice(), [row, _] if row.value == "0") =>
         {
@@ -5904,7 +5904,7 @@ fn reads_row_in_subquery(expression: &Expr) -> bool {
 /// a subquery hold.
 fn tuple_columns(expression: &Expr) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let _ = visit_expressions(expression, |node| {
+    let _ = walk_expressions(expression, |node| {
         if let Expr::In {
             expr,
             target: InTarget::Subquery(_),
@@ -5933,7 +5933,7 @@ fn labelled_rows(expression: &Expr, fixed: &[(&str, &str)]) -> Expr {
     if fixed.is_empty() {
         return written;
     }
-    let _ = visit_expressions_mut(&mut written, |node| {
+    let _ = walk_expressions_mut(&mut written, |node| {
         if let Expr::In {
             expr,
             target: InTarget::Subquery(_),
@@ -6179,7 +6179,7 @@ fn fixed_in<'e>(condition: &'e Expr, fixed: &[(Cow<'_, str>, &Expr)]) -> Cow<'e,
     }
     let mut written = condition.clone();
     let mut changed = false;
-    let _ = visit_expressions_mut(&mut written, |expression| {
+    let _ = walk_expressions_mut(&mut written, |expression| {
         let column = match expression {
             Expr::Identifier(column) => column,
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -6270,7 +6270,7 @@ fn paired_condition<DB: DatabaseLike>(
 ) -> Option<Expr> {
     let mut written = condition.clone();
     let mut unpaired = false;
-    let _ = visit_expressions_mut(&mut written, |node| {
+    let _ = walk_expressions_mut(&mut written, |node| {
         let (row, column) = match &*node {
             Expr::Identifier(column) => (None, column),
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -6475,7 +6475,7 @@ fn written(expression: &Expr) -> String {
         **operand = Expr::Nested(Box::new(inner));
     };
     let mut grouped = expression.clone();
-    let _ = visit_expressions_mut(&mut grouped, |node| {
+    let _ = walk_expressions_mut(&mut grouped, |node| {
         match node {
             Expr::BinaryOp { left, op, right } => {
                 for operand in [left, right] {
@@ -6755,7 +6755,7 @@ fn discriminators<'a, DB: DatabaseLike>(
 /// argument `arguments` holds for it, or `None` when one holds none.
 fn bound_to(condition: &Expr, arguments: &[&Expr]) -> Option<Expr> {
     let mut bound = condition.clone();
-    let unbound = visit_expressions_mut(&mut bound, |expression| {
+    let unbound = walk_expressions_mut(&mut bound, |expression| {
         let Some(ordinal) = parameter_ordinal(expression) else {
             return ControlFlow::Continue(());
         };
@@ -7658,7 +7658,7 @@ fn selects(body: &SetExpr, found: &mut Vec<*const Select>) {
 /// `columns` holds.
 fn names_any<S: AsRef<str>>(condition: &Expr, columns: &[S]) -> bool {
     !columns.is_empty()
-        && visit_expressions(condition, |expression| {
+        && walk_expressions(condition, |expression| {
             let name = match expression {
                 Expr::Identifier(name) => Some(name),
                 Expr::CompoundIdentifier(parts) => parts.last(),
@@ -7745,7 +7745,7 @@ fn replaced(expression: &Expr, replacement: impl Fn(&Expr) -> Option<Expr>) -> O
         replacement,
         depth: 0,
     };
-    VisitMut::visit(&mut replaced, &mut replacing)
+    walk_mut(&mut replaced, &mut replacing)
         .is_continue()
         .then_some(replaced)
 }
@@ -8217,7 +8217,7 @@ fn requalified(
         }
     }
     let mut requalified = condition.clone();
-    VisitMut::visit(
+    walk_mut(
         &mut requalified,
         &mut Requalifying {
             rename,
@@ -8353,7 +8353,7 @@ fn written_over_joined<DB: DatabaseLike>(
     };
     let mut written = Vec::new();
     let mut reads_joined = false;
-    let unwritable = visit_expressions(expression, |expression| {
+    let unwritable = walk_expressions(expression, |expression| {
         if matches!(
             expression,
             Expr::Subquery(_)
@@ -8397,7 +8397,7 @@ fn written_over_joined<DB: DatabaseLike>(
     }
     let mut written = written.into_iter();
     let mut rewritten = expression.clone();
-    let _ = visit_expressions_mut(&mut rewritten, |expression| {
+    let _ = walk_expressions_mut(&mut rewritten, |expression| {
         if is_column_reference(expression)
             && let Some(column) = written.next()
         {
@@ -8469,7 +8469,7 @@ fn reached<'a, DB: DatabaseLike>(
 /// Whether `value` calls a function that may be `VOLATILE`, whose result a
 /// policy evaluating the call again need not see.
 fn calls_volatile<DB: DatabaseLike>(database: &DB, value: &Expr) -> bool {
-    visit_expressions(value, |expression| match expression {
+    walk_expressions(value, |expression| match expression {
         Expr::Function(call)
             if !reached(database, call).is_some_and(|functions| {
                 !functions.is_empty()
@@ -8489,7 +8489,7 @@ fn calls_volatile<DB: DatabaseLike>(database: &DB, value: &Expr) -> bool {
 /// reads no column or query, and every call and cast is one
 /// [`named_alike_anywhere`] accepts.
 fn reads_alike_anywhere<DB: DatabaseLike>(database: &DB, value: &Expr) -> bool {
-    visit_expressions(value, |expression| {
+    walk_expressions(value, |expression| {
         let anywhere = !matches!(
             expression,
             Expr::Identifier(_)
@@ -8521,8 +8521,8 @@ fn names_alike_anywhere<DB: DatabaseLike>(database: &DB, query: &Query) -> bool 
             ControlFlow::Break(())
         }
     };
-    visit_relations(query, qualified).is_continue()
-        && visit_expressions(query, |expression| {
+    walk_relations(query, qualified).is_continue()
+        && walk_expressions(query, |expression| {
             if named_alike_anywhere(database, expression) {
                 ControlFlow::Continue(())
             } else {

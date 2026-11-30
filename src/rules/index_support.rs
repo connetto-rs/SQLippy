@@ -11,10 +11,10 @@ use sql_traits::{
         ColumnLike, DataTypeLike, DatabaseLike, DialectLike, IndexLike, TableIndexLike, TableLike,
     },
     utils::columns_in_expression,
+    utils::walk::walk_expressions_mut,
 };
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query,
-    visit_expressions_mut,
 };
 
 use crate::rules::{
@@ -215,7 +215,7 @@ pub(crate) fn shape(expression: &Expr) -> String {
             .map_or_else(|| ident.value.to_lowercase(), |_| ident.value.clone()),
         ..ident.clone()
     };
-    let _ = visit_expressions_mut(&mut expression, |node| {
+    let _ = walk_expressions_mut(&mut expression, |node| {
         match node {
             Expr::Identifier(ident) => *ident = fold(ident),
             Expr::CompoundIdentifier(parts) => {

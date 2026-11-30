@@ -6,12 +6,12 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase},
     traits::DatabaseLike,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     Expr, Ident, InTarget, ObjectName, Query, Select, SetExpr, Statement, Visitor,
 };
 
-use crate::rules::walk_support::walk;
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},

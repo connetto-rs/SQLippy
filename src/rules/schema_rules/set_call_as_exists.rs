@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, ops::ControlFlow, ptr};
 
-use sql_traits::{errors::LookupError, traits::DatabaseLike};
+use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{
     BinaryOperator, Expr, Query, SelectItem, Statement, UnaryOperator, Visit, Visitor,
 };
@@ -15,7 +15,6 @@ use crate::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         policy_support::conjuncts,
         set_call_support::{SetCall, bare_select, item_expression, unnested},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

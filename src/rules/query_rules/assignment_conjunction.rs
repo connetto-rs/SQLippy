@@ -7,6 +7,7 @@ use sql_traits::{
     structs::{IdentifierCase, TargetName},
     traits::{DatabaseLike, TableLike},
     utils::identifier_resolution::stored_ident_name,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, Insert, Merge, ObjectName, Statement, TableFactor, TableObject,
@@ -17,7 +18,7 @@ use super::duplicate_column_assignment::{Clause, visit_clauses};
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{policy_support::unnested, walk_support::walk},
+    rules::policy_support::unnested,
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 

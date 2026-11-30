@@ -7,6 +7,7 @@ use sql_traits::{
     structs::{ColumnDefinition, ColumnDefinitionScope},
     traits::{ColumnLike, DatabaseLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, JoinConstraint, ObjectName, Query, Select, SetExpr, Statement,
@@ -22,7 +23,6 @@ use crate::{
         key_support::{equality_keys, references},
         policy_support::conjuncts,
         statement_support::{check_query_selects, query_root, root_query, statement_root},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

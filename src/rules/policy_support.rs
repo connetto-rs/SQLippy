@@ -10,6 +10,7 @@ use sql_traits::{
     },
     traits::{DatabaseLike, FunctionLike, PolicyLike, RoleLike, RoleMembershipLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk,
 };
 use sqlparser::{
     ast::{
@@ -20,10 +21,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::rules::{
-    cte_support::{WithScopes, stored_table},
-    walk_support::walk,
-};
+use crate::rules::cte_support::{WithScopes, stored_table};
 use crate::{deployment::Deployment, error::PolicyClause};
 
 /// Statement command whose policies PostgreSQL applies.

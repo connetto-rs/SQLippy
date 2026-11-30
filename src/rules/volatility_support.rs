@@ -6,13 +6,12 @@ use std::ops::ControlFlow;
 use sql_traits::{
     structs::TargetName,
     traits::{CastLike, CastMethod, DatabaseLike, FunctionLike, OperatorLike},
+    utils::walk::walk,
     utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
 use sqlparser::ast::{
     ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionBehavior, InTarget, Visitor,
 };
-
-use crate::rules::walk_support::walk;
 
 /// Whether an operator written `name` may run a `VOLATILE` function, `custom`
 /// when it is written `OPERATOR(...)`, which then also holds when it names no

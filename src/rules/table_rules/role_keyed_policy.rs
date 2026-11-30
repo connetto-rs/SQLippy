@@ -3,10 +3,12 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::traits::{DatabaseLike, PolicyLike, TableLike};
+use sql_traits::{
+    traits::{DatabaseLike, PolicyLike, TableLike},
+    utils::walk::walk,
+};
 use sqlparser::ast::{Expr, Owner, Visitor};
 
-use crate::rules::walk_support::walk;
 use crate::{
     deployment::Declaration,
     engine::Engine,

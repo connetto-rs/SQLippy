@@ -9,6 +9,7 @@ use sql_traits::{
         CheckConstraintLike, ColumnCollation, ColumnLike, DataTypeLike, DatabaseLike, FunctionLike,
         TableLike,
     },
+    utils::walk::walk,
 };
 use sqlparser::{
     ast::{
@@ -33,7 +34,6 @@ use crate::{
         policy_support::{conjuncts, unnested},
         type_support::underlying_type,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
     vocabulary::Vocabulary,

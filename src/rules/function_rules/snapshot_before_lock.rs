@@ -9,6 +9,7 @@ use std::{
 use sql_traits::{
     structs::{IdentifierCase, WrittenCall},
     traits::{DatabaseLike, FunctionLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionBehavior, InTarget, ObjectName, Query, SetExpr, Statement,
@@ -27,7 +28,6 @@ use crate::{
         literal_support::text_literal,
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         trigger_support::evaluated,
-        walk_support::walk,
     },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };

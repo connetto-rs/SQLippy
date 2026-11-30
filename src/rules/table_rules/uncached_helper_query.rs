@@ -10,6 +10,7 @@ use sql_traits::{
         Reaching, VariableRead,
     },
     traits::{DataStatementLike, DatabaseLike, FunctionLike, PolicyLike, TableLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, TableFactor, Value, Visit, Visitor};
 
@@ -22,7 +23,7 @@ use crate::{
         function_rules::readable,
         inline_support::{inlined_in_expression, inlined_in_from},
         policy_support::{reads_row, walked_clauses},
-        walk_support::{stop_on, stopped, walk},
+        walk_support::{stop_on, stopped},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule, reporter::signature},
 };

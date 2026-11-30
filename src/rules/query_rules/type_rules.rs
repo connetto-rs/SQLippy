@@ -9,6 +9,7 @@ use sql_traits::{
         ColumnDefinition, ColumnDefinitionScope, ExpressionContext, ExpressionScope, IdentifierCase,
     },
     traits::{ColumnLike, DataTypeLike, DatabaseLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Statement, Value, ValueWithSpan, Visitor};
 
@@ -20,7 +21,6 @@ use crate::{
         datetime_support::Temporal,
         policy_support::unnested,
         statement_support::{Finding, check_select_expressions, report},
-        walk_support::walk,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };

@@ -6,6 +6,7 @@ use std::{
     ops::ControlFlow,
 };
 
+use sql_traits::utils::walk::walk;
 use sqlparser::ast::{
     ArgMode, ContextModifier, CreateAggregateArgs, CreateFunction, CreateFunctionBody,
     CreateProcedureBody, DataType, DiscardObject, Expr, FunctionArg, FunctionArgExpr,
@@ -13,7 +14,7 @@ use sqlparser::ast::{
     ObjectNamePart, OperateFunctionArg, Reset, SchemaName, Set, Statement, Value, Visitor,
 };
 
-use super::{expression_site_support::parse_body, walk_support::walk};
+use super::expression_site_support::parse_body;
 
 /// A name as PostgreSQL stores it: folded to lower case unless quoted.
 pub(crate) fn fold(ident: &Ident) -> String {

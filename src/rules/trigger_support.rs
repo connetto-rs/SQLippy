@@ -8,12 +8,13 @@ use sql_traits::{
     structs::TriggerEnablement,
     traits::{DatabaseLike, FunctionLike, TriggerLike},
     utils::identifier_resolution::normalize_identifier,
+    utils::walk::walk_mut,
 };
 use sqlparser::{
     ast::{
         Delete, Expr, FromTable, Ident, Insert, Merge, ObjectName, ObjectNamePart, Query,
         SelectItem, Statement, TableFactor, TableObject, TableWithJoins, TriggerEvent,
-        TriggerObject, TriggerObjectKind, TriggerPeriod, Update, VisitMut, VisitorMut,
+        TriggerObject, TriggerObjectKind, TriggerPeriod, Update, VisitorMut,
     },
     keywords::Keyword,
     tokenizer::Token,
@@ -110,7 +111,7 @@ pub(crate) fn new_fields_as_columns(value: &Expr, admits: impl Fn(&str) -> bool)
     }
 
     let mut rewritten = value.clone();
-    VisitMut::visit(&mut rewritten, &mut Fields { admits })
+    walk_mut(&mut rewritten, &mut Fields { admits })
         .is_continue()
         .then_some(rewritten)
 }

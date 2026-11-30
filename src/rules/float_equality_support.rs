@@ -11,6 +11,7 @@ use sql_traits::{
         OperatorApplication, OperatorResolution, QueryOutput, StorageClasses,
     },
     traits::DatabaseLike,
+    utils::walk::walk,
 };
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -28,7 +29,6 @@ use crate::{
         operand_support::right_values,
         trigger_support::last_name,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
-        walk_support::walk,
     },
     traits::Reporter,
 };

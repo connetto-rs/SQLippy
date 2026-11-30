@@ -6,16 +6,14 @@ use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, TargetName},
     traits::{DatabaseLike, FunctionLike, Relation, TableLike, ViewLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{Ident, Query, Statement, Visit, Visitor};
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        walk_support::walk,
-    },
+    rules::expression_site_support::{ExpressionFinder, check_schema, check_statement},
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 
