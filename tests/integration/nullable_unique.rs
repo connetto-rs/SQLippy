@@ -76,6 +76,31 @@ fn a_unique_optional_reference_is_not_reported() {
 }
 
 #[test]
+fn a_unique_reference_a_check_keeps_null_together_is_not_reported() {
+    let found = findings(
+        &GenericConstrainer::from(NullableUniqueColumn::default()),
+        "CREATE TABLE invitations (tenant_id INT NOT NULL, namespace_id INT NOT NULL,
+           id INT PRIMARY KEY, UNIQUE (tenant_id, namespace_id, id));
+         CREATE TABLE tied (tenant_id INT NOT NULL, namespace_id INT, invitation_id INT,
+           CHECK ((namespace_id IS NULL) = (invitation_id IS NULL)),
+           UNIQUE (namespace_id, invitation_id),
+           FOREIGN KEY (tenant_id, namespace_id, invitation_id)
+             REFERENCES invitations (tenant_id, namespace_id, id));
+         CREATE TABLE untied (tenant_id INT NOT NULL, namespace_id INT, invitation_id INT,
+           UNIQUE (namespace_id, invitation_id),
+           FOREIGN KEY (tenant_id, namespace_id, invitation_id)
+             REFERENCES invitations (tenant_id, namespace_id, id));",
+    );
+    let messages: Vec<&str> = found.iter().map(|(_, message)| message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Unique constraint unique ('namespace_id', 'invitation_id') on 'untied' covers nullable 'namespace_id', 'invitation_id' and treats NULLs as distinct, so rows with a NULL there can repeat the rest."
+        ]
+    );
+}
+
+#[test]
 fn a_unique_constraint_over_a_unique_key_is_not_reported() {
     let found = findings(
         &GenericConstrainer::from(NullableUniqueColumn::default()),
@@ -188,6 +213,16 @@ fn an_external_key_with_two_nullable_columns_excuses_neither() {
         reported_tables(checked_elsewhere("loose")),
         ["loose", "memberships"]
     );
+}
+
+#[test]
+fn an_external_key_a_check_keeps_null_together_excuses_both() {
+    let tied = "CREATE TABLE invitations (organization_id BLOB NOT NULL, id BLOB NOT NULL,
+        PRIMARY KEY (organization_id, id));
+      CREATE TABLE loose (organization_id BLOB, invitation_id BLOB UNIQUE,
+        CHECK ((organization_id IS NULL) = (invitation_id IS NULL)));";
+    assert!(replica_diagnostics(checked_elsewhere("loose"), tied).is_empty());
+    assert_eq!(replica_diagnostics(Deployment::default(), tied).len(), 1);
 }
 
 #[test]
