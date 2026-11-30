@@ -26,7 +26,7 @@ use crate::{
     rules::{
         closed_set_support::{CheckedRows, names_cast_column},
         function_reach_support::{
-            call_arguments, calls_builtin, calls_catalog, calls_keyword, literal_key, split,
+            call_arguments, calls_builtin, calls_catalog, literal_key, split,
         },
         literal_support::text_literal,
         name_support::names_email,
@@ -128,7 +128,7 @@ fn nullif_value(function: &Function, engine: Engine) -> Option<&Expr> {
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), _] = call_arguments(function) else {
         return None;
     };
-    calls_keyword(function, "nullif", engine).then_some(value)
+    calls_builtin(function, "nullif", engine).then_some(value)
 }
 
 /// The expression a `LANGUAGE sql` function returns, when its body is

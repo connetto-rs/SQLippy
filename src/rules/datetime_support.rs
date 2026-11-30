@@ -25,7 +25,7 @@ use crate::{
             Reading, SqliteText, is_coarse, keeps_midnight, reading, sqlite_text, sqlite_values,
         },
         cte_support::join_constraint,
-        function_reach_support::{calls_catalog, calls_keyword},
+        function_reach_support::{calls_builtin, calls_catalog},
         ladder_support::listed_arguments,
         literal_support::text_literal,
         operand_support::right_values,
@@ -366,7 +366,7 @@ pub(crate) fn equalities<'n, DB: DatabaseLike>(
     let mut found = Vec::new();
     if Engine::of(database) == Engine::Sqlite
         && let Expr::Function(call) = expression
-        && calls_keyword(call, "nullif", Engine::Sqlite)
+        && calls_builtin(call, "nullif", Engine::Sqlite)
         && let [left, right] = listed_arguments(call).unwrap_or_default().as_slice()
     {
         found.push(Equality {

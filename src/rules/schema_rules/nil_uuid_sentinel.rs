@@ -14,7 +14,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        function_reach_support::{calls_keyword, split},
+        function_reach_support::{calls_builtin, split},
         literal_support::string_value,
         policy_support::conjuncts,
         walk_support::walk,
@@ -225,7 +225,7 @@ fn holds_nil(mut expression: &Expr) -> bool {
 /// Whether `function` is the `NULLIF` of `engine` with the nil UUID as its
 /// second argument.
 fn is_nullif_of_nil(function: &Function, engine: Engine) -> bool {
-    calls_keyword(function, "nullif", engine)
+    calls_builtin(function, "nullif", engine)
         && matches!(
             &function.args,
             FunctionArguments::List(list) if matches!(

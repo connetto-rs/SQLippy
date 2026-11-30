@@ -11,7 +11,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        function_reach_support::{call_arguments, calls_catalog, calls_keyword, literal_key},
+        function_reach_support::{call_arguments, calls_builtin, calls_catalog, literal_key},
         type_support::cast_applies_modifier,
         walk_support::walk,
     },
@@ -112,9 +112,9 @@ fn setting_read(expression: &Expr) -> Option<&Function> {
                 });
             if calls_catalog(call, "current_setting") {
                 Some(call)
-            } else if calls_keyword(call, "nullif", Engine::PostgreSql) {
+            } else if calls_builtin(call, "nullif", Engine::PostgreSql) {
                 arguments.next().and_then(setting_read)
-            } else if calls_keyword(call, "coalesce", Engine::PostgreSql) {
+            } else if calls_builtin(call, "coalesce", Engine::PostgreSql) {
                 arguments.find_map(setting_read)
             } else {
                 None

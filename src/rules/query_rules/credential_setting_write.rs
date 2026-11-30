@@ -17,7 +17,9 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::function_reach_support::{Reach, Sought, calls_catalog, literal_key},
+    rules::function_reach_support::{
+        Reach, Sought, calls_catalog, literal_key, tokens_name_catalog,
+    },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 
@@ -130,7 +132,7 @@ impl Sought for Credentials {
         };
         let rest = &tokens[at + 1..];
         if let Some(Token::LParen) = rest.first() {
-            if word.value.eq_ignore_ascii_case("set_config") {
+            if tokens_name_catalog(tokens, at, "set_config") {
                 return Some(match rest.get(1) {
                     Some(Token::SingleQuotedString(key)) => self.key(key).is_some(),
                     _ => true,

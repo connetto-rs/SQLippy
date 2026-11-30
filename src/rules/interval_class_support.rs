@@ -21,9 +21,10 @@ use sqlparser::ast::{
     FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
 };
 
+use crate::engine::Engine;
 use crate::rules::{
     closed_set_support::names_column,
-    function_reach_support::{calls_catalog, names_catalog},
+    function_reach_support::{calls_builtin, names_catalog},
     literal_support::{number_literal, string_value, text_literal},
     policy_support::{conjuncts, unnested},
 };
@@ -985,8 +986,8 @@ struct Pinned {
     linked: Vec<(Classes, Classes)>,
 }
 
-/// The arguments of a call to the catalog function `name`, unqualified or
-/// in `pg_catalog`, when every argument is a positional expression.
+/// The arguments of a call to the PostgreSQL built-in function `name`, when
+/// every argument is a positional expression.
 pub(crate) fn called<'e>(expression: &'e Expr, name: &str) -> Option<Vec<&'e Expr>> {
     let Expr::Function(
         call @ ast::Function {
@@ -997,7 +998,7 @@ pub(crate) fn called<'e>(expression: &'e Expr, name: &str) -> Option<Vec<&'e Exp
     else {
         return None;
     };
-    if !calls_catalog(call, name) || call.over.is_some() {
+    if !calls_builtin(call, name, Engine::PostgreSql) || call.over.is_some() {
         return None;
     }
     list.args
