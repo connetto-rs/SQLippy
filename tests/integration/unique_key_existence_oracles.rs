@@ -1065,6 +1065,132 @@ fn a_key_a_helper_draws_from_values_a_row_may_hold_is_reported() {
     }
 }
 
+const NAMESPACED_INVITATIONS: &str = "CREATE TABLE invitations (namespace_id INT, id INT,
+        accepted_by INT, PRIMARY KEY (namespace_id, id));
+    CREATE TABLE memberships (user_id INT NOT NULL, invitation_namespace_id INT, invitation_id INT,
+        CHECK ((invitation_namespace_id IS NULL) = (invitation_id IS NULL)),
+        CONSTRAINT memberships_invitation UNIQUE (invitation_namespace_id, invitation_id),
+        FOREIGN KEY (invitation_namespace_id, invitation_id) REFERENCES invitations (namespace_id, id));
+    ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION pending() RETURNS TABLE (namespace_id INT, id INT) LANGUAGE sql STABLE
+      SECURITY DEFINER AS $$ SELECT namespace_id, id FROM invitations WHERE accepted_by IS NULL $$;
+    CREATE POLICY memberships_write ON memberships FOR INSERT TO app
+      WITH CHECK ((invitation_namespace_id, invitation_id) IN (SELECT * FROM pending()));
+    GRANT INSERT, SELECT ON memberships TO app;
+    CREATE FUNCTION consume() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
+      UPDATE invitations SET accepted_by = NEW.user_id
+        WHERE namespace_id = NEW.invitation_namespace_id AND id = NEW.invitation_id;
+      RETURN NULL;
+    END $$;
+    CREATE TRIGGER consume_invitation AFTER INSERT ON memberships
+      FOR EACH ROW WHEN (NEW.invitation_id IS NOT NULL) EXECUTE FUNCTION consume();";
+
+/// Whether the invitation key of `NAMESPACED_INVITATIONS`, with each
+/// `(from, to)` replacement applied once, is reported.
+fn reports_namespaced_invitation_key(edits: &[(&str, &str)]) -> bool {
+    let mut sql = NAMESPACED_INVITATIONS.to_owned();
+    for (from, to) in edits {
+        assert!(sql.contains(from), "{from}");
+        sql = sql.replacen(from, to, 1);
+    }
+    objects(&sql).contains(&"memberships.memberships_invitation".to_owned())
+}
+
+const PAIR_MATCH: &str = "namespace_id = NEW.invitation_namespace_id AND id = NEW.invitation_id";
+
+const NAMESPACED_RE_CREATING: [(&str, &str); 2] = [
+    (
+        "REFERENCES invitations (namespace_id, id))",
+        "REFERENCES invitations (namespace_id, id) ON DELETE RESTRICT)",
+    ),
+    (
+        "GRANT INSERT, SELECT ON memberships",
+        "GRANT DELETE, INSERT ON invitations TO app; GRANT INSERT, SELECT ON memberships",
+    ),
+];
+
+const MOVING_NAMESPACE: (&str, &str) = (
+    "GRANT INSERT, SELECT ON memberships TO app",
+    "CREATE POLICY memberships_move ON memberships FOR UPDATE TO app USING (true)
+       WITH CHECK ((invitation_namespace_id, invitation_id) IN (SELECT * FROM pending()));
+     GRANT INSERT, SELECT, UPDATE (invitation_namespace_id) ON memberships TO app",
+);
+
+#[test]
+fn a_composite_key_a_trigger_takes_out_of_the_checked_set_is_clean() {
+    for edits in [
+        &[][..],
+        &[(
+            PAIR_MATCH,
+            "id = NEW.invitation_id AND NEW.invitation_namespace_id = invitations.namespace_id",
+        )],
+        &[(PAIR_MATCH, "id = NEW.invitation_id")],
+        &[(
+            "SELECT * FROM pending()",
+            "SELECT p.namespace_id, p.id FROM pending() p",
+        )],
+        &[
+            (
+                "FOR EACH ROW WHEN (NEW.invitation_id IS NOT NULL) EXECUTE",
+                "REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE",
+            ),
+            ("SET accepted_by = NEW.user_id", "SET accepted_by = 0"),
+            (
+                PAIR_MATCH,
+                "namespace_id IN (SELECT invitation_namespace_id FROM new_rows)
+                   AND id IN (SELECT invitation_id FROM new_rows)",
+            ),
+        ],
+        &NAMESPACED_RE_CREATING,
+        &[
+            (
+                "AFTER INSERT ON memberships",
+                "AFTER INSERT OR UPDATE OF invitation_namespace_id, invitation_id ON memberships",
+            ),
+            MOVING_NAMESPACE,
+        ],
+    ] {
+        assert!(!reports_namespaced_invitation_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_composite_key_the_trigger_may_leave_in_the_checked_set_is_reported() {
+    for edits in [
+        &[(
+            PAIR_MATCH,
+            "namespace_id = NEW.user_id AND id = NEW.invitation_id",
+        )][..],
+        &[(
+            PAIR_MATCH,
+            "namespace_id = NEW.invitation_id AND id = NEW.invitation_namespace_id",
+        )],
+        &[(
+            "SELECT namespace_id, id FROM invitations WHERE accepted_by IS NULL",
+            "SELECT i.namespace_id, j.id FROM invitations i, invitations j
+               WHERE i.accepted_by IS NULL AND j.accepted_by IS NULL",
+        )],
+        &[(
+            "FOR EACH ROW WHEN (NEW.invitation_id IS NOT NULL)",
+            "FOR EACH ROW WHEN (NEW.user_id > 0)",
+        )],
+        &[
+            NAMESPACED_RE_CREATING[0],
+            NAMESPACED_RE_CREATING[1],
+            (PAIR_MATCH, "id = NEW.invitation_id"),
+        ],
+        &[
+            (
+                "AFTER INSERT ON memberships",
+                "AFTER INSERT OR UPDATE OF invitation_id ON memberships",
+            ),
+            MOVING_NAMESPACE,
+        ],
+    ] {
+        assert!(reports_namespaced_invitation_key(edits), "{edits:?}");
+    }
+}
+
 const GRANTS: &str = "CREATE TABLE resources (organization_id INT NOT NULL, owner_id INT NOT NULL,
        id INT PRIMARY KEY, UNIQUE (organization_id, id));
      CREATE TABLE blocks (organization_id INT NOT NULL, user_id INT NOT NULL,

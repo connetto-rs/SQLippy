@@ -44,12 +44,11 @@ pub(crate) struct Consumption<'db, DB: DatabaseLike> {
     database: &'db DB,
     /// The written table.
     written: &'db DB::Table,
-    /// The stored name of the written table's column holding the key.
-    column: String,
     /// The table whose row the key names.
     table: &'db DB::Table,
-    /// The stored name of the column of `table` that names the row.
-    referenced: String,
+    /// The stored name of each column of the written table holding the key,
+    /// with the stored name of the column of `table` it names the row by.
+    keys: Vec<(String, String)>,
     effect: Effect,
 }
 
@@ -67,15 +66,19 @@ enum Effect {
 }
 
 impl<DB: DatabaseLike> Consumption<'_, DB> {
-    /// The stored name of the written table's column holding the key.
-    pub(crate) fn column(&self) -> &str {
-        &self.column
-    }
-
-    /// Whether the row of `table` named by `column` is the row the trigger
-    /// writes.
-    pub(crate) fn names(&self, table: &DB::Table, column: &str) -> bool {
-        self.table == table && self.referenced == column
+    /// Whether the trigger writes the row of `table` holding the key, where
+    /// `drawn` gives, for the stored name of each key column, the stored name
+    /// of the column of `table` it takes its value from.
+    pub(crate) fn names<'a>(
+        &self,
+        table: &DB::Table,
+        drawn: impl Fn(&str) -> Option<&'a str>,
+    ) -> bool {
+        self.table == table
+            && self
+                .keys
+                .iter()
+                .all(|(column, referenced)| drawn(column) == Some(referenced.as_str()))
     }
 
     /// Whether no row the trigger has written meets `fact`, a condition on
@@ -180,7 +183,7 @@ pub(crate) fn consumptions<'db, DB: DatabaseLike>(
         // `NEW` is `NULL` in a statement trigger, so only a row trigger may
         // skip the consumption over a `NULL` key.
         let skips_null_key = |condition: &Expr, holds: bool| {
-            new_rows.is_none() && leaves_key_null(condition, holds, &consumption.column)
+            new_rows.is_none() && leaves_key_null(condition, holds, &consumption.keys)
         };
         if writes_elsewhere
             || !trigger
@@ -198,11 +201,15 @@ pub(crate) fn consumptions<'db, DB: DatabaseLike>(
 }
 
 /// Whether a path on which `condition` evaluated to `holds` carries a `NULL`
-/// key in `column`, which no unique key compares.
-fn leaves_key_null(condition: &Expr, holds: bool, column: &str) -> bool {
+/// in a key column of `keys`, which no unique key compares.
+fn leaves_key_null(condition: &Expr, holds: bool, keys: &[(String, String)]) -> bool {
+    let names_key = |field| {
+        keys.iter()
+            .any(|(column, _)| names_new_field(field, column))
+    };
     match unwrapped(condition) {
-        Expr::IsNotNull(field) => !holds && names_new_field(field, column),
-        Expr::IsNull(field) => holds && names_new_field(field, column),
+        Expr::IsNotNull(field) => !holds && names_key(field),
+        Expr::IsNull(field) => holds && names_key(field),
         _ => false,
     }
 }
@@ -233,9 +240,10 @@ fn consumption_of<'db, DB: DatabaseLike>(
     // A strict function skips its body when an argument is `NULL`, which
     // only a `NULL` key may do.
     if called.null_input_behavior() != FunctionCalledOnNull::CalledOnNullInput
-        && !arguments
-            .iter()
-            .all(|argument| new_field(argument).is_some_and(|field| field == found.column))
+        && !arguments.iter().all(|argument| {
+            new_field(argument)
+                .is_some_and(|field| found.keys.iter().any(|(column, _)| field == *column))
+        })
     {
         return None;
     }
@@ -374,11 +382,12 @@ fn with_arguments<DB: DatabaseLike>(
 
 /// The consumption `statement` is, over one table other than `table`
 /// resolved on `path`. It is `UPDATE other SET ... WHERE column = NEW.key`,
-/// setting each column to a value built from literals and `NEW`'s fields,
-/// whose further `AND` conjuncts may read only the columns it sets, or
-/// `DELETE FROM other WHERE column = NEW.key`. In a statement trigger whose
-/// new transition table is `new_rows`, the key condition is `column IN
-/// (SELECT key FROM new_rows)` and the values are built from literals.
+/// with such a conjunct for each key column, setting each column to a value
+/// built from literals and `NEW`'s fields, whose further `AND` conjuncts may
+/// read only the columns it sets, or `DELETE FROM other WHERE column =
+/// NEW.key` with only such conjuncts. In a statement trigger whose new
+/// transition table is `new_rows`, each key condition is `column IN (SELECT
+/// key FROM new_rows)` and the values are built from literals.
 fn consuming_statement<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
@@ -412,22 +421,27 @@ fn consuming_statement<'db, DB: DatabaseLike>(
     if named == table {
         return None;
     }
-    let parts = conjuncts(selection);
-    let (position, (referenced, column)) = parts
-        .iter()
-        .enumerate()
-        .find_map(|(position, part)| Some((position, key_equality(part, new_rows)?)))?;
+    let mut keys = Vec::new();
+    let mut guards = Vec::new();
+    for part in conjuncts(selection) {
+        match key_equality(part, new_rows) {
+            Some((referenced, column)) => keys.push((column.into_owned(), referenced)),
+            None => guards.push(part),
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
     let effect = match assignments {
-        Some(assignments) => updated(assignments, &parts, position, new_rows.is_none())?,
-        None if parts.len() == 1 => Effect::Delete,
+        Some(assignments) => updated(assignments, &guards, new_rows.is_none())?,
+        None if guards.is_empty() => Effect::Delete,
         None => return None,
     };
     Some(Consumption {
         database,
         written: table,
-        column: column.into_owned(),
         table: named,
-        referenced,
+        keys,
         effect,
     })
 }
@@ -464,19 +478,12 @@ fn deleted_table(delete: &Delete) -> Option<((&ObjectName, &Option<TableAlias>),
 }
 
 /// The effect of an `UPDATE` setting `assignments` on the rows its `WHERE`
-/// conjuncts `parts` choose, the one at `position` naming the row, whose
-/// values may read `NEW` when `reads_new` is set.
-fn updated(
-    assignments: &[Assignment],
-    parts: &[&Expr],
-    position: usize,
-    reads_new: bool,
-) -> Option<Effect> {
-    let guards = parts
+/// conjuncts beside the key conditions, `guards`, keep, whose values may
+/// read `NEW` when `reads_new` is set.
+fn updated(assignments: &[Assignment], guards: &[&Expr], reads_new: bool) -> Option<Effect> {
+    let guards = guards
         .iter()
-        .enumerate()
-        .filter(|(other, _)| *other != position)
-        .map(|(_, part)| updated_condition(part))
+        .map(|guard| updated_condition(guard))
         .collect::<Option<Vec<Expr>>>()?;
     let mut set = Vec::new();
     for assignment in assignments {
@@ -710,12 +717,16 @@ fn stays_written<DB: DatabaseLike>(
             return Ok(false);
         }
     }
-    let (Some(key), Some(referenced)) = (
-        column_named(database, consumption.written, &consumption.column)?,
-        column_named(database, named, &consumption.referenced)?,
-    ) else {
-        return Ok(false);
-    };
+    let mut keys = Vec::new();
+    for (column, referenced) in &consumption.keys {
+        let (Some(key), Some(referenced)) = (
+            column_named(database, consumption.written, column)?,
+            column_named(database, named, referenced)?,
+        ) else {
+            return Ok(false);
+        };
+        keys.push((key, referenced));
+    }
     let mut assigned = Vec::new();
     for name in consumption.assigned() {
         let Some(column) = column_named(database, named, name)? else {
@@ -723,28 +734,35 @@ fn stays_written<DB: DatabaseLike>(
         };
         assigned.push(column);
     }
-    let follows_updates = trigger.events().iter().any(|event| {
-        matches!(event, TriggerEvent::Update(columns)
-            if columns.is_empty() || columns.iter().any(|column| stored(column) == consumption.column))
+    // An update of a key column moves the stored key, which the trigger
+    // consumes again only when it fires on the update of every key column.
+    let follows_updates = trigger.events().iter().any(|event| match event {
+        TriggerEvent::Update(columns) => {
+            columns.is_empty()
+                || consumption
+                    .keys
+                    .iter()
+                    .all(|(key, _)| columns.iter().any(|column| stored(column) == *key))
+        }
+        _ => false,
     });
     let (mut inserts, mut removes) = (false, false);
     for (_, role) in client_roles(database, deployment) {
         let on_named = named.privileges(acting(role), database)?;
-        if on_named.update.on_column(referenced)
+        if keys
+            .iter()
+            .any(|(_, referenced)| on_named.update.on_column(referenced))
             || assigned
                 .iter()
                 .any(|column| on_named.update.on_column(column))
         {
             return Ok(false);
         }
-        if !follows_updates
-            && consumption
-                .written
-                .privileges(acting(role), database)?
-                .update
-                .on_column(key)
-        {
-            return Ok(false);
+        if !follows_updates {
+            let on_written = consumption.written.privileges(acting(role), database)?;
+            if keys.iter().any(|(key, _)| on_written.update.on_column(key)) {
+                return Ok(false);
+            }
         }
         inserts |= on_named.insert.on_any_column();
         removes |= on_named.delete || on_named.truncate;
@@ -756,30 +774,48 @@ fn stays_written<DB: DatabaseLike>(
     if !inserts {
         return Ok(true);
     }
-    // A client inserting a second row with the naming value names the key
+    // A client inserting a second row with the naming values names the key
     // again, and a removed row comes back only once its referencing rows are
     // gone.
-    let unique = equality_keys(database, named)?
-        .iter()
-        .any(|columns| columns.as_slice() == [referenced]);
+    let unique = equality_keys(database, named)?.iter().any(|columns| {
+        columns
+            .iter()
+            .all(|column| keys.iter().any(|(_, referenced)| referenced == column))
+    });
     if !unique {
         return Ok(false);
     }
-    if !removes {
-        return Ok(true);
-    }
-    for foreign_key in consumption.written.foreign_keys(database)? {
-        if foreign_key.referenced_table(database)? == named
-            && key_pairs(database, foreign_key)?.contains(&(key, referenced))
-            && checked_whenever_set(database, foreign_key, key)?
-            && matches!(
+    Ok(!removes || held_while_referenced(database, consumption.written, named, &keys)?)
+}
+
+/// Whether a foreign key of `written` onto `named` over every pair of
+/// `keys` keeps each row of `named` a stored row references from being
+/// removed while that row stays stored.
+fn held_while_referenced<DB: DatabaseLike>(
+    database: &DB,
+    written: &DB::Table,
+    named: &DB::Table,
+    keys: &[(&DB::Column, &DB::Column)],
+) -> Result<bool, LookupError> {
+    for foreign_key in written.foreign_keys(database)? {
+        if foreign_key.referenced_table(database)? != named
+            || !matches!(
                 foreign_key.on_delete(database),
                 ReferentialAction::Restrict
                     | ReferentialAction::Cascade
                     | ReferentialAction::SetNull
             )
         {
-            return Ok(true);
+            continue;
+        }
+        let pairs = key_pairs(database, foreign_key)?;
+        if !keys.iter().all(|pair| pairs.contains(pair)) {
+            continue;
+        }
+        for (key, _) in keys {
+            if checked_whenever_set(database, foreign_key, key)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
