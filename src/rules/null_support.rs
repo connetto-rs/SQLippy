@@ -73,10 +73,10 @@ pub(crate) fn may_hold_null_where<DB: DatabaseLike>(
 }
 
 /// Whether a row of the table of `column` may hold `NULL` in it while it
-/// holds a value in `set`, which [`may_hold_null`] allows and the table's
-/// enforced and validated checks do not rule out, as `CHECK ((kind = 'root')
-/// = (parent IS NULL))` beside `CHECK ((kind = 'root') = (path IS NULL))`
-/// does for `path` while `parent` holds a value.
+/// holds a value in every column of `set`, which [`may_hold_null`] allows
+/// and the table's enforced and validated checks do not rule out, as `CHECK
+/// ((kind = 'root') = (parent IS NULL))` beside `CHECK ((kind = 'root') =
+/// (path IS NULL))` does for `path` while `parent` holds a value.
 ///
 /// # Errors
 ///
@@ -85,7 +85,7 @@ pub(crate) fn may_hold_null_where<DB: DatabaseLike>(
 pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
     database: &DB,
     column: &DB::Column,
-    set: &DB::Column,
+    set: &[&DB::Column],
 ) -> Result<bool, LookupError> {
     if !may_hold_null(database, column)? {
         return Ok(false);
@@ -106,11 +106,11 @@ pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
             column.stored_column_name().as_ref(),
         )))
     };
-    let held = Expr::IsNotNull(named(set));
-    checks.push(Assumption::Expression {
-        expression: &held,
+    let held: Vec<Expr> = set.iter().map(|set| Expr::IsNotNull(named(set))).collect();
+    checks.extend(held.iter().map(|expression| Assumption::Expression {
+        expression,
         outcomes: Outcomes::TRUE,
-    });
+    }));
     let null = Expr::IsNull(named(column));
     Ok(table
         .truth_under(database, &null, IdentifierCase::AsWritten, &checks)?

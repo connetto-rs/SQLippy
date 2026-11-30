@@ -1240,6 +1240,14 @@ fn a_composite_key_a_trigger_takes_out_of_the_checked_set_is_clean() {
         &NAMESPACED_RE_CREATING,
         &[
             (
+                "CHECK ((invitation_namespace_id IS NULL) = (invitation_id IS NULL)),",
+                "",
+            ),
+            NAMESPACED_RE_CREATING[0],
+            NAMESPACED_RE_CREATING[1],
+        ],
+        &[
+            (
                 "AFTER INSERT ON memberships",
                 "AFTER INSERT OR UPDATE OF invitation_namespace_id, invitation_id ON memberships",
             ),
@@ -1281,6 +1289,20 @@ fn a_composite_key_the_trigger_may_leave_in_the_checked_set_is_reported() {
                 "AFTER INSERT OR UPDATE OF invitation_id ON memberships",
             ),
             MOVING_NAMESPACE,
+        ],
+        &[
+            (
+                "REFERENCES invitations (namespace_id, id))",
+                "REFERENCES invitations (id, namespace_id) ON DELETE RESTRICT)",
+            ),
+            NAMESPACED_RE_CREATING[1],
+        ],
+        &[
+            (
+                "REFERENCES invitations (namespace_id, id))",
+                "REFERENCES invitations (namespace_id, id) ON DELETE RESTRICT NOT ENFORCED)",
+            ),
+            NAMESPACED_RE_CREATING[1],
         ],
     ] {
         assert!(reports_namespaced_invitation_key(edits), "{edits:?}");

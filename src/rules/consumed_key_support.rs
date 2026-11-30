@@ -797,6 +797,7 @@ fn held_while_referenced<DB: DatabaseLike>(
     named: &DB::Table,
     keys: &[(&DB::Column, &DB::Column)],
 ) -> Result<bool, LookupError> {
+    let hosts: Vec<&DB::Column> = keys.iter().map(|&(host, _)| host).collect();
     for foreign_key in written.foreign_keys(database)? {
         if foreign_key.referenced_table(database)? != named
             || !matches!(
@@ -809,13 +810,10 @@ fn held_while_referenced<DB: DatabaseLike>(
             continue;
         }
         let pairs = key_pairs(database, foreign_key)?;
-        if !keys.iter().all(|pair| pairs.contains(pair)) {
-            continue;
-        }
-        for (key, _) in keys {
-            if checked_whenever_set(database, foreign_key, key)? {
-                return Ok(true);
-            }
+        if keys.iter().all(|pair| pairs.contains(pair))
+            && checked_whenever_set(database, foreign_key, &hosts)?
+        {
+            return Ok(true);
         }
     }
     Ok(false)
