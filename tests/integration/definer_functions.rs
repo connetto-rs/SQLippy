@@ -7338,8 +7338,10 @@ fn a_row_read_through_a_with_items_set_meets_the_conditions_it_was_drawn_under()
 
 /// A definer per spelling of a row of `resources` joined by `user_id` to a
 /// row whose `id` lies in the set of `granting`, directly, through a derived
-/// table and through a `WITH` item.
-fn joined_to_granted(granting: &str) -> [String; 3] {
+/// table and through a `WITH` item, then as a semi-join testing `user_id`,
+/// or `user_id` and `role` as a row, against a subquery and against a `WITH`
+/// item.
+fn joined_to_granted(granting: &str) -> [String; 7] {
     [
         format!(
             "SELECT resource.id FROM public.resources granted
@@ -7357,6 +7359,29 @@ fn joined_to_granted(granting: &str) -> [String; 3] {
                  WHERE resource.id IN (SELECT * FROM granted))
              SELECT resource.id FROM owners JOIN public.resources resource
                ON resource.user_id = owners.user_id"
+        ),
+        format!(
+            "SELECT resource.id FROM public.resources resource
+             WHERE resource.user_id IN (SELECT granted.user_id FROM public.resources granted
+               WHERE granted.id IN (SELECT * FROM {granting}))"
+        ),
+        format!(
+            "WITH owners AS (SELECT granted.user_id FROM public.resources granted
+               WHERE granted.id IN (SELECT * FROM {granting}))
+             SELECT resource.id FROM public.resources resource
+             WHERE resource.user_id IN (SELECT * FROM owners)"
+        ),
+        format!(
+            "SELECT resource.id FROM public.resources resource
+             WHERE (resource.user_id, resource.role) IN (
+               SELECT granted.user_id, granted.role FROM public.resources granted
+               WHERE granted.id IN (SELECT * FROM {granting}))"
+        ),
+        format!(
+            "WITH owners AS (SELECT granted.user_id, granted.role FROM public.resources granted
+               WHERE granted.id IN (SELECT * FROM {granting}))
+             SELECT resource.id FROM public.resources resource
+             WHERE (resource.user_id, resource.role) IN (SELECT * FROM owners)"
         ),
     ]
 }
@@ -7377,46 +7402,45 @@ fn owners_helper(owned: &str) -> String {
 
 #[test]
 fn a_row_joined_to_a_row_tested_against_a_set_is_in_the_set_that_row_witnesses() {
-    let [direct, derived, item] = joined_to_granted("authz.allowed('reader')");
-    let [listed_direct, listed_derived, listed_item] = joined_to_granted("authz.listed()");
+    let direct = joined_to_granted("authz.allowed('reader')");
+    let listed = joined_to_granted("authz.listed()");
+    let bodies: Vec<&str> = direct.iter().chain(&listed).map(String::as_str).collect();
     assert_eq!(
         reported_over_allowed(
             &owners_helper(""),
             "id IN (SELECT authz.allowed('reader'))
              OR user_id IN (SELECT * FROM authz.owners('reader'))",
-            &[
-                &direct,
-                &derived,
-                &item,
-                &listed_direct,
-                &listed_derived,
-                &listed_item
-            ]
+            &bodies
         ),
         [
-            "visible_3(authz.role)",
-            "visible_4(authz.role)",
-            "visible_5(authz.role)"
+            "visible_10(authz.role)",
+            "visible_11(authz.role)",
+            "visible_12(authz.role)",
+            "visible_13(authz.role)",
+            "visible_7(authz.role)",
+            "visible_8(authz.role)",
+            "visible_9(authz.role)"
         ]
     );
 }
 
 #[test]
 fn a_joined_witness_meets_the_conditions_its_row_was_drawn_under() {
-    let [direct, derived, item] = joined_to_granted("authz.allowed(min_role)");
+    let spellings = joined_to_granted("authz.allowed(min_role)");
+    let spellings: Vec<&str> = spellings.iter().map(String::as_str).collect();
     let owned = owners_helper(" AND resource.user_id = current_setting('app.user_id', true)");
     assert_eq!(
         reported_over_allowed(
             &owned,
             "user_id IN (SELECT * FROM authz.owners('reader'))",
-            &[&direct, &derived, &item]
+            &spellings
         ),
         Vec::<String>::new()
     );
     let reported: Vec<String> = reported_over_allowed(
         &owned,
         "user_id IN (SELECT * FROM authz.owners('admin'))",
-        &[&direct, &derived, &item],
+        &spellings,
     )
     .into_iter()
     .filter(|function| function.starts_with("visible_"))
@@ -7426,7 +7450,11 @@ fn a_joined_witness_meets_the_conditions_its_row_was_drawn_under() {
         [
             "visible_0(authz.role)",
             "visible_1(authz.role)",
-            "visible_2(authz.role)"
+            "visible_2(authz.role)",
+            "visible_3(authz.role)",
+            "visible_4(authz.role)",
+            "visible_5(authz.role)",
+            "visible_6(authz.role)"
         ]
     );
 }
@@ -7475,9 +7503,17 @@ fn a_row_drawn_from_a_joined_arm_carries_the_set_its_witness_is_in() {
             "reach_0(authz.role)",
             "reach_1(authz.role)",
             "reach_2(authz.role)",
+            "reach_3(authz.role)",
+            "reach_4(authz.role)",
+            "reach_5(authz.role)",
+            "reach_6(authz.role)",
             "visible_0(authz.role)",
             "visible_1(authz.role)",
-            "visible_2(authz.role)"
+            "visible_2(authz.role)",
+            "visible_3(authz.role)",
+            "visible_4(authz.role)",
+            "visible_5(authz.role)",
+            "visible_6(authz.role)"
         ]
     );
 }

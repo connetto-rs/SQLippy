@@ -61,8 +61,9 @@ use crate::{
         helper_set_support::HelperSets,
         implication_support::{
             Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, admits, alternatives,
-            clause_implies, filters_nothing, is_within, keeps_existence, left_to_prove,
-            limits_nothing, membership, parameter, parameter_ordinal, renamed, stated, witnessed,
+            clause_implies, every_row_of, filters_nothing, is_within, keeps_existence,
+            left_to_prove, limits_nothing, membership, parameter, parameter_ordinal, renamed,
+            stated, witnessed,
         },
         inline_support::selected_expression,
         key_support::{binds, equality_keys, key_pairs, no_inheritors},
@@ -3098,11 +3099,13 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     ) -> Result<Filters<'e>, LookupError> {
         let filter: Vec<&Expr> = select.selection.iter().flat_map(conjuncts).collect();
         let mut sources = self.sources(select, owners);
-        let found: Vec<&Select> = filter.iter().copied().filter_map(semi_join).collect();
+        let found: Vec<&Select> = filter
+            .iter()
+            .filter_map(|condition| self.found_select(condition, owners, true))
+            .collect();
         let nested: Vec<Source<'_>> = filter
             .iter()
-            .copied()
-            .filter_map(unscoped_semi_join)
+            .filter_map(|condition| self.found_select(condition, owners, false))
             .flat_map(|found| self.sources(found, owners))
             .collect();
         let merges = self.merges(select, &sources)?;
@@ -3150,8 +3153,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let found = filters
             .filter
             .iter()
-            .copied()
-            .filter_map(unscoped_semi_join);
+            .filter_map(|condition| self.found_select(condition, &filters.owners, false));
         let mut stored = Vec::new();
         for from in filters
             .from
@@ -3188,7 +3190,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             sources: &filters.sources,
         };
         let dropping = filters.dropping(&resolver, position);
-        let mut equalities = Equalities::of(&resolver, &dropping, position)?;
+        let mut equalities = Equalities::of(&resolver, &dropping, position, |condition| {
+            self.found_select(condition, &filters.owners, true)
+        })?;
         equalities.follow_keys(
             self.body.confinement.database,
             &self.stored_relations(filters)?,
@@ -3269,8 +3273,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let found = filters
             .filter
             .iter()
-            .copied()
-            .filter_map(unscoped_semi_join);
+            .filter_map(|condition| self.found_select(condition, &filters.owners, false));
         for select in iter::once(filters.from).chain(found.map(|select| select.from.as_slice())) {
             self.found_tables(select, &filters.sources, relation, &mut joined, &mut read);
         }
@@ -3286,13 +3289,16 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .map(|(conjunct, _)| format!("({})", written(&conjunct)))
             .collect();
         for conjunct in &filters.filter {
-            if let Expr::In { expr, .. } = unnested(conjunct)
-                && let Some((projected, _)) = semi_join(conjunct).and_then(carried_column)
-                && let Some((tested, tested_joined)) = write(expr)
-                && let Some((projected, projected_joined)) = write(projected)
-                && (tested_joined || projected_joined)
-            {
-                conditions.push(format!("{tested} = {projected}"));
+            let Some(found) = self.found_select(conjunct, &filters.owners, true) else {
+                continue;
+            };
+            for (tested, projected) in carried_pairs(conjunct, found) {
+                if let Some((tested, tested_joined)) = write(tested)
+                    && let Some((projected, projected_joined)) = write(projected)
+                    && (tested_joined || projected_joined)
+                {
+                    conditions.push(format!("{tested} = {projected}"));
+                }
             }
         }
         if conditions.is_empty() {
@@ -3507,6 +3513,27 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .iter()
             .find(|owner| ptr::eq(**owner, binding.owner))?;
         Some(owner.with.as_ref()?.cte_tables[binding.item].query.as_ref())
+    }
+
+    /// The `SELECT` that `condition`, an `EXISTS` or `IN` over a query, finds
+    /// a row of that passes its `WHERE` whenever `condition` holds, reading a
+    /// query that yields every row of a `WITH` item among those of `owners`
+    /// as the item's body. `scoped` admits a query holding a `WITH` of its
+    /// own, whose names may not resolve as they do around it.
+    fn found_select<'e>(
+        &self,
+        condition: &'e Expr,
+        owners: &[&'e Query],
+        scoped: bool,
+    ) -> Option<&'e Select> {
+        let query = semi_joined(condition)?;
+        let query = every_row_of(query)
+            .and_then(|name| self.item_body(name, owners))
+            .unwrap_or(query);
+        if !scoped && query.with.is_some() {
+            return None;
+        }
+        witnessed(query)
     }
 
     /// The stored table `relation` reads every row of under its own column
@@ -4110,7 +4137,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .collect();
         let mut found = Vec::new();
         for condition in &filters.filter {
-            if let Some(select) = semi_join(condition) {
+            if let Some(select) = self.found_select(condition, &filters.owners, true) {
                 found.push(self.filters(select, &[], owners)?);
             }
         }
@@ -5495,36 +5522,40 @@ impl<'r> Node<'r> {
 }
 
 impl<'r> Equalities<'r> {
-    /// The classes the conditions `a.x = b.y` and `a.x IN (SELECT b.y …)`
-    /// among `filters` form, with those the `USING` joins `resolver` reads
+    /// The classes the conditions `a.x = b.y`, `a.x IN (SELECT b.y …)` and
+    /// `(a.x, a.z) IN (SELECT b.y, b.w …)` among `filters` form, the query
+    /// of an `IN` as `found` reads it, with those the `USING` joins `resolver` reads
     /// form for the relation at `position` of its `FROM` item. A `USING`
     /// join holds the merged column equal to the column of each relation it
     /// merges whose row is present, and the column of its first join equal
     /// on both sides wherever that join drops rows of the relation.
-    fn of<DB: DatabaseLike>(
+    fn of<'x, DB: DatabaseLike>(
         resolver: &Resolver<'r, '_, '_, DB>,
-        filters: &[(Clause, &Expr)],
+        filters: &[(Clause, &'x Expr)],
         position: usize,
+        found: impl Fn(&'x Expr) -> Option<&'x Select>,
     ) -> Result<Self, LookupError> {
         let mut equalities = Self::default();
         for &(_, filter) in filters {
-            let (left, right) = match unnested(filter) {
+            let pairs = match unnested(filter) {
                 Expr::BinaryOp {
                     left,
                     op: BinaryOperator::Eq,
                     right,
-                } => (left.as_ref(), right.as_ref()),
-                Expr::In { expr, .. } => match semi_join(filter).and_then(carried_column) {
-                    Some((projected, _)) => (expr.as_ref(), projected),
+                } => vec![(left.as_ref(), right.as_ref())],
+                Expr::In { .. } => match found(filter) {
+                    Some(select) => carried_pairs(filter, select),
                     None => continue,
                 },
                 _ => continue,
             };
-            if let (Some((left, kind)), Some((right, other))) =
-                (resolver.equated(left)?, resolver.equated(right)?)
-                && kind == other
-            {
-                equalities.link(left, right);
+            for (left, right) in pairs {
+                if let (Some((left, kind)), Some((right, other))) =
+                    (resolver.equated(left)?, resolver.equated(right)?)
+                    && kind == other
+                {
+                    equalities.link(left, right);
+                }
             }
         }
         let from = resolver.from;
@@ -8325,6 +8356,27 @@ fn carried_column(select: &Select) -> Option<(&Expr, &[Ident])> {
     projected_column(item).filter(|_| plain(select))
 }
 
+/// Each value `condition`, an `IN` over `found`, tests with the column
+/// `found` projects for it: the value with the only column, or each field
+/// of a row with the column at its position.
+fn carried_pairs<'e>(condition: &'e Expr, found: &'e Select) -> Vec<(&'e Expr, &'e Expr)> {
+    let Expr::In { expr, .. } = unnested(condition) else {
+        return Vec::new();
+    };
+    if let Expr::Tuple(fields) = expr.as_ref() {
+        return carried_row(found)
+            .filter(|projected| projected.len() == fields.len())
+            .map_or_default(|projected| {
+                fields
+                    .iter()
+                    .zip(projected)
+                    .map(|(field, (column, _))| (field, column))
+                    .collect()
+            });
+    }
+    carried_column(found).map_or_default(|(column, _)| vec![(expr.as_ref(), column)])
+}
+
 /// The column references a `SELECT` projects, in order, with the parts of
 /// their names, when it projects nothing else and each row its `FROM` and
 /// filters leave yields one row holding them, with no grouping, aggregate
@@ -8572,14 +8624,6 @@ fn projected_column(item: &SelectItem) -> Option<(&Expr, &[Ident])> {
 /// a row of that passes its `WHERE` whenever `condition` holds.
 fn semi_join(condition: &Expr) -> Option<&Select> {
     witnessed(semi_joined(condition)?)
-}
-
-/// [`semi_join`] when its query holds no `WITH` of its own, so that each
-/// name it reads resolves as it would around it.
-fn unscoped_semi_join(condition: &Expr) -> Option<&Select> {
-    semi_joined(condition)
-        .filter(|query| query.with.is_none())
-        .and_then(witnessed)
 }
 
 /// The query of `condition`, an `EXISTS` or `IN` that holds when it finds
