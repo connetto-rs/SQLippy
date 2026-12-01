@@ -337,6 +337,9 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     /// The key columns mapped onto each unique key of the referenced table
     /// whose columns the key references.
     row_keys: Vec<u64>,
+    /// The conditions whose rows the permissive `SELECT` policies of the
+    /// referenced table are declared to admit.
+    readable: Vec<&'a Expr>,
     /// Whether a `NULL` key column skips the check, as it does for a foreign
     /// key and for a unique key whose `NULL` values are distinct.
     null_skips: bool,
@@ -390,6 +393,12 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         } else {
             None
         };
+        let readable = deployment
+            .readable_rows(
+                &schema_of(database, parent.stored_table_schema()),
+                &parent.stored_table_name(),
+            )
+            .collect();
         Ok(Self {
             database,
             deployment,
@@ -397,6 +406,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             key_columns,
             referenced_columns,
             row_keys,
+            readable,
             null_skips,
             null_forcing,
             principal_columns: 0,
@@ -921,8 +931,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// Whether every row of the referenced table the key can match passes
     /// the `SELECT` policies `read`, for every row `written` admits, or every
-    /// row when no gate applies, meeting each of `guards`. Policies `role`
-    /// may not evaluate pass no row.
+    /// row when no gate applies, meeting each of `guards`. A row meeting a
+    /// condition whose rows the permissive policies are declared to admit
+    /// passes them. Policies `role` may not evaluate pass no row.
     fn reads_matched_rows(
         &self,
         written: Option<&RowGate<'_, DB::Policy>>,
@@ -944,6 +955,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         admits(
             gates,
             &reading,
+            &self.readable,
             |condition| is_tautology(self.database, self.parent, condition),
             |condition| reading.gate_implies(written, condition),
         )

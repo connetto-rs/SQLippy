@@ -86,7 +86,10 @@ use crate::{
 /// an alias naming that column, as `SELECT g.id FROM f() g (id)`, selects
 /// the call, and so does a body selecting every column of a call in order
 /// through an alias, as `SELECT g.namespace_id, g.id FROM f() g` when `f`
-/// returns those two columns.
+/// returns those two columns. A condition declared with
+/// [`Deployment::with_readable_rows`](crate::deployment::Deployment::with_readable_rows)
+/// counts as one more permissive `SELECT` policy of its table for a role
+/// meeting one.
 /// A check may draw the key from the rows of a set-returning `LANGUAGE sql`
 /// helper, as `IN (SELECT helper())`, `= ANY (ARRAY(SELECT helper()))` or
 /// `IN (SELECT ... FROM helper())`. Every arm of the helper's body must then
