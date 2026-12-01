@@ -8,9 +8,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, PolicyLike, TableLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{
-    BinaryOperator, CreatePolicyType, Expr, InTarget, Query, UnaryOperator, Value, Visitor,
-};
+use sqlparser::ast::{CreatePolicyType, Expr, InTarget, Query, UnaryOperator, Value, Visitor};
 
 use crate::{
     deployment::{Declaration, Deployment},
@@ -21,7 +19,7 @@ use crate::{
         authority_support::{TableColumn, authority_columns, credential_compared, is_literal},
         grant_support::withheld,
         policy_support::{
-            Command, Stage, applied, conjuncts, covers, disjuncts, is_column_reference,
+            Command, Stage, applied, conjuncts, covers, disjuncts, equated, is_column_reference,
             policy_roles,
         },
     },
@@ -122,20 +120,19 @@ fn fixes<DB: DatabaseLike>(
 ) -> Result<bool, LookupError> {
     let pinned = |value: &Expr| is_literal(value) && !is_true(value);
     for conjunct in conjuncts(expression) {
+        for (left, right) in equated(conjunct) {
+            if (pinned(right) && names_attribute(database, scope, attribute, left)?)
+                || (pinned(left) && names_attribute(database, scope, attribute, right)?)
+            {
+                return Ok(true);
+            }
+        }
         let fixed = match conjunct {
             Expr::UnaryOp {
                 op: UnaryOperator::Not,
                 expr: column,
             }
             | Expr::IsFalse(column) => names_attribute(database, scope, attribute, column)?,
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } => {
-                (pinned(right) && names_attribute(database, scope, attribute, left)?)
-                    || (pinned(left) && names_attribute(database, scope, attribute, right)?)
-            }
             Expr::In {
                 expr: column,
                 target: InTarget::List(list),

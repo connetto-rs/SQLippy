@@ -151,6 +151,14 @@ fn a_parent_write_a_deferred_check_refuses_when_stray_is_not_reported() {
             "EXECUTE FUNCTION check_grantee_subtype();
              ALTER TABLE grantees ENABLE ROW LEVEL SECURITY;",
         )],
+        &[(
+            "grantee.id = NEW.id AND grantee.kind = NEW.kind",
+            "(grantee.id, grantee.kind) = (NEW.id, NEW.kind)",
+        )],
+        &[(
+            "WHERE principal.id = NEW.id)",
+            "WHERE (principal.id, principal.kind) = (NEW.id, NEW.kind))",
+        )],
     ] {
         let found = diagnostics(&edited(GUARDED_SUBTYPE, edits));
         assert_eq!(found, Vec::<String>::new(), "{edits:?}");

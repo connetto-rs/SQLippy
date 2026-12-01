@@ -24,7 +24,7 @@ use crate::{
         guarded_parent_support::sole_relation,
         key_support::equality_keys,
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
-        policy_support::{conjuncts, sql_query_body, unnested},
+        policy_support::{equalities, sql_query_body, unnested},
         trigger_support::{
             evaluated, fires_on_insert, fires_on_update, new_field, row_trigger, stored,
             triggers_with_functions,
@@ -218,15 +218,7 @@ impl<'db, DB: DatabaseLike> Tests<'db, DB> {
             _ => None,
         };
         let mut matched = Vec::new();
-        for conjunct in conjuncts(selection) {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = unnested(conjunct)
-            else {
-                continue;
-            };
+        for (left, right) in equalities(selection) {
             for (side, value) in [(left, right), (right, left)] {
                 if let Some(named) = column(side)
                     && scope.field(self.database, value).as_ref() == Some(&named)

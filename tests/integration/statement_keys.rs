@@ -83,6 +83,10 @@ fn order_keys_and_unread_tables_are_read_as_postgresql_does() {
                 "SELECT id FROM customers WHERE EXISTS (SELECT * FROM orders LIMIT 1)",
                 &[],
             ),
+            (
+                "SELECT id FROM orders WHERE (id, prio) = ($1, 2) LIMIT 1",
+                &[],
+            ),
         ],
     );
 }
@@ -455,6 +459,10 @@ fn an_outer_join_read_elsewhere_or_matching_one_row_passes() {
             ),
             (
                 "SELECT o.id FROM orders AS o LEFT JOIN tags AS t ON t.order_id = o.id AND t.tag = 'x'",
+                &[],
+            ),
+            (
+                "SELECT o.id FROM orders AS o LEFT JOIN tags AS t ON (t.order_id, t.tag) = (o.id, 'x')",
                 &[],
             ),
             (

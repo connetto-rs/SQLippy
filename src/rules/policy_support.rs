@@ -570,15 +570,23 @@ pub(crate) fn disjuncts(expression: &Expr) -> Vec<&Expr> {
 /// Empty for any other conjunct.
 pub(crate) fn equated(conjunct: &Expr) -> Vec<(&Expr, &Expr)> {
     let mut pairs = Vec::new();
-    if let Expr::BinaryOp {
+    push_equated(conjunct, &mut pairs);
+    pairs
+}
+
+/// Appends the operand pairs [`equated`] reads from `conjunct`, returning
+/// whether it is an equality.
+fn push_equated<'e>(conjunct: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) -> bool {
+    let Expr::BinaryOp {
         left,
         op: BinaryOperator::Eq,
         right,
     } = unnested(conjunct)
-    {
-        fields(left, right, &mut pairs);
-    }
-    pairs
+    else {
+        return false;
+    };
+    fields(left, right, pairs);
+    true
 }
 
 /// Appends the pairs of fields `left = right` equates, through rows of
@@ -592,6 +600,27 @@ fn fields<'e>(left: &'e Expr, right: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Ex
         }
         _ => pairs.push((left, right)),
     }
+}
+
+/// The operand pairs the equalities of the `AND` chain of an expression
+/// equate, as [`equated`] reads each conjunct.
+pub(crate) fn equalities(expression: &Expr) -> Vec<(&Expr, &Expr)> {
+    let mut pairs = Vec::new();
+    for conjunct in conjuncts(expression) {
+        push_equated(conjunct, &mut pairs);
+    }
+    pairs
+}
+
+/// The operand pairs the `AND` chain of an expression equates, as
+/// [`equated`] reads each conjunct, or `None` when one of its conjuncts is
+/// not an equality.
+pub(crate) fn only_equalities(expression: &Expr) -> Option<Vec<(&Expr, &Expr)>> {
+    let mut pairs = Vec::new();
+    conjuncts(expression)
+        .into_iter()
+        .all(|conjunct| push_equated(conjunct, &mut pairs))
+        .then_some(pairs)
 }
 
 /// The operands of the `operator` chain of an expression, through

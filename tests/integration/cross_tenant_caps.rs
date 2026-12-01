@@ -251,6 +251,8 @@ fn composite_tenant_keys_require_every_column_equal() {
         "resources JOIN caps ON caps.id = cap_id
            AND caps.organization_id = resources.organization_namespace_id
            AND caps.organization_namespace_id = resources.organization_id",
+        // A row-value equality pins the cap and equates one tenant column.
+        "resources JOIN caps ON (caps.id, caps.organization_id) = (cap_id, resources.organization_id)",
     ] {
         assert!(reported(from), "{from}");
     }
@@ -262,6 +264,8 @@ fn composite_tenant_keys_require_every_column_equal() {
         "resources JOIN caps USING (organization_id)
            WHERE caps.id = cap_id AND caps.organization_namespace_id = resources.organization_namespace_id",
         "resources NATURAL JOIN caps WHERE caps.id = cap_id",
+        "resources JOIN caps ON (caps.id, caps.organization_namespace_id, caps.organization_id)
+           = (cap_id, resources.organization_namespace_id, resources.organization_id)",
     ] {
         assert!(!reported(from), "{from}");
     }

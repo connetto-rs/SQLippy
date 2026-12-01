@@ -9,8 +9,8 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, FromTable, ReferentialAction, Statement, TableFactor, TableWithJoins,
-    TriggerEvent, TriggerPeriod,
+    Expr, FromTable, ReferentialAction, Statement, TableFactor, TableWithJoins, TriggerEvent,
+    TriggerPeriod,
 };
 use sqlparser_plpgsql::embedded::NodeKind;
 
@@ -21,7 +21,7 @@ use crate::{
         cte_support::stored_table,
         key_support::{identifying_keys, key_pairs},
         plpgsql_flow_support::plpgsql_block,
-        policy_support::{conjuncts, unnested},
+        policy_support::{only_equalities, unnested},
         trigger_support::{fires_for_clients, record_field, row_trigger, shadows_record, stored},
     },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
@@ -293,28 +293,15 @@ fn deletes_parent<DB: DatabaseLike>(
             })
             .map(|&(_, referenced)| referenced)
     };
+    let Some(equated) = only_equalities(selection) else {
+        return Ok(false);
+    };
     let mut pinned = Vec::new();
-    for conjunct in conjuncts(selection) {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = conjunct
-        else {
+    for (left, right) in equated {
+        let Some(referenced) = paired(left, right).or_else(|| paired(right, left)) else {
             return Ok(false);
         };
-        let sides: Vec<(&Expr, &Expr)> = match (unnested(left), unnested(right)) {
-            (Expr::Tuple(left), Expr::Tuple(right)) if left.len() == right.len() => {
-                left.iter().zip(right).collect()
-            }
-            (left, right) => vec![(left, right)],
-        };
-        for (left, right) in sides {
-            let Some(referenced) = paired(left, right).or_else(|| paired(right, left)) else {
-                return Ok(false);
-            };
-            pinned.push(referenced);
-        }
+        pinned.push(referenced);
     }
     let mut keys = identifying_keys(database, parent)?;
     keys.push(foreign_key.referenced_columns(database)?.collect());

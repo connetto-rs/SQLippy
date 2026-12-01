@@ -48,6 +48,10 @@ fn a_check_matching_every_returned_column_is_reported_with_the_row_test() {
             "(t.id, 'viewer') IN (SELECT * FROM pairs(owner) AS p)",
         ),
         (
+            "EXISTS (SELECT 1 FROM pairs(owner) AS p WHERE (p.resource_id, p.permission) = (t.id, 'viewer'))",
+            "(t.id, 'viewer') IN (SELECT * FROM pairs(owner) AS p)",
+        ),
+        (
             "EXISTS (SELECT * FROM pairs(owner) AS p WHERE 'viewer' = permission AND (t.id = p.resource_id))",
             "(t.id, 'viewer') IN (SELECT * FROM pairs(owner) AS p)",
         ),
