@@ -17,7 +17,7 @@ use sql_traits::{
     structs::{
         Assumption, ColumnBinding, ColumnDefinition, ExpressionContext, ExpressionScope,
         ExpressionTruth, FunctionResultType, IdentifierCase, OperandType, Outcomes, Raising,
-        RowStatement, RowVersion, TargetName, TriggerEnablement, WrittenCall,
+        RowStatement, RowVersion, TargetName, TriggerEnablement, TypeCategory, WrittenCall,
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
@@ -1209,8 +1209,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     }
 
     /// The values each input parameter of `function` may hold, in the order
-    /// `$n` counts them. A parameter of an enum type holds its labels, and
-    /// `NULL` unless the function is `STRICT`, and one of another type `None`.
+    /// `$n` counts them. A parameter of an enum type holds its labels, one of
+    /// a boolean type `true` and `false`, either also `NULL` unless the
+    /// function is `STRICT`, and one of another type `None`.
     fn parameter_values(
         &self,
         function: &'a DB::Function,
@@ -1234,21 +1235,30 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 values.push(None);
                 continue;
             };
-            values.push(
+            let literals = if self
+                .database
+                .type_facts(type_name.clone())
+                .is_some_and(|facts| facts.category() == TypeCategory::BOOLEAN)
+            {
+                Some(vec![
+                    Expr::Value(Value::Boolean(true).into()),
+                    Expr::Value(Value::Boolean(false).into()),
+                ])
+            } else {
                 user_type_named(self.database, &type_name)
                     .and_then(UserDefinedTypeLike::enumeration)
-                    .map(|enumeration| ParameterValues {
-                        labels: enumeration
+                    .map(|enumeration| {
+                        enumeration
                             .into_members()
                             .map(|member| {
                                 Expr::Value(
                                     Value::SingleQuotedString(member.label().to_owned()).into(),
                                 )
                             })
-                            .collect(),
-                        null,
-                    }),
-            );
+                            .collect()
+                    })
+            };
+            values.push(literals.map(|literals| ParameterValues { literals, null }));
         }
         Ok(values)
     }

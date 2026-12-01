@@ -7064,6 +7064,44 @@ fn a_null_parameter_confines_only_through_a_strict_function() {
     );
 }
 
+/// [`role_ladder`] declaring `authz.audience_resources_with(r, audiences)`
+/// within `authz.resources_with(r)` for every role `r` and each value of
+/// `audiences`.
+fn audience_ladder(audiences: &[&str]) -> Deployment {
+    let mut deployment = role_ladder();
+    for role in ["admin", "writer", "reader"] {
+        for value in audiences {
+            deployment = deployment
+                .with_set_within(
+                    &format!("authz.audience_resources_with('{role}', {value})"),
+                    &format!("authz.resources_with('{role}')"),
+                )
+                .expect("both sets parse");
+        }
+    }
+    deployment
+}
+
+#[test]
+fn a_boolean_parameter_confines_when_both_values_are_within_the_policys_set() {
+    let functions = "
+        CREATE FUNCTION authz.audience_resources_with(min_role authz.role, audiences BOOLEAN)
+          RETURNS SETOF INT LANGUAGE sql STABLE STRICT SECURITY DEFINER
+          SET search_path = pg_catalog, pg_temp AS $$ SELECT 1 $$;
+        CREATE FUNCTION audience_reach(min_role authz.role, audiences BOOLEAN) RETURNS SETOF INT
+          LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+            SELECT resource.id FROM public.resources resource
+            WHERE resource.id IN (SELECT authz.audience_resources_with(min_role, audiences)) $$;";
+    assert_eq!(
+        exposed_over_role_sets(audience_ladder(&["true", "false"]), functions),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        exposed_over_role_sets(audience_ladder(&["true"]), functions),
+        ["audience_reach(authz.role, BOOLEAN)"]
+    );
+}
+
 #[test]
 fn a_parameter_confines_nothing_unless_it_is_an_enum_no_column_shadows() {
     assert_eq!(

@@ -33,10 +33,10 @@ pub(crate) enum Term {
     Parameter(usize),
 }
 
-/// The values an input parameter of an enum type may hold.
+/// The values an input parameter of an enum or boolean type may hold.
 pub(crate) struct ParameterValues {
-    /// Each label of the enum, as a string literal.
-    pub(crate) labels: Vec<Expr>,
+    /// Each label of the enum as a string literal, or `true` and `false`.
+    pub(crate) literals: Vec<Expr>,
     /// Whether the parameter may also be `NULL`, as in a function that runs
     /// on `NULL` input.
     pub(crate) null: bool,
@@ -95,7 +95,7 @@ pub(crate) trait Columns {
     }
 
     /// The values the input parameter at `ordinal` may hold, `None` for one
-    /// whose type is no enum.
+    /// whose type is neither an enum nor a boolean.
     fn parameter_values(&self, _ordinal: usize) -> Option<&ParameterValues> {
         None
     }
@@ -1607,9 +1607,9 @@ fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Value) -> b
 
 /// Whether every value `narrower` yields is one `wider` yields, whatever
 /// value each input parameter it reads holds. A parameter of an enum type
-/// takes each label in turn, and a `NULL` one passes only to a call returning
-/// `NULL` on `NULL` input, which yields no value. A parameter of any other
-/// type proves nothing.
+/// takes each label in turn and one of a boolean type `true` and `false`,
+/// and a `NULL` one passes only to a call returning `NULL` on `NULL` input,
+/// which yields no value. A parameter of any other type proves nothing.
 pub(crate) fn is_within<C: Columns>(
     columns: &C,
     narrower: &Expr,
@@ -1647,9 +1647,9 @@ pub(crate) fn is_within<C: Columns>(
         let _ = walk_expressions_mut(&mut expanded, |expression| {
             if let Some(ordinal) = parameter_ordinal(expression)
                 && let Some(position) = ordinals.iter().position(|&seen| seen == ordinal)
-                && let Some(label) = values[position].labels.get(choice[position])
+                && let Some(literal) = values[position].literals.get(choice[position])
             {
-                *expression = label.clone();
+                *expression = literal.clone();
             }
             ControlFlow::<()>::Continue(())
         });
@@ -1657,7 +1657,7 @@ pub(crate) fn is_within<C: Columns>(
             return Ok(false);
         }
         let Some(position) = (0..choice.len())
-            .find(|&position| choice[position] + 1 < values[position].labels.len())
+            .find(|&position| choice[position] + 1 < values[position].literals.len())
         else {
             return Ok(true);
         };
