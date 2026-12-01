@@ -12,8 +12,8 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
-    AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity,
-    Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity, Ident,
+    ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
     TableAlias, TableFactor, TableFunctionArgs, Value, Visitor, WildcardAdditionalOptions,
 };
 
@@ -22,8 +22,8 @@ use crate::{
     rules::{
         existence_oracle_support::{identifier, resolves_alike},
         implication_support::{
-            filters_nothing, limits_nothing, parameter_ordinal, projected_row, renamed_column_call,
-            select_members,
+            aliased_columns, column_of, filters_nothing, limits_nothing, parameter_ordinal,
+            projected_row, select_members,
         },
         ladder_support::{Ladders, called, listed_arguments, positional_arguments},
         literal_support::literal,
@@ -253,9 +253,8 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     }
 
     /// The expression yielding the rows of the arm `arm`, as
-    /// [`select_members`] or [`projected_row`] reads a select, or the call a
-    /// select projects the one column of through an alias naming that
-    /// column, when the call yields one column.
+    /// [`select_members`], [`projected_row`] or [`Self::renamed_columns`]
+    /// reads a select.
     fn arm_members<'q>(&self, arm: &'q SetExpr) -> Result<Option<Cow<'q, Expr>>, LookupError> {
         match arm {
             SetExpr::Select(select) => {
@@ -265,36 +264,71 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
                 if let Some(row) = projected_row(select) {
                     return Ok(Some(Cow::Owned(row)));
                 }
-                let Some(call) = renamed_column_call(select) else {
-                    return Ok(None);
-                };
-                Ok(self
-                    .yields_one_column(&call)?
-                    .then_some(Cow::Owned(Expr::Function(call))))
+                Ok(self.renamed_columns(select)?.map(Cow::Owned))
             }
             SetExpr::Query(query) => self.body_members(query),
             _ => Ok(None),
         }
     }
 
-    /// Whether `call` reaches one set-returning function whose rows have
-    /// one column, a built-in scalar it returns a set of or the one column
-    /// it declares.
-    fn yields_one_column(&self, call: &Function) -> Result<bool, LookupError> {
-        let Some(function) = called(self.database, call)?.filter(|function| function.returns_set())
-        else {
-            return Ok(false);
+    /// The expression yielding the rows of `select`, when it reads one
+    /// set-returning call alone under an alias renaming its leading columns,
+    /// projects columns of the call through that alias and filters nothing.
+    /// Each projected name stands for the column the call declares at the
+    /// position the alias exposes that name, so one projected column reads
+    /// as `(call).column` and several as the row [`projected_row`] writes.
+    /// A call returning a set of a built-in scalar yields its own rows when
+    /// the alias names its one column and `select` projects it.
+    fn renamed_columns(&self, select: &Select) -> Result<Option<Expr>, LookupError> {
+        if !filters_nothing(select) {
+            return Ok(None);
+        }
+        let Some((call, alias, projected)) = aliased_columns(select) else {
+            return Ok(None);
         };
-        let mut returned = function.returned_columns(self.database);
-        Ok(match (returned.next(), returned.next()) {
-            (Some(_), None) => true,
-            (None, _) => function
+        let Some(function) =
+            called(self.database, &call)?.filter(|function| function.returns_set())
+        else {
+            return Ok(None);
+        };
+        let declared: Vec<String> = function
+            .returned_columns(self.database)
+            .map(|(name, _)| normalize_identifier(name.name(), name.name_is_quoted()).into_owned())
+            .collect();
+        let renamed = alias.columns.iter().map(|column| {
+            normalize_identifier(&column.name.value, column.name.quote_style.is_some())
+        });
+        if declared.is_empty() {
+            let scalar = function
                 .return_type_name(self.database)
                 .as_deref()
                 .and_then(|name| name.strip_prefix("SETOF "))
-                .is_some_and(|element| scalar_family(element).is_some()),
-            _ => false,
-        })
+                .is_some_and(|element| scalar_family(element).is_some());
+            return Ok((scalar && renamed.eq(projected.iter().map(String::as_str)))
+                .then_some(Expr::Function(call)));
+        }
+        let Some(kept) = declared.get(alias.columns.len()..) else {
+            return Ok(None);
+        };
+        let exposed: Vec<Cow<'_, str>> = renamed
+            .chain(kept.iter().map(|name| Cow::Borrowed(name.as_str())))
+            .collect();
+        let call = Expr::Function(call);
+        let mut columns = Vec::with_capacity(projected.len());
+        for name in &projected {
+            let mut positions = exposed
+                .iter()
+                .enumerate()
+                .filter(|(_, exposed)| exposed.as_ref() == name.as_str());
+            let (Some((position, _)), None) = (positions.next(), positions.next()) else {
+                return Ok(None);
+            };
+            columns.push(column_of(call.clone(), &declared[position]));
+        }
+        Ok(Some(match <[Expr; 1]>::try_from(columns) {
+            Ok([column]) => column,
+            Err(columns) => Expr::Tuple(columns),
+        }))
     }
 
     /// Whether `expression`, read in the body of a helper, yields there
