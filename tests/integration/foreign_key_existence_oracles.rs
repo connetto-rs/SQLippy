@@ -1047,7 +1047,7 @@ fn a_key_pair_confined_to_the_seed_of_a_recursive_helper_is_clean() {
 }
 
 #[test]
-fn a_key_pair_a_recursive_helper_seeds_out_of_order_is_reported() {
+fn a_key_pair_a_recursive_helper_may_not_seed_is_reported() {
     for seed in [
         "SELECT granted.id, granted.namespace_id FROM resources_with('reader') granted (namespace_id, id)",
         "SELECT granted.namespace_id, granted.id FROM resources_with('reader') granted (id, namespace_id)",
@@ -1055,6 +1055,8 @@ fn a_key_pair_a_recursive_helper_seeds_out_of_order_is_reported() {
         "SELECT granted.namespace_id, granted.id FROM resources_with('owner') granted (namespace_id, id)",
         "SELECT granted.namespace_id, granted.id FROM resources_with('reader') granted (namespace_id, id)
          WHERE granted.id > 0",
+        "SELECT granted.id, granted.id FROM resources_with('reader') granted (id)",
+        "SELECT granted.a, granted.b FROM resources_with('reader') granted (a, b, c)",
     ] {
         assert_eq!(paired_walk(seed), vec!["typed.typed_slot"], "{seed}");
     }
