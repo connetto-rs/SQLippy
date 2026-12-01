@@ -780,7 +780,7 @@ pub(crate) fn renamed<'q, N: Visit + VisitMut + Clone>(
 
 /// The relation `query` yields every row of, unchanged and in no order,
 /// written `SELECT * FROM name`.
-fn every_row_of(query: &Query) -> Option<&ObjectName> {
+pub(crate) fn every_row_of(query: &Query) -> Option<&ObjectName> {
     let select = unfiltered(query)?;
     if query.order_by.is_some()
         || select.distinct.is_some()
