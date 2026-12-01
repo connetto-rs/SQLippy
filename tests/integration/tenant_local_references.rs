@@ -486,3 +486,83 @@ fn a_shared_root_pins_rows_to_one_tenant_only_through_every_tenant_key_column() 
         "{crossed:?}"
     );
 }
+
+const NAMESPACED_RESOURCES: &str = "CREATE TABLE resources (namespace_id INT, id INT,
+      organization_namespace_id INT NOT NULL, organization_id INT NOT NULL,
+      PRIMARY KEY (namespace_id, id),
+      UNIQUE (organization_namespace_id, organization_id, namespace_id, id),
+      UNIQUE (organization_namespace_id, organization_id, id));
+    CREATE TABLE parents (namespace_id INT, id INT, PRIMARY KEY (namespace_id, id),
+      organization_namespace_id INT NOT NULL, organization_id INT NOT NULL,
+      model_namespace_id INT NOT NULL, model_id INT NOT NULL,
+      UNIQUE (namespace_id, id, model_namespace_id, model_id),
+      FOREIGN KEY (organization_namespace_id, organization_id, namespace_id, id)
+        REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id));";
+
+/// A `children` table pinned to `resources` by `pin` and referencing
+/// `parents` by `key`.
+fn namespaced_children(pin: &str, key: &str) -> String {
+    format!(
+        "{NAMESPACED_RESOURCES} CREATE TABLE children (namespace_id INT, id INT,
+           PRIMARY KEY (namespace_id, id),
+           organization_namespace_id INT NOT NULL, organization_id INT NOT NULL,
+           parent_namespace_id INT NOT NULL, parent_id INT NOT NULL,
+           model_namespace_id INT NOT NULL, model_id INT NOT NULL,
+           FOREIGN KEY {pin}, FOREIGN KEY {key});"
+    )
+}
+
+#[test]
+fn a_key_between_rows_pinned_to_one_row_of_a_root_keyed_by_two_columns_is_clean() {
+    let own = "(organization_namespace_id, organization_id, namespace_id, id)
+        REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id)";
+    let parent = "(organization_namespace_id, organization_id, parent_namespace_id, parent_id)
+        REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id)";
+    for (pin, key) in [
+        (
+            own,
+            "(namespace_id, id) REFERENCES parents (namespace_id, id)",
+        ),
+        (
+            own,
+            "(id, namespace_id) REFERENCES parents (id, namespace_id)",
+        ),
+        (
+            own,
+            "(namespace_id, id, model_namespace_id, model_id)
+               REFERENCES parents (namespace_id, id, model_namespace_id, model_id)",
+        ),
+        (
+            parent,
+            "(parent_namespace_id, parent_id) REFERENCES parents (namespace_id, id)",
+        ),
+    ] {
+        assert_eq!(
+            reported(&namespaced(), &namespaced_children(pin, key)),
+            Vec::<(String, String)>::new(),
+            "{pin} {key}"
+        );
+    }
+}
+
+#[test]
+fn a_root_keyed_by_two_columns_pins_rows_to_one_tenant_only_through_its_whole_key() {
+    let key = "(namespace_id, id) REFERENCES parents (namespace_id, id)";
+    for pin in [
+        // The identifier alone names a row of each namespace.
+        "(organization_namespace_id, organization_id, id)
+           REFERENCES resources (organization_namespace_id, organization_id, id)",
+        // Each column of the key is bound to the other column of the root.
+        "(organization_namespace_id, organization_id, id, namespace_id)
+           REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id)",
+    ] {
+        assert_eq!(
+            reported(&namespaced(), &namespaced_children(pin, key))
+                .into_iter()
+                .map(|(object, _)| object)
+                .collect::<Vec<_>>(),
+            ["children.children_namespace_id_id_fkey"],
+            "{pin}"
+        );
+    }
+}

@@ -34,14 +34,15 @@ rule_definition!(
     /// never paired.
     /// A key is also accepted when a wider key of the same table into the same
     /// table pairs the tenant keys and checks every row it checks, or when
-    /// both columns of one of its pairs are bound, each with the tenant key of
-    /// its table, to the same column of a root table that alone tells its rows
-    /// apart, such as `(organization_id, id)` of both tables referencing
-    /// `resources (organization_id, id)`. Equal values then name one row of
-    /// the root, and both rows carry its tenant. A table without a declared
-    /// tenant key, such as a global `users` table, is never an endpoint of a
-    /// finding. A key that crosses tenants on purpose is excused with
-    /// [`Constrainer::allow_foreign_key`].
+    /// the columns of some of its pairs are bound, each with the tenant key of
+    /// its table, to the same columns of a root table that together form one
+    /// of its keys, such as `(organization_id, id)` of both tables referencing
+    /// `resources (organization_id, id)`, or `(namespace_id, id)` of both
+    /// referencing a `resources` keyed by `(namespace_id, id)`. Equal values
+    /// then name one row of the root, and both rows carry its tenant. A table
+    /// without a declared tenant key, such as a global `users` table, is never
+    /// an endpoint of a finding. A key that crosses tenants on purpose is
+    /// excused with [`Constrainer::allow_foreign_key`].
     ///
     /// [`Deployment::with_tenant_key`](crate::deployment::Deployment::with_tenant_key)
     /// declares the tenant keys, and the rule is inactive until one is
@@ -129,74 +130,113 @@ fn listed<DB: DatabaseLike>(columns: &[&DB::Column]) -> String {
         .join(", ")
 }
 
-/// The root columns of one foreign key that each column of a tenant key is
-/// bound to, in the order of the tenant key, and the root columns another
-/// column is bound to.
+/// The columns `pairs` binds `bound` to.
+fn bound_to<'db, DB: DatabaseLike>(
+    pairs: &KeyPairs<'db, DB>,
+    bound: &DB::Column,
+) -> Vec<&'db DB::Column> {
+    pairs
+        .iter()
+        .filter(|&&(host, _)| host == bound)
+        .map(|&(_, root)| root)
+        .collect()
+}
+
+/// The root table one foreign key references, the root columns it binds each
+/// column of a tenant key to, in the order of the tenant key, and its column
+/// pairs.
 type RootBinding<'db, DB> = (
+    &'db <DB as DatabaseLike>::Table,
     Vec<Vec<&'db <DB as DatabaseLike>::Column>>,
-    Vec<&'db <DB as DatabaseLike>::Column>,
+    KeyPairs<'db, DB>,
 );
 
-/// The bindings of `tenant` and `column` by each foreign key of the table of
-/// `column` that checks every row in which `column` is set and binds every
-/// column of `tenant` and `column`.
+/// The bindings of each foreign key of `table` that holds a column of
+/// `set`, checks every row in which every column of `set` holds a value and
+/// binds every column of `tenant`.
 fn root_bindings<'db, DB: DatabaseLike>(
     database: &'db DB,
+    table: &'db DB::Table,
     tenant: &[&'db DB::Column],
-    column: &'db DB::Column,
+    set: &[&'db DB::Column],
 ) -> Result<Vec<RootBinding<'db, DB>>, LookupError> {
     let mut bindings = Vec::new();
-    for foreign_key in column.foreign_keys(database)? {
-        if !checked_whenever_set(database, foreign_key, &[column])? {
+    for foreign_key in table.foreign_keys(database)? {
+        if !foreign_key
+            .host_columns(database)?
+            .any(|column| set.contains(&column))
+            || !checked_whenever_set(database, foreign_key, set)?
+        {
             continue;
         }
         let pairs = key_pairs(database, foreign_key)?;
-        let roots_of = |bound: &DB::Column| -> Vec<&'db DB::Column> {
-            pairs
-                .iter()
-                .filter(|&&(host, _)| host == bound)
-                .map(|&(_, root)| root)
-                .collect()
-        };
-        let tenant_roots: Vec<Vec<&DB::Column>> =
-            tenant.iter().map(|&bound| roots_of(bound)).collect();
-        let column_roots = roots_of(column);
+        let tenant_roots: Vec<Vec<&DB::Column>> = tenant
+            .iter()
+            .map(|&bound| bound_to::<DB>(&pairs, bound))
+            .collect();
         if tenant_roots.iter().all(|roots| !roots.is_empty()) {
-            bindings.push((tenant_roots, column_roots));
+            bindings.push((foreign_key.referenced_table(database)?, tenant_roots, pairs));
         }
     }
     Ok(bindings)
 }
 
-/// Whether `host_column` and `parent_column` are each bound, with the tenant
-/// key of their table, to the same columns of one root table, the one bound
-/// to `host_column` and `parent_column` alone being a key of the root. A row
-/// whose `host_column` equals `parent_column` of the row it references then
-/// shares that row's root row and so its tenant.
+/// Whether every row `foreign_key` checks shares one root row with the row
+/// it references. That holds when a foreign key of each of the two tables
+/// binds the tenant key of its table to the same columns of one root table
+/// and binds both columns of each of some pairs of `foreign_key` to one
+/// column of the root, these root columns covering a key of the root, such
+/// as `(namespace_id, id)` of `resources`. Equal values then name one row of
+/// the root, and both rows carry its tenant. A row `foreign_key` checks
+/// holds a value in every one of its columns, so each binding needs to
+/// check only the rows that do.
 fn share_root_row<'db, DB: DatabaseLike>(
     database: &'db DB,
-    (host_tenant, host_column): (&[&'db DB::Column], &'db DB::Column),
-    (parent_tenant, parent_column): (&[&'db DB::Column], &'db DB::Column),
+    foreign_key: &'db DB::ForeignKey,
+    host_tenant: &[&'db DB::Column],
+    parent_tenant: &[&'db DB::Column],
 ) -> Result<bool, LookupError> {
     if host_tenant.len() != parent_tenant.len() {
         return Ok(false);
     }
-    let parent_bindings = root_bindings(database, parent_tenant, parent_column)?;
-    for (host_tenant_roots, host_roots) in root_bindings(database, host_tenant, host_column)? {
-        for (parent_tenant_roots, parent_roots) in &parent_bindings {
-            if !host_tenant_roots
-                .iter()
-                .zip(parent_tenant_roots)
-                .all(|(host, parent)| host.iter().any(|root| parent.contains(root)))
+    let pairs = key_pairs(database, foreign_key)?;
+    let (hosts, parents): (Vec<&DB::Column>, Vec<&DB::Column>) = pairs.iter().copied().unzip();
+    let parent_bindings = root_bindings(
+        database,
+        foreign_key.referenced_table(database)?,
+        parent_tenant,
+        &parents,
+    )?;
+    let host_bindings = root_bindings(
+        database,
+        foreign_key.host_table(database),
+        host_tenant,
+        &hosts,
+    )?;
+    for (root, host_tenant_roots, host_pairs) in host_bindings {
+        for (parent_root, parent_tenant_roots, parent_pairs) in &parent_bindings {
+            if *parent_root != root
+                || !host_tenant_roots
+                    .iter()
+                    .zip(parent_tenant_roots)
+                    .all(|(host, parent)| host.iter().any(|column| parent.contains(column)))
             {
                 continue;
             }
-            for &root_column in &host_roots {
-                if parent_roots.contains(&root_column)
-                    && has_key_over(database, root_column.table(database), &[root_column])?
-                {
-                    return Ok(true);
-                }
+            let shared: Vec<&DB::Column> = pairs
+                .iter()
+                .flat_map(|&(host, parent)| {
+                    bound_to::<DB>(&host_pairs, host)
+                        .into_iter()
+                        .filter(move |&column| parent_pairs.contains(&(parent, column)))
+                })
+                .collect();
+            if !shared.is_empty()
+                && equality_keys(database, root)?
+                    .iter()
+                    .any(|key| key.iter().all(|column| shared.contains(column)))
+            {
+                return Ok(true);
             }
         }
     }
@@ -269,14 +309,8 @@ impl<DB: DatabaseLike> ForeignKeyRule for TenantLocalReference<DB> {
                 return Ok(());
             }
         }
-        for (host_column, parent_column) in key_pairs(database, foreign_key)? {
-            if share_root_row(
-                database,
-                (&host_tenant, host_column),
-                (&parent_tenant, parent_column),
-            )? {
-                return Ok(());
-            }
+        if share_root_row(database, foreign_key, &host_tenant, &parent_tenant)? {
+            return Ok(());
         }
         let (host_name, parent_name) = (host.table_name(), parent.table_name());
         let (host_key, parent_key) = (listed::<DB>(&host_tenant), listed::<DB>(&parent_tenant));
