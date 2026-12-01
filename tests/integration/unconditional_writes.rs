@@ -261,6 +261,10 @@ fn an_insert_whose_guarded_before_write_mints_the_key_is_not_reported() {
             "DELETE FROM grantees WHERE id = OLD.id;",
             "DELETE FROM grantees WHERE id = OLD.id AND kind = OLD.kind;",
         )],
+        &[(
+            "DELETE FROM grantees WHERE id = OLD.id;",
+            "DELETE FROM grantees WHERE (id, kind) = (OLD.id, OLD.kind);",
+        )],
     ] {
         assert_eq!(
             reported(&guarded_insert(edits)),

@@ -1753,6 +1753,8 @@ fn a_key_pinned_to_the_writers_principal_is_clean() {
     for check in [
         PINNED,
         "authz.caller_namespace() = organizations.namespace_id AND id IS NOT NULL",
+        "(owner_id, namespace_id) = (owner_id, (SELECT authz.caller_namespace()))",
+        "(authz.caller_namespace(), owner_id) = (organizations.namespace_id, owner_id)",
     ] {
         assert_eq!(
             occupancy(principal(CALLER), check, ""),

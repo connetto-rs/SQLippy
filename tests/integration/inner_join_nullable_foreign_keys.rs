@@ -90,10 +90,12 @@ fn every_inner_join_form_over_a_nullable_reference_is_reported() {
             "SELECT e.id FROM employees e JOIN departments d ON e.department_id = d.id WHERE (e.name IS NULL AND e.id > 0) OR e.department_id = 1",
             "SELECT s.id FROM regions JOIN (stores s JOIN employees e ON e.id = s.id) USING (region_id)",
             "SELECT p.id FROM positive p JOIN departments d ON p.department_id = d.id",
+            "SELECT o.floor FROM simple_offices o JOIN floors f ON (o.department_id, o.floor) = (f.department_id, f.number)",
+            "SELECT e.id FROM employees e, departments d WHERE (e.department_id, e.id) = (d.id, 1)",
         ]),
         [
             "v00", "v01", "v02", "v04", "v05", "v06", "v07", "v08", "v09", "v10", "v11", "v12",
-            "v13", "v14", "v15", "v16", "v17"
+            "v13", "v14", "v15", "v16", "v17", "v18", "v19"
         ]
     );
 }

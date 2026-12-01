@@ -15,7 +15,7 @@ use crate::{
             Side, comparison_sides, defeats_index, expression_indexed, indexed, leading, wrapping,
         },
         key_support::{Instance, instances},
-        policy_support::{conjuncts, is_column_reference},
+        policy_support::{conjuncts, equalities, is_column_reference},
         statement_support::{
             Finding, OwnLevel, check_queries, check_scoped_selects, check_selects, reads_outer,
             report,
@@ -335,15 +335,7 @@ fn unindexed_correlation<DB: DatabaseLike>(
     let (Some((local, outer)), Some(selection)) = (scopes, &select.selection) else {
         return Ok(None);
     };
-    for conjunct in conjuncts(selection) {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = conjunct
-        else {
-            continue;
-        };
+    for (left, right) in equalities(selection) {
         for (inner, other) in [(left, right), (right, left)] {
             if let Some(ColumnDefinition::Base { table, column, .. }) =
                 local.resolve_column_definition(inner)?

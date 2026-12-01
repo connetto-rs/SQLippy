@@ -10,8 +10,8 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, JoinConstraint, ObjectName, Query, Select, SetExpr, Statement,
-    TableAlias, TableFactor, TableWithJoins, Visit, Visitor,
+    Expr, Ident, JoinConstraint, ObjectName, Query, Select, SetExpr, Statement, TableAlias,
+    TableFactor, TableWithJoins, Visit, Visitor,
 };
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
         cte_support::{join_constraint, stored_table},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         key_support::{equality_keys, references},
-        policy_support::conjuncts,
+        policy_support::equalities,
         statement_support::{check_query_selects, query_root, root_query, statement_root},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -179,25 +179,18 @@ impl<'s, DB: DatabaseLike> Links<'s, '_, '_, '_, '_, DB> {
             })
     }
 
-    /// Reads the equalities of the `AND` chain `condition`.
+    /// Reads the equalities of the `AND` chain `condition`, a row-value
+    /// equality as one per field.
     fn condition(&mut self, condition: &Expr) -> Result<(), LookupError> {
-        for conjunct in conjuncts(condition) {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = conjunct
-            else {
-                continue;
-            };
-            match (self.operand(left)?, self.operand(right)?) {
+        for (left_side, right_side) in equalities(condition) {
+            match (self.operand(left_side)?, self.operand(right_side)?) {
                 (Operand::Stored(left), Operand::Stored(right))
                     if left.relation != right.relation =>
                 {
                     self.equalities.push(Equality {
                         left,
                         right,
-                        written: conjunct.to_string(),
+                        written: format!("{left_side} = {right_side}"),
                     });
                 }
                 (Operand::Stored(stored), Operand::Fixed)

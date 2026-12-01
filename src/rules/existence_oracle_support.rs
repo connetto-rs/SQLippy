@@ -48,8 +48,9 @@ use crate::{
         null_support::may_hold_null,
         policy_read_support::{reads_every_row, sublink_reads},
         policy_support::{
-            acting, client_roles, conjuncts, disjuncts, evaluates_every_term, is_column_reference,
-            is_contradiction, is_tautology, sets_only_search_path, sql_set_body, unwrapped,
+            acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
+            is_column_reference, is_contradiction, is_tautology, sets_only_search_path,
+            sql_set_body, unwrapped,
         },
         row_equality_support::{ColumnPairs, RowEqualities, TableFacts},
     },
@@ -792,16 +793,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }
         Ok(conjuncts(selection)
             .into_iter()
-            .filter_map(|conjunct| match unwrapped(conjunct) {
-                Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Eq,
-                    right,
-                } if is_column(left) && is_column(right) => {
-                    Some(self.key_columns_named(left) | self.key_columns_named(right))
-                }
-                _ => None,
-            })
+            .flat_map(|conjunct| equated(unwrapped(conjunct)))
+            .filter(|(left, right)| is_column(left) && is_column(right))
+            .map(|(left, right)| self.key_columns_named(left) | self.key_columns_named(right))
             .fold(0, |mask, matched| mask | matched))
     }
 
@@ -2732,19 +2726,11 @@ fn pins_principal<P>(deployment: &Deployment, gate: &RowGate<'_, P>, column: &st
         || (!gate.permissive().is_empty() && gate.permissive().iter().all(pinned))
 }
 
-/// Whether `conjunct` is `column = accessor`, either way round, for a
-/// declared principal accessor reading no column.
+/// Whether `conjunct` equates `column` with a declared principal accessor reading no column.
 fn pins_to_principal(deployment: &Deployment, conjunct: &Expr, column: &str) -> bool {
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = unwrapped(conjunct)
-    else {
-        return false;
-    };
-    [(left, right), (right, left)]
+    equated(unwrapped(conjunct))
         .into_iter()
+        .flat_map(|(left, right)| [(left, right), (right, left)])
         .any(|(tested, value)| {
             names_column(tested, column) && !reads_any_column(value) && {
                 let value = selected(value);

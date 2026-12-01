@@ -7,8 +7,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, JoinConstraint, Query, Select, TableAlias, TableFactor,
-    TableWithJoins, Visitor,
+    Expr, Ident, JoinConstraint, Query, Select, TableAlias, TableFactor, TableWithJoins, Visitor,
 };
 
 use crate::{
@@ -21,7 +20,7 @@ use crate::{
         cte_support::{WithScopes, join_constraint, same_name, stored_column, stored_table},
         function_body_support::{function_body, parameter},
         grant_support::schema_of,
-        policy_support::{conjuncts, unwrapped},
+        policy_support::{conjuncts, equated, unwrapped},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -126,14 +125,7 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
         }
         let pairs: Vec<_> = filters
             .iter()
-            .filter_map(|filter| match unwrapped(filter) {
-                Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Eq,
-                    right,
-                } => Some((left.as_ref(), right.as_ref())),
-                _ => None,
-            })
+            .flat_map(|filter| equated(unwrapped(filter)))
             .collect();
         for (position, relation) in relations.iter().enumerate() {
             let mut pinned = false;

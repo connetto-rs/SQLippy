@@ -100,6 +100,11 @@ fn a_join_on_columns_that_are_a_key_of_neither_table_is_reported() {
             "SELECT e.id FROM employees e JOIN projects p ON (e.location) = (p.location)",
             "(e.location) = (p.location)",
         ),
+        // A row-value equality states one equality per field.
+        (
+            "SELECT e.id FROM employees e JOIN projects p ON (e.location, e.project_id) = (p.location, p.code)",
+            "e.location = p.location AND e.project_id = p.code",
+        ),
         (
             "SELECT e.id FROM employees e JOIN public.projects p ON e.location = p.location",
             "e.location = p.location",
@@ -143,6 +148,8 @@ fn a_join_covering_a_unique_key_of_one_table_is_accepted() {
         "SELECT e.id FROM employees e JOIN badges b ON b.location = e.location WHERE b.serial = $1",
         "SELECT e.id FROM employees e JOIN projects p ON e.location = p.location WHERE p.id = 1",
         "SELECT e.id FROM employees e JOIN badges b ON b.location = e.location AND b.serial = e.id",
+        "SELECT e.id FROM employees e JOIN badges b ON (b.location, b.serial) = (e.location, e.id)",
+        "SELECT e.id FROM employees e JOIN badges b ON ((b.location, b.serial), 1) = ((e.location, e.id), 1)",
     ] {
         assert!(joins(sql).is_empty(), "{sql}");
     }
@@ -159,6 +166,7 @@ fn semi_joins_derived_relations_and_other_joins_are_not_judged() {
         "SELECT e.id FROM employees e JOIN located l ON l.location = e.location",
         "SELECT e.id FROM employees e CROSS JOIN projects p",
         "SELECT e.id FROM employees e JOIN projects p ON e.location < p.location",
+        "SELECT e.id FROM employees e JOIN projects p ON (e.location, e.project_id) <> (p.location, p.code)",
         "SELECT e.id FROM employees e JOIN projects p ON e.location = p.location OR e.project_id = p.id",
         "SELECT e.id FROM employees e JOIN projects p ON e.location = p.code + 1",
         "SELECT e.id FROM employees e JOIN (SELECT location FROM sites) d USING (location)",

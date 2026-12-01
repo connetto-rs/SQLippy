@@ -12,8 +12,8 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SetExpr,
-    Statement, TableFactor, TableWithJoins, Visit, Visitor,
+    Expr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SetExpr, Statement,
+    TableFactor, TableWithJoins, Visit, Visitor,
 };
 
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
         key_support::key_pairs,
         not_in_support::{extends_left, factors, null_extended},
         null_support::{may_hold_null, may_hold_null_where, rejects_null},
-        policy_support::{conjuncts, disjuncts, is_column_reference, unnested},
+        policy_support::{conjuncts, disjuncts, equated, is_column_reference, unnested},
         statement_support::{OwnLevel, root_query},
         trigger_support::stored,
     },
@@ -1020,9 +1020,7 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
                 if let JoinConstraint::On(condition) = constraint {
                     for part in conjuncts(condition) {
                         skip.push(ptr::from_ref(part));
-                        if let Some(equality) = self.equality(part, &left, &right)? {
-                            equalities.push(equality);
-                        }
+                        equalities.extend(self.equalities(part, &left, &right)?);
                     }
                 }
                 for name in self.merged_names(constraint, &right)? {
@@ -1047,49 +1045,44 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
         Ok(())
     }
 
-    /// The equality `part` writes between a column of `left` and one of
-    /// `right`, left first.
-    fn equality(
+    /// The equalities `part` writes between a column of `left` and one of
+    /// `right`, left first, a row-value equality as one per field.
+    fn equalities(
         &self,
         part: &Expr,
         left: &[&TableFactor],
         right: &[&TableFactor],
-    ) -> Result<Option<Equality<'c, DB>>, LookupError> {
-        let Expr::BinaryOp {
-            left: first,
-            op: BinaryOperator::Eq,
-            right: second,
-        } = unnested(part)
-        else {
-            return Ok(None);
-        };
-        let (Some(first), Some(second)) = (self.side(first)?, self.side(second)?) else {
-            return Ok(None);
-        };
+    ) -> Result<Vec<Equality<'c, DB>>, LookupError> {
         let holds = |factors: &[&TableFactor], side: &Side<'c, DB>| {
             factors
                 .iter()
                 .any(|factor| ptr::eq(*factor, side.entry.factor))
         };
         let node = Some(ptr::from_ref(part));
-        let text = part.to_string();
-        Ok(if holds(left, &first) && holds(right, &second) {
-            Some(Equality {
-                left: first,
-                right: second,
-                node,
-                text,
-            })
-        } else if holds(left, &second) && holds(right, &first) {
-            Some(Equality {
-                left: second,
-                right: first,
-                node,
-                text,
-            })
-        } else {
-            None
-        })
+        let mut found = Vec::new();
+        for (first_side, second_side) in equated(part) {
+            let (Some(first), Some(second)) = (self.side(first_side)?, self.side(second_side)?)
+            else {
+                continue;
+            };
+            let text = format!("{first_side} = {second_side}");
+            if holds(left, &first) && holds(right, &second) {
+                found.push(Equality {
+                    left: first,
+                    right: second,
+                    node,
+                    text,
+                });
+            } else if holds(left, &second) && holds(right, &first) {
+                found.push(Equality {
+                    left: second,
+                    right: first,
+                    node,
+                    text,
+                });
+            }
+        }
+        Ok(found)
     }
 
     /// Checks the `WHERE` equalities linking comma-separated `FROM` items
@@ -1119,40 +1112,35 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
         };
         let mut equalities = Vec::new();
         for part in select.selection.iter().flat_map(conjuncts) {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = unnested(part)
-            else {
-                continue;
-            };
-            let (Some(left), Some(right)) = (self.side(left)?, self.side(right)?) else {
-                continue;
-            };
-            let (Some(first), Some(second)) = (unit_of(&left), unit_of(&right)) else {
-                continue;
-            };
-            if first == second || units[first].1 || units[second].1 {
-                continue;
+            for (left_side, right_side) in equated(part) {
+                let (Some(left), Some(right)) = (self.side(left_side)?, self.side(right_side)?)
+                else {
+                    continue;
+                };
+                let (Some(first), Some(second)) = (unit_of(&left), unit_of(&right)) else {
+                    continue;
+                };
+                if first == second || units[first].1 || units[second].1 {
+                    continue;
+                }
+                let node = Some(ptr::from_ref(part));
+                let text = format!("{left_side} = {right_side}");
+                equalities.push(if first < second {
+                    Equality {
+                        left,
+                        right,
+                        node,
+                        text,
+                    }
+                } else {
+                    Equality {
+                        left: right,
+                        right: left,
+                        node,
+                        text,
+                    }
+                });
             }
-            let node = Some(ptr::from_ref(part));
-            let text = part.to_string();
-            equalities.push(if first < second {
-                Equality {
-                    left,
-                    right,
-                    node,
-                    text,
-                }
-            } else {
-                Equality {
-                    left: right,
-                    right: left,
-                    node,
-                    text,
-                }
-            });
         }
         self.report(&equalities, &[], None, |matched| {
             matched

@@ -28,7 +28,7 @@ use crate::rules::{
     null_support::may_hold_null,
     plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
     policy_read_support::reads_every_row,
-    policy_support::conjuncts,
+    policy_support::{conjuncts, equated, only_equalities},
     trigger_support::{
         WritesTable, Written, evaluated, fires_for_clients, fires_on_insert, names_record,
         new_field_write, row, row_trigger, stored, stored_parts,
@@ -286,7 +286,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
 
     /// Whether `statement` deletes the referenced rows whose columns equal
     /// `OLD`'s values of the host columns naming them, under a conjunction
-    /// of such equalities.
+    /// of such equalities, a row-value equality as one per field.
     fn deletes(&self, statement: &Statement) -> bool {
         let Statement::Delete(Delete {
             tables,
@@ -307,8 +307,8 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
         };
         tables.is_empty()
             && from.joins.is_empty()
-            && conjuncts(selection).into_iter().all(|conjunct| {
-                equated(conjunct).is_some_and(|(left, right)| {
+            && only_equalities(selection).is_some_and(|pairs| {
+                pairs.into_iter().all(|(left, right)| {
                     [(left, right), (right, left)]
                         .into_iter()
                         .any(|(column, value)| {
@@ -501,7 +501,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             .selection
             .iter()
             .flat_map(conjuncts)
-            .filter_map(equated)
+            .flat_map(equated)
         {
             for (column, value) in [(left, right), (right, left)] {
                 if let Some(host) = self.qualified(column, &name, self.table)
@@ -532,20 +532,24 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
         let Some((select, name)) = self.lone_select(query, self.referenced) else {
             return false;
         };
-        select.selection.iter().flat_map(conjuncts).all(|conjunct| {
-            equated(conjunct).is_some_and(|(left, right)| {
-                [(left, right), (right, left)]
-                    .into_iter()
-                    .any(|(column, value)| {
-                        self.qualified(column, &name, self.referenced)
-                            .is_some_and(|column| {
-                                self.referenced_field(value) == Some(column)
-                                    && may_hold_null(self.database, column)
-                                        .is_ok_and(|nullable| !nullable)
-                            })
-                    })
+        select
+            .selection
+            .as_ref()
+            .map_or(Some(Vec::new()), only_equalities)
+            .is_some_and(|pairs| {
+                pairs.into_iter().all(|(left, right)| {
+                    [(left, right), (right, left)]
+                        .into_iter()
+                        .any(|(column, value)| {
+                            self.qualified(column, &name, self.referenced)
+                                .is_some_and(|column| {
+                                    self.referenced_field(value) == Some(column)
+                                        && may_hold_null(self.database, column)
+                                            .is_ok_and(|nullable| !nullable)
+                                })
+                        })
+                })
             })
-        })
     }
 
     /// The `SELECT` of `query` with the name it reads `table` by, when it
@@ -677,19 +681,6 @@ fn names_row_field<C: ColumnLike>(expression: &Expr, new: bool, column: &C) -> b
             [record, field] if row(record) == Some(new) && names_column(column, field)
         ),
         _ => false,
-    }
-}
-
-/// The two sides of an `=` conjunct.
-fn equated(conjunct: &Expr) -> Option<(&Expr, &Expr)> {
-    match conjunct {
-        Expr::Nested(inner) => equated(inner),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } => Some((left, right)),
-        _ => None,
     }
 }
 

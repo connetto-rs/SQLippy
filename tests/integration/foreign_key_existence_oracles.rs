@@ -308,6 +308,14 @@ fn a_composite_key_needs_every_column_confined() {
             vec![],
         ),
         (
+            "EXISTS (SELECT 1 FROM pairs p WHERE p.a = links.a AND p.b = links.b)",
+            vec![],
+        ),
+        (
+            "EXISTS (SELECT 1 FROM pairs p WHERE (p.a, p.b) = (links.a, links.b))",
+            vec![],
+        ),
+        (
             "(a, b) IN (SELECT a, b FROM pairs) OR a IN (SELECT a FROM pairs)",
             vec!["links.links_pair"],
         ),

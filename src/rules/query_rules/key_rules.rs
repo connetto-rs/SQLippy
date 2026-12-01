@@ -11,9 +11,9 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Distinct, DuplicateTreatment, Expr, FunctionArguments, GroupByExpr, Join,
-    JoinConstraint, JoinOperator, LimitClause, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, Statement, Visit, Visitor,
+    Distinct, DuplicateTreatment, Expr, FunctionArguments, GroupByExpr, Join, JoinConstraint,
+    JoinOperator, LimitClause, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, Visit, Visitor,
 };
 
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
         key_support::{
             Instance, determined, equalities, equality_keys, instances, named, order_of, references,
         },
-        policy_support::{conjuncts, may_aggregate},
+        policy_support::{conjuncts, equated, may_aggregate},
         statement_support::{
             Finding, OwnLevel, check_queries, check_scoped_selects, check_selects, is_random,
             report, row_limit,
@@ -638,7 +638,8 @@ fn read_outside<DB: DatabaseLike>(
 
 /// Whether the equalities of `condition` pin a key of `instance` through
 /// which each row matches at most one of its rows: every key column equal
-/// to something that does not read `instance` itself.
+/// to something that does not read `instance` itself, a row-value equality
+/// read as one per field.
 fn matches_one<DB: DatabaseLike>(
     database: &DB,
     full: &ColumnScope<'_, '_, DB>,
@@ -647,19 +648,11 @@ fn matches_one<DB: DatabaseLike>(
     condition: &Expr,
 ) -> Result<bool, LookupError> {
     let mut pinned = Vec::new();
-    for conjunct in conjuncts(condition) {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = conjunct
-        else {
-            continue;
-        };
+    for (left, right) in conjuncts(condition).into_iter().flat_map(equated) {
         for (side, other) in [(left, right), (right, left)] {
             if let Some((relation, column)) = named(scope, side)?
                 && relation == instance.name
-                && !instance.read_in(database, full, scope, other.as_ref())?
+                && !instance.read_in(database, full, scope, other)?
             {
                 pinned.push(column);
             }

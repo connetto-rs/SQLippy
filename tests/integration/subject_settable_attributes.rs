@@ -99,6 +99,10 @@ fn a_fixed_attribute_passes() {
         "CREATE POLICY w ON profiles FOR UPDATE USING (id = CRED)
            WITH CHECK (id = CRED AND false = profiles.is_admin);",
         "CREATE POLICY w ON profiles FOR UPDATE USING (id = CRED)
+           WITH CHECK (id = CRED AND (display_name, is_admin) = ('x', false));",
+        "CREATE POLICY w ON profiles FOR UPDATE USING (id = CRED)
+           WITH CHECK (id = CRED AND (false, 'x') = (profiles.is_admin, display_name));",
+        "CREATE POLICY w ON profiles FOR UPDATE USING (id = CRED)
            WITH CHECK (id = CRED AND is_admin IN (false));",
         "CREATE POLICY w ON profiles FOR DELETE USING (id = CRED);",
         "CREATE POLICY w ON profiles FOR UPDATE USING (id = CRED)

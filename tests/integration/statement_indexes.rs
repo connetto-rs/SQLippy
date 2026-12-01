@@ -190,6 +190,10 @@ fn a_correlated_select_list_subquery_over_an_unindexed_column_is_reported() {
                 &["SELECT max(b) FROM plain WHERE t.id = a"],
             ),
             (
+                "SELECT t.id, (SELECT max(b) FROM plain WHERE (t.id, 0) = (a, b)) AS top FROM teams AS t",
+                &["SELECT max(b) FROM plain WHERE (t.id, 0) = (a, b)"],
+            ),
+            (
                 "SELECT t.id, (SELECT count(*) FROM users AS u WHERE u.team_id = t.id) FROM teams AS t",
                 &[],
             ),

@@ -3,9 +3,7 @@
 use std::{collections::HashSet, ops::ControlFlow, ptr};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
-use sqlparser::ast::{
-    BinaryOperator, Expr, Query, SelectItem, Statement, UnaryOperator, Visit, Visitor,
-};
+use sqlparser::ast::{Expr, Query, SelectItem, Statement, UnaryOperator, Visit, Visitor};
 
 use crate::{
     engine::Engine,
@@ -13,7 +11,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        policy_support::conjuncts,
+        policy_support::only_equalities,
         set_call_support::{SetCall, bare_select, item_expression, unnested},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -126,19 +124,14 @@ impl<DB: DatabaseLike> Checks<'_, DB> {
         let Some(call) = SetCall::of_factor(self.database, &from.relation)? else {
             return Ok(None);
         };
+        let Some(equated) = only_equalities(condition) else {
+            return Ok(None);
+        };
         let mut matched: Vec<Option<&Expr>> = vec![None; call.width()];
-        for conjunct in conjuncts(condition) {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = conjunct
-            else {
-                return Ok(None);
-            };
+        for (left, right) in equated {
             let (position, value) = match (call.column(left), call.column(right)) {
-                (Some(position), None) => (position, right.as_ref()),
-                (None, Some(position)) => (position, left.as_ref()),
+                (Some(position), None) => (position, right),
+                (None, Some(position)) => (position, left),
                 _ => return Ok(None),
             };
             if !call.reads_outside(value) || matched[position].replace(value).is_some() {

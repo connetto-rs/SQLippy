@@ -11,13 +11,13 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, TableFactor, Value, ValueWithSpan, Visit, Visitor,
+    Distinct, Expr, GroupByExpr, InTarget, OrderBy, OrderByKind, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, TableFactor, Value, ValueWithSpan, Visit, Visitor,
 };
 
 use crate::rules::{
     null_support::{may_hold_null, may_hold_null_beside},
-    policy_support::conjuncts,
+    policy_support,
     statement_support::{OwnLevel, reads_outer},
 };
 
@@ -303,22 +303,15 @@ fn is_value(expression: &Expr) -> bool {
     matches!(expression, Expr::Value(_))
 }
 
-/// The equalities of `select`, resolved in `scope`.
+/// The equalities of `select`, resolved in `scope`, a row-value equality as
+/// one per field.
 pub(crate) fn equalities<DB: DatabaseLike>(
     scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
     select: &Select,
 ) -> Result<Equalities, LookupError> {
     let mut equalities = Equalities::default();
     for condition in conditions(select) {
-        for conjunct in conjuncts(&condition) {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = conjunct
-            else {
-                continue;
-            };
+        for (left, right) in policy_support::equalities(&condition) {
             match (named(scope, left)?, named(scope, right)?) {
                 (Some(left), Some(right)) => equalities.pairs.push((left, right)),
                 (Some(column), None) if is_value(right) => equalities.pinned.push(column),

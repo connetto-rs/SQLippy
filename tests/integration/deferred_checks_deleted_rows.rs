@@ -115,6 +115,7 @@ fn a_check_of_the_triggering_row_on_a_whole_key_guards_the_rejection() {
         guarded("NOT EXISTS (SELECT FROM parents WHERE id = NEW.id)"),
         guarded("NOT EXISTS (SELECT 1 FROM public.parents parent WHERE NEW.id = parent.id)"),
         guarded("NOT EXISTS (SELECT FROM parents WHERE region = NEW.region AND code = NEW.code)"),
+        guarded("NOT EXISTS (SELECT FROM parents WHERE (region, code) = (NEW.region, NEW.code))"),
         guarded("NOT parent_exists(NEW.id)"),
         guarded("NOT parent_exists(parent => NEW.id)"),
         guarded("NOT parent_at(at_code => NEW.code, at_region => NEW.region)"),
