@@ -2619,3 +2619,114 @@ fn a_key_that_may_match_rows_of_another_principal_is_reported() {
         );
     }
 }
+
+/// Resources read through arms by authority, none of which holds every row
+/// a reader is granted, and parameters archived with their template.
+const ARMED_RESOURCES: &str = "CREATE ROLE app;
+    CREATE ROLE anon;
+    CREATE TABLE resources (namespace_id INT NOT NULL, id INT NOT NULL, organization_id INT NOT NULL,
+      kind TEXT NOT NULL, archived BOOLEAN NOT NULL, PRIMARY KEY (namespace_id, id),
+      UNIQUE (organization_id, namespace_id, id, archived));
+    CREATE FUNCTION resources_with(min_role TEXT) RETURNS TABLE (namespace_id INT, id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT namespace_id, id FROM resources $$;
+    CREATE FUNCTION organization_readers() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT organization_id FROM resources WHERE kind = 'organization' $$;
+    CREATE FUNCTION residual_reads() RETURNS TABLE (namespace_id INT, id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT namespace_id, id FROM resources WHERE kind <> 'organization' $$;
+    ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY resources_select ON resources FOR SELECT TO app
+      USING ((kind = 'ownable' AND organization_id IN (SELECT organization_readers()))
+        OR (namespace_id, id) IN (SELECT * FROM residual_reads()));
+    GRANT SELECT ON resources TO app, anon;
+    CREATE TABLE parameters (namespace_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY (namespace_id, id),
+      organization_id INT NOT NULL, template_namespace_id INT NOT NULL, template_id INT NOT NULL,
+      archived BOOLEAN NOT NULL DEFAULT false,
+      CONSTRAINT parameters_archive FOREIGN KEY (organization_id, template_namespace_id, template_id, archived)
+        REFERENCES resources (organization_id, namespace_id, id, archived) ON UPDATE CASCADE);
+    ALTER TABLE parameters ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY parameters_insert ON parameters FOR INSERT TO app, anon
+      WITH CHECK ((template_namespace_id, template_id) IN (SELECT * FROM resources_with('writer')));
+    GRANT INSERT ON parameters TO app, anon;";
+
+/// The reader's rows of `resources`, as the deployment declares them.
+const READER_ROWS: &str = "(namespace_id, id) IN (SELECT * FROM resources_with('reader'))";
+
+/// Object and message of every finding on `sql` under `deployment`, with
+/// `app` an app role and `anon` an anonymous one.
+fn armed_findings(deployment: Deployment, sql: &str) -> Vec<(String, String)> {
+    let mut constrainer: GenericConstrainer<ParserDB> = ForeignKeyExistenceOracle::default().into();
+    constrainer.set_deployment(deployment.with_app_role("app").with_anonymous_role("anon"));
+    findings(&constrainer, "foreign_key_existence_oracle", sql)
+        .into_iter()
+        .map(|(_, object, message)| (object, message))
+        .collect()
+}
+
+/// The deployment declaring the writer's resources within the reader's, and
+/// the reader's readable through `resources_select` when `readable` is set.
+fn armed_deployment(readable: Option<(&str, &str, &str)>) -> Deployment {
+    let deployment = Deployment::default()
+        .with_set_within("resources_with('writer')", "resources_with('reader')")
+        .unwrap();
+    match readable {
+        Some((schema, table, condition)) => deployment
+            .with_readable_rows(schema, table, condition)
+            .unwrap(),
+        None => deployment,
+    }
+}
+
+#[test]
+fn a_key_within_rows_declared_readable_is_clean_for_a_role_meeting_a_permissive_policy() {
+    let reporting = |deployment: Deployment, sql: &str| -> Vec<String> {
+        armed_findings(deployment, sql)
+            .into_iter()
+            .map(|(object, message)| {
+                assert!(message.contains("'anon'"), "{message}");
+                format!("{object} {}", message.contains("'app'"))
+            })
+            .collect()
+    };
+    assert_eq!(
+        reporting(armed_deployment(None), ARMED_RESOURCES),
+        ["parameters.parameters_archive true"]
+    );
+    assert_eq!(
+        reporting(
+            armed_deployment(Some(("public", "resources", READER_ROWS))),
+            ARMED_RESOURCES
+        ),
+        ["parameters.parameters_archive false"]
+    );
+    for (readable, sql) in [
+        (
+            ("public", "parameters", READER_ROWS),
+            ARMED_RESOURCES.to_owned(),
+        ),
+        (
+            ("other", "resources", READER_ROWS),
+            ARMED_RESOURCES.to_owned(),
+        ),
+        (
+            (
+                "public",
+                "resources",
+                "(namespace_id, id) IN (SELECT * FROM resources_with('owner'))",
+            ),
+            ARMED_RESOURCES.to_owned(),
+        ),
+        (
+            ("public", "resources", READER_ROWS),
+            format!(
+                "{ARMED_RESOURCES} CREATE POLICY resources_live ON resources AS RESTRICTIVE
+                   FOR SELECT TO app USING (NOT archived);"
+            ),
+        ),
+    ] {
+        assert_eq!(
+            reporting(armed_deployment(Some(readable)), &sql),
+            ["parameters.parameters_archive true"],
+            "{readable:?} {sql}"
+        );
+    }
+}

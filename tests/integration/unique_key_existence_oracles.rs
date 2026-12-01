@@ -1855,3 +1855,50 @@ fn another_client_role_writing_the_principal_column_freely_reports_the_key() {
         assert!(message.contains("'app' through INSERT"), "{message}");
     }
 }
+
+#[test]
+fn a_key_within_rows_declared_readable_is_clean() {
+    let schema = "CREATE TABLE resources (namespace_id INT NOT NULL, id INT NOT NULL,
+          organization_id INT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (namespace_id, id));
+        CREATE FUNCTION resources_with(min_role TEXT) RETURNS TABLE (namespace_id INT, id INT)
+          LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT namespace_id, id FROM resources $$;
+        CREATE FUNCTION organization_readers() RETURNS SETOF INT
+          LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT organization_id FROM resources $$;
+        CREATE FUNCTION residual_reads() RETURNS TABLE (namespace_id INT, id INT)
+          LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT namespace_id, id FROM resources $$;
+        ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY resources_select ON resources FOR SELECT TO app
+          USING ((kind = 'ownable' AND organization_id IN (SELECT organization_readers()))
+            OR (namespace_id, id) IN (SELECT * FROM residual_reads()));
+        CREATE POLICY resources_insert ON resources FOR INSERT TO app
+          WITH CHECK ((namespace_id, id) IN (SELECT * FROM resources_with('writer')));
+        GRANT SELECT, INSERT ON resources TO app;";
+    let deployment = |condition: Option<&str>| {
+        let deployment = Deployment::default()
+            .with_set_within("resources_with('writer')", "resources_with('reader')")
+            .unwrap();
+        match condition {
+            Some(condition) => deployment
+                .with_readable_rows("public", "resources", condition)
+                .unwrap(),
+            None => deployment,
+        }
+    };
+    assert_eq!(
+        objects_under(deployment(None), schema),
+        ["resources.resources_pkey"]
+    );
+    assert_eq!(
+        objects_under(
+            deployment(Some(
+                "(namespace_id, id) IN (SELECT * FROM resources_with('reader'))"
+            )),
+            schema
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        objects_under(deployment(Some("kind = 'ownable'")), schema),
+        ["resources.resources_pkey"]
+    );
+}

@@ -626,7 +626,9 @@ fn every<T, E>(items: &[T], mut holds: impl FnMut(&T) -> Result<bool, E>) -> Res
 /// Whether `gates` admit every row that meets each condition `implied`
 /// accepts, which holds when every restrictive term of each gate is one
 /// `tautology` accepts or `implied` accepts, and one permissive term is or
-/// `implied` accepts the `OR` of them all, the rows PostgreSQL admits.
+/// `implied` accepts the `OR` of them all, the rows PostgreSQL admits, or
+/// `implied` accepts one of `readable`, conditions whose rows the permissive
+/// terms of a gate holding any are declared to admit.
 ///
 /// # Errors
 ///
@@ -634,6 +636,7 @@ fn every<T, E>(items: &[T], mut holds: impl FnMut(&T) -> Result<bool, E>) -> Res
 pub(crate) fn admits<'g, 'p: 'g, P: 'p, C: Columns>(
     gates: impl IntoIterator<Item = &'g RowGate<'p, P>>,
     columns: &C,
+    readable: &[&Expr],
     tautology: impl Fn(&Expr) -> Result<bool, LookupError>,
     implied: impl Fn(&Condition<'_, C::Tested>) -> Result<bool, LookupError>,
 ) -> Result<bool, LookupError> {
@@ -667,6 +670,14 @@ pub(crate) fn admits<'g, 'p: 'g, P: 'p, C: Columns>(
                     }
                 });
             admitted = implied(&Condition::new(columns, &union))?;
+        }
+        if !admitted && !gate.permissive().is_empty() {
+            for condition in readable {
+                if holds(condition)? {
+                    admitted = true;
+                    break;
+                }
+            }
         }
         if !admitted {
             return Ok(false);

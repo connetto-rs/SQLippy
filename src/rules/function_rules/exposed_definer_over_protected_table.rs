@@ -1790,9 +1790,9 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                         .iter()
                         .partition(|gate| gate.row() == RowVersion::Existing);
                     let tautology = |condition: &Expr| self.is_tautology(table, condition);
-                    admits(existing, &existing_row, tautology, |condition| {
+                    admits(existing, &existing_row, &[], tautology, |condition| {
                         clause_implies(&existing_row, filter, condition, &[])
-                    })? && admits(rewritten, &written_row, tautology, |condition| {
+                    })? && admits(rewritten, &written_row, &[], tautology, |condition| {
                         if names_any(condition.original, opaque) {
                             return Ok(false);
                         }

@@ -51,6 +51,7 @@ pub struct Deployment {
     request_settings: Vec<Expr>,
     principal_accessors: Vec<Expr>,
     sets_within: Vec<(Expr, Expr)>,
+    readable_rows: Vec<ReadableRows>,
     client_written_tables: Vec<(String, String)>,
     subscribed_tables: Vec<(String, String)>,
     binary_replication_tables: Fact<(String, String)>,
@@ -190,6 +191,15 @@ struct AuditFunction {
     schema: String,
     function: String,
     events: Vec<WriteEvent>,
+}
+
+/// A condition whose rows a table's permissive `SELECT` policies admit, the
+/// table by the stored names of its schema and table.
+#[derive(Debug, Clone)]
+struct ReadableRows {
+    schema: String,
+    table: String,
+    condition: Expr,
 }
 
 /// A command that writes rows.
@@ -951,6 +961,51 @@ impl Deployment {
             next += 1;
         }
         Ok(false)
+    }
+
+    /// Declares that the permissive `SELECT` policies of the table with these
+    /// stored schema and table names admit every row meeting `condition`, a
+    /// PostgreSQL expression over the table's columns as a policy's `USING`
+    /// writes one, such as `(namespace_id, id) IN (SELECT * FROM
+    /// authz.resources_with('reader'))` where the policy's arms admit each
+    /// row a reader holds through one authority or another and no arm admits
+    /// them all.
+    ///
+    /// The declaration holds for every role meeting a permissive `SELECT`
+    /// policy of the table, and its restrictive policies still apply.
+    /// [`UniqueKeyExistenceOracle`](crate::prelude::UniqueKeyExistenceOracle)
+    /// and
+    /// [`ForeignKeyExistenceOracle`](crate::prelude::ForeignKeyExistenceOracle)
+    /// read the condition as they read a permissive policy, so a check
+    /// confining the key within the set it tests, directly or through
+    /// [`Self::with_set_within`], makes every row the key can match readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the parser error when `condition` is not one PostgreSQL SQL
+    /// expression.
+    pub fn with_readable_rows(
+        mut self,
+        schema: impl Into<String>,
+        table: impl Into<String>,
+        condition: &str,
+    ) -> Result<Self, ParserError> {
+        self.readable_rows.push(ReadableRows {
+            schema: schema.into(),
+            table: table.into(),
+            condition: parse_expression(condition)?,
+        });
+        Ok(self)
+    }
+
+    /// Returns the conditions whose rows the permissive `SELECT` policies of
+    /// the table with these stored schema and table names are declared to
+    /// admit.
+    pub(crate) fn readable_rows(&self, schema: &str, table: &str) -> impl Iterator<Item = &Expr> {
+        self.readable_rows
+            .iter()
+            .filter(move |readable| readable.schema == schema && readable.table == table)
+            .map(|readable| &readable.condition)
     }
 
     /// Returns whether `expression` is a declared credential, as written.
