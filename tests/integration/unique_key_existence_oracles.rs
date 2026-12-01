@@ -5,8 +5,8 @@ use std::fmt::Write;
 
 use crate::common::{
     GRANTED_RESOURCES, MATERIALIZED_SOURCE, chained_items, edited, itemized_granted_resources,
-    joined_resources, materialized_source_left_open, materialized_source_reading,
-    organizations_item,
+    joined_resources, materialized_source_keeping, materialized_source_left_open,
+    materialized_source_reading, organizations_item,
 };
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
@@ -3204,6 +3204,107 @@ fn a_restrictive_read_a_helper_joining_an_item_of_an_open_item_is_reported() {
     assert!(reports_tags_key_on(&chained_items(false)));
 }
 
+/// Bodies of `resources_with` whose rows `{kept}` filters, reading the
+/// columns of a `WITH` item, renamed, through a `UNION`, wildcards, an alias
+/// or a subquery declaring its own item, or drawing from a subquery that
+/// declares a walk of its own.
+const ITEM_READS: [&str; 7] = [
+    "WITH granted AS MATERIALIZED (SELECT id FROM public.resources WHERE {kept})
+       SELECT reached.resource FROM granted reached (resource)",
+    "WITH granted AS MATERIALIZED (SELECT id FROM public.resources WHERE {kept}
+         UNION SELECT id FROM public.resources WHERE {kept})
+       SELECT granted.id FROM granted",
+    "WITH granted AS MATERIALIZED (
+         SELECT * FROM public.resources resource WHERE resource.{kept})
+       SELECT granted.id FROM granted",
+    "WITH granted AS MATERIALIZED (
+         SELECT resource.* FROM public.resources resource WHERE resource.{kept})
+       SELECT granted.id FROM granted",
+    "WITH granted AS MATERIALIZED (SELECT id AS resource FROM public.resources WHERE {kept})
+       SELECT granted.resource FROM granted",
+    "WITH granted AS MATERIALIZED (SELECT id FROM public.resources WHERE {kept})
+       SELECT id FROM public.resources
+       WHERE id IN (WITH copied AS (SELECT id FROM granted) SELECT id FROM copied)",
+    "SELECT id FROM public.resources WHERE {kept} AND id IN (WITH RECURSIVE reached (id) AS (
+       SELECT id FROM public.resources UNION SELECT id FROM reached WHERE false)
+       SELECT id FROM reached)",
+];
+
+/// Bodies of `resources_with` reading a `WITH` item through a `VALUES`
+/// list, a walk, a derived table, a wildcard over an outer join or a
+/// subquery declaring a walk of its own, whose rows `{kept}` filters.
+const UNREAD_ITEMS: [&str; 7] = [
+    "WITH granted (id) AS (VALUES ((SELECT id FROM public.resources WHERE {kept} LIMIT 1)))
+       SELECT granted.id FROM granted",
+    "WITH listed (id) AS (VALUES ((SELECT id FROM public.resources WHERE {kept} LIMIT 1))),
+         granted AS (SELECT * FROM listed)
+       SELECT granted.id FROM granted",
+    "WITH granted AS (WITH RECURSIVE reached (id) AS (
+           SELECT id FROM public.resources WHERE {kept} UNION SELECT id FROM reached WHERE false)
+         SELECT * FROM reached)
+       SELECT granted.id FROM granted",
+    "WITH granted AS (SELECT * FROM (SELECT id FROM public.resources WHERE {kept}) listed)
+       SELECT granted.id FROM granted",
+    "WITH granted AS (SELECT * FROM public.resources resource
+         LEFT JOIN public.blocked listed (blocked) ON listed.blocked = resource.organization_id
+         WHERE resource.{kept})
+       SELECT granted.id FROM granted",
+    "WITH granted AS MATERIALIZED (SELECT id FROM public.resources WHERE {kept})
+       SELECT id FROM public.resources WHERE id IN (WITH RECURSIVE reached (id) AS (
+         SELECT id FROM granted UNION SELECT id FROM reached WHERE false) SELECT id FROM reached)",
+    "WITH granted AS MATERIALIZED (WITH RECURSIVE reached (id) AS (
+           SELECT id FROM public.resources WHERE {kept} UNION SELECT id FROM reached WHERE false)
+         SELECT id FROM reached)
+       SELECT resource.id FROM granted JOIN public.resources resource ON resource.id = granted.id",
+];
+
+#[test]
+fn a_restrictive_read_a_helper_reading_the_columns_of_an_excluding_item_is_clean() {
+    for template in ITEM_READS {
+        assert!(
+            !reports_tags_key_on(&materialized_source_keeping(template, true)),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_reading_the_columns_of_an_open_item_is_reported() {
+    for template in ITEM_READS.into_iter().chain(UNREAD_ITEMS) {
+        assert!(
+            reports_tags_key_on(&materialized_source_keeping(template, false)),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_policy_walking_from_an_open_helper_or_into_every_resource_is_reported() {
+    for (source, walk) in [
+        (
+            materialized_source_left_open(),
+            "SELECT id FROM reached WHERE false",
+        ),
+        (
+            MATERIALIZED_SOURCE.to_owned(),
+            "SELECT id FROM public.resources",
+        ),
+    ] {
+        let walked = edited(
+            &source,
+            &[(
+                "WITH CHECK (resource_id IN (SELECT authz.resources_with()));",
+                &format!(
+                    "WITH CHECK (resource_id IN (WITH RECURSIVE reached (id) AS (
+                       SELECT * FROM authz.resources_with() UNION {walk})
+                     SELECT id FROM reached));"
+                ),
+            )],
+        );
+        assert!(reports_tags_key_on(&walked), "{walk}");
+    }
+}
+
 /// Grants whose rows the policies read through `authz.sharable()`, which
 /// runs `body`. `authz.granted()` yields the resources of grants outside
 /// blocked organizations, as `granted` filters them, and `authz.walk()`
@@ -3288,4 +3389,14 @@ fn a_restrictive_read_a_helper_joining_rows_of_every_grant_is_reported() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_drawing_from_its_walk_of_every_grant_is_reported() {
+    let body = "WITH RECURSIVE reached (id) AS (
+        SELECT granted.id FROM authz.granted() granted (id)
+        UNION
+        SELECT child.id FROM reached JOIN public.resources child ON child.parent_id = reached.id
+      ) SELECT id FROM public.resources WHERE id IN (SELECT id FROM reached)";
+    assert!(objects(&shares("", body)).contains(&"grants.grants_pkey".to_owned()));
 }
