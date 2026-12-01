@@ -822,6 +822,9 @@ fn walk_from(seeds: &str, outer: &str) -> String {
 
 const READER: &str = "id = ANY (ARRAY(SELECT readable('reader')))";
 
+const PAIRS_TEMPLATE: &str =
+    "id IN (SELECT granted.template FROM readable_pairs('reader') granted)";
+
 #[test]
 fn a_key_confined_to_the_seed_of_a_recursive_helper_the_referenced_rows_are_read_through_is_clean()
 {
@@ -860,6 +863,14 @@ fn a_key_confined_to_the_seed_of_a_recursive_helper_the_referenced_rows_are_read
             "SELECT granted.id FROM readable_rows('reader') granted (id)".to_owned(),
             "id IN (SELECT readable_rows('reader'))",
         ),
+        (
+            "SELECT granted.id FROM readable_pairs('reader') granted (id)".to_owned(),
+            PAIRS_TEMPLATE,
+        ),
+        (
+            "SELECT granted.id FROM readable_pairs('reader') granted (id, organization)".to_owned(),
+            PAIRS_TEMPLATE,
+        ),
     ] {
         assert_eq!(
             walked_slots(WALKED, &body, check),
@@ -880,7 +891,6 @@ fn a_key_confined_to_the_seed_of_a_recursive_helper_the_referenced_rows_are_read
 #[test]
 fn a_key_a_recursive_helper_may_not_reach_is_reported() {
     let seed = "SELECT readable('reader')";
-    let pairs = "id IN (SELECT (readable_pairs('reader')).template)";
     for (readable, body, check) in [
         (
             WALKED,
@@ -948,13 +958,14 @@ fn a_key_a_recursive_helper_may_not_reach_is_reported() {
         ),
         (
             WALKED,
-            "SELECT granted.id FROM readable_pairs('reader') granted (id)".to_owned(),
-            pairs,
+            "SELECT granted.organization FROM readable_pairs('reader') granted (id, organization)"
+                .to_owned(),
+            PAIRS_TEMPLATE,
         ),
         (
             WALKED,
-            "SELECT granted.id FROM readable_pairs('reader') granted (id, organization)".to_owned(),
-            pairs,
+            "SELECT granted.id FROM readable_pairs('reader') granted (organization, id)".to_owned(),
+            PAIRS_TEMPLATE,
         ),
         (
             SLOTS_READ,
@@ -977,6 +988,75 @@ fn a_key_a_recursive_helper_may_not_reach_is_reported() {
             vec!["typed_templates.typed_slot"],
             "{body} under {check}"
         );
+    }
+}
+
+/// The slots `typed` reaches by pairs, read through `readable()`, a walk
+/// over `steps` from the arm `seed`, under a check drawing the pair from
+/// `resources_with('writer')`, declared within `resources_with('reader')`.
+fn paired_walk(seed: &str) -> Vec<String> {
+    objects_under(
+        Deployment::default()
+            .with_app_role("app")
+            .with_set_within("resources_with('writer')", "resources_with('reader')")
+            .unwrap(),
+        &format!(
+            "CREATE ROLE app;
+             CREATE FUNCTION resources_with(min_role TEXT) RETURNS TABLE (namespace_id INT, id INT)
+               LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 1, 1 $$;
+             CREATE TABLE steps (parent_namespace_id INT, child_namespace_id INT, parent_id INT, child_id INT);
+             CREATE FUNCTION readable() RETURNS TABLE (namespace_id INT, id INT)
+               LANGUAGE sql STABLE SECURITY DEFINER AS $$
+               WITH RECURSIVE readable (namespace_id, id) AS (
+                 {seed}
+                 UNION
+                 SELECT step.child_namespace_id, step.child_id FROM steps step
+                 JOIN readable ON (readable.namespace_id, readable.id) = (step.parent_namespace_id, step.parent_id)
+               )
+               SELECT readable.namespace_id, readable.id FROM readable $$;
+             CREATE TABLE slots (namespace_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY (namespace_id, id),
+               template_namespace_id INT NOT NULL, template_id INT NOT NULL,
+               UNIQUE (namespace_id, id, template_namespace_id, template_id));
+             ALTER TABLE slots ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY slots_select ON slots FOR SELECT TO app
+               USING ((template_namespace_id, template_id) IN (SELECT * FROM readable()));
+             GRANT SELECT ON slots TO app;
+             CREATE TABLE typed (namespace_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY (namespace_id, id),
+               slot_namespace_id INT NOT NULL, slot_id INT NOT NULL,
+               CONSTRAINT typed_slot FOREIGN KEY (slot_namespace_id, slot_id, namespace_id, id)
+                 REFERENCES slots (namespace_id, id, template_namespace_id, template_id));
+             ALTER TABLE typed ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY typed_insert ON typed FOR INSERT TO app
+               WITH CHECK ((namespace_id, id) IN (SELECT * FROM resources_with('writer')));
+             GRANT INSERT ON typed TO app;"
+        ),
+    )
+}
+
+#[test]
+fn a_key_pair_confined_to_the_seed_of_a_recursive_helper_is_clean() {
+    for seed in [
+        "SELECT granted.namespace_id, granted.id FROM resources_with('reader') granted (namespace_id, id)",
+        "SELECT granted.namespace, granted.resource FROM resources_with('reader') granted (namespace, resource)",
+        "SELECT granted.namespace, granted.id FROM resources_with('reader') granted (namespace)",
+        "SELECT granted.namespace_id, granted.id FROM resources_with('reader') granted",
+        "SELECT * FROM resources_with('reader')",
+    ] {
+        assert_eq!(paired_walk(seed), Vec::<String>::new(), "{seed}");
+    }
+}
+
+#[test]
+fn a_key_pair_a_recursive_helper_seeds_out_of_order_is_reported() {
+    for seed in [
+        "SELECT granted.id, granted.namespace_id FROM resources_with('reader') granted (namespace_id, id)",
+        "SELECT granted.namespace_id, granted.id FROM resources_with('reader') granted (id, namespace_id)",
+        "SELECT granted.id, granted.namespace FROM resources_with('reader') granted (namespace)",
+        "SELECT granted.namespace_id, granted.id FROM resources_with('owner') granted (namespace_id, id)",
+        "SELECT granted.namespace_id, granted.id FROM resources_with('reader') granted (namespace_id, id)
+         WHERE granted.id > 0",
+    ] {
+        assert_eq!(paired_walk(seed), vec!["typed.typed_slot"], "{seed}");
     }
 }
 

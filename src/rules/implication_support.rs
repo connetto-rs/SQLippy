@@ -1710,7 +1710,7 @@ pub(crate) fn renamed_column_call(select: &Select) -> Option<Function> {
 /// each column it projects through that alias, when it projects nothing
 /// else. The call reads no column or parameter, which could stand for
 /// another row's value.
-fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
+pub(crate) fn aliased_columns(select: &Select) -> Option<(Function, &TableAlias, Vec<String>)> {
     let mut relations = Vec::with_capacity(select.projection.len());
     let mut columns = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
