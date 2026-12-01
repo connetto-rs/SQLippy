@@ -94,3 +94,176 @@ pub fn edited(schema: &str, edits: &[(&str, &str)]) -> String {
         schema.replacen(from, to, 1)
     })
 }
+
+pub const GRANTED_RESOURCES: &str = "SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations())";
+
+/// Bodies selecting the rows of [`GRANTED_RESOURCES`] through `WITH` items.
+pub fn itemized_granted_resources() -> [String; 6] {
+    [
+        format!("WITH granted AS MATERIALIZED ({GRANTED_RESOURCES}) SELECT * FROM granted"),
+        format!("WITH granted AS ({GRANTED_RESOURCES}) SELECT granted.id FROM granted"),
+        format!(
+            "WITH RECURSIVE granted AS NOT MATERIALIZED ({GRANTED_RESOURCES})
+       SELECT reached.id FROM granted reached"
+        ),
+        "WITH granted AS MATERIALIZED (SELECT * FROM authz.granted_resources())
+       SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM granted)
+         OR organization_id IN (SELECT * FROM authz.granted_organizations())"
+            .to_owned(),
+        "WITH granted AS MATERIALIZED (SELECT * FROM authz.granted_resources()),
+         reached AS (SELECT resource.id FROM public.resources resource
+           WHERE resource.id IN (SELECT * FROM granted)),
+         reaching (id) AS (SELECT * FROM authz.granted_organizations())
+       SELECT reached.id FROM reached
+       UNION
+       SELECT resource.id FROM public.resources resource
+       WHERE resource.organization_id IN (SELECT id FROM reaching)"
+            .to_owned(),
+        format!(
+            "WITH reached AS MATERIALIZED ({GRANTED_RESOURCES})
+       SELECT reached.id FROM reached
+       UNION
+       SELECT other.id FROM public.resources other WHERE other.id IN (SELECT * FROM reached)"
+        ),
+    ]
+}
+
+pub const MATERIALIZED_SOURCE: &str = "CREATE ROLE owner BYPASSRLS;
+    CREATE SCHEMA authz;
+    ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    CREATE TABLE organizations (id UUID PRIMARY KEY);
+    CREATE TABLE resources (id UUID PRIMARY KEY,
+      organization_id UUID NOT NULL REFERENCES organizations, UNIQUE (id, organization_id));
+    CREATE TABLE blocked (id UUID PRIMARY KEY REFERENCES organizations);
+    CREATE TABLE tags (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,
+      FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+    GRANT SELECT ON organizations, resources, blocked, tags TO app, owner;
+    GRANT INSERT ON resources, tags TO app;
+    CREATE FUNCTION authz.blocking() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT id FROM public.blocked $$;
+    CREATE FUNCTION authz.resources_with() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$
+      WITH granted AS MATERIALIZED (
+        SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())
+      ) SELECT * FROM granted
+    $$;
+    CREATE FUNCTION authz.organizations_reaching() RETURNS SETOF UUID LANGUAGE sql STABLE
+      SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT organization_id FROM public.resources WHERE id IN (SELECT authz.resources_with())
+    $$;
+    ALTER FUNCTION authz.blocking() OWNER TO owner;
+    ALTER FUNCTION authz.resources_with() OWNER TO owner;
+    ALTER FUNCTION authz.organizations_reaching() OWNER TO owner;
+    GRANT USAGE ON SCHEMA authz TO app;
+    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
+    ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY tags_select ON tags FOR SELECT TO app
+      USING (resource_id IN (SELECT authz.resources_with()));
+    CREATE POLICY tags_insert ON tags FOR INSERT TO app
+      WITH CHECK (resource_id IN (SELECT authz.resources_with()));
+    CREATE POLICY tags_blocked ON tags AS RESTRICTIVE FOR ALL TO app
+      USING (organization_id NOT IN (SELECT authz.blocking()))
+      WITH CHECK (organization_id NOT IN (SELECT authz.blocking()));
+    ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY organizations_select ON organizations FOR SELECT TO app
+      USING (id IN (SELECT authz.organizations_reaching()));
+    CREATE POLICY organizations_blocked ON organizations AS RESTRICTIVE FOR SELECT TO app
+      USING (id NOT IN (SELECT authz.blocking()));
+    ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY resources_select ON resources FOR SELECT TO app USING (true);
+    CREATE POLICY resources_insert ON resources FOR INSERT TO app
+      WITH CHECK (organization_id IN (SELECT authz.organizations_reaching()));";
+
+/// [`MATERIALIZED_SOURCE`] with the item of `resources_with` leaving
+/// blocked organizations open.
+pub fn materialized_source_left_open() -> String {
+    edited(
+        MATERIALIZED_SOURCE,
+        &[(
+            "SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())",
+            "SELECT id FROM public.resources",
+        )],
+    )
+}
+
+/// [`MATERIALIZED_SOURCE`] with `body` as the query of `resources_with`.
+pub fn materialized_source_reading(body: &str) -> String {
+    edited(
+        MATERIALIZED_SOURCE,
+        &[(
+            "WITH granted AS MATERIALIZED (
+        SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())
+      ) SELECT * FROM granted",
+            body,
+        )],
+    )
+}
+
+/// Bodies of `resources_with` joining each resource they select by its key
+/// to a row of a `WITH` item, or of a table, excluding blocked
+/// organizations when `excluding` holds.
+pub fn joined_resources(excluding: bool) -> [String; 2] {
+    let kept = if excluding {
+        "organization_id NOT IN (SELECT authz.blocking())"
+    } else {
+        "organization_id IS NOT NULL"
+    };
+    [
+        format!(
+            "WITH granted AS MATERIALIZED (SELECT id FROM public.resources WHERE {kept})
+       SELECT resource.id FROM granted JOIN public.resources resource ON resource.id = granted.id"
+        ),
+        format!(
+            "SELECT resource.id FROM public.resources granted
+       JOIN public.resources resource ON resource.id = granted.id WHERE granted.{kept}"
+        ),
+    ]
+}
+
+/// `schema`, [`MATERIALIZED_SOURCE`] or an edit of it, with the item of
+/// `resources_with` named after the table `organizations`.
+pub fn organizations_item(schema: &str) -> String {
+    edited(
+        schema,
+        &[
+            ("WITH granted AS", "WITH organizations AS"),
+            ("SELECT * FROM granted", "SELECT * FROM organizations"),
+        ],
+    )
+}
+
+/// [`MATERIALIZED_SOURCE`] with `resources_with` joining each resource to
+/// a row of an item that reads, through a subquery, a second item calling
+/// `authz.unblocked()`, which excludes blocked organizations when
+/// `excluding` holds.
+pub fn chained_items(excluding: bool) -> String {
+    let kept = if excluding {
+        "organization_id NOT IN (SELECT authz.blocking())"
+    } else {
+        "organization_id IS NOT NULL"
+    };
+    let unblocked = format!(
+        "SELECT id FROM public.blocked $$;
+    CREATE FUNCTION authz.unblocked() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT id FROM public.resources WHERE {kept} $$;
+    ALTER FUNCTION authz.unblocked() OWNER TO owner;"
+    );
+    edited(
+        MATERIALIZED_SOURCE,
+        &[
+            ("SELECT id FROM public.blocked $$;", &unblocked),
+            (
+                "WITH granted AS MATERIALIZED (
+        SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())
+      ) SELECT * FROM granted",
+                "WITH unblocked AS MATERIALIZED (SELECT * FROM authz.unblocked()),
+         granted AS MATERIALIZED (
+           SELECT id FROM public.resources WHERE id IN (SELECT * FROM unblocked))
+       SELECT resource.id FROM granted JOIN public.resources resource ON resource.id = granted.id",
+            ),
+        ],
+    )
+}

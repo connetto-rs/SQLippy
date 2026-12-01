@@ -3,7 +3,11 @@
 
 use std::fmt::Write;
 
-use crate::common::edited;
+use crate::common::{
+    GRANTED_RESOURCES, MATERIALIZED_SOURCE, chained_items, edited, itemized_granted_resources,
+    joined_resources, materialized_source_left_open, materialized_source_reading,
+    organizations_item,
+};
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
 
@@ -2353,12 +2357,6 @@ const UNBLOCKED_GRANTS: &str = "SELECT resource_id FROM public.allowed
 const UNBLOCKED_RESOURCES: &str = "SELECT id FROM public.resources
        WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())";
 
-/// Resources granted or of granted organizations, as `resources_with` in
-/// [`TAGS`] selects them.
-const GRANTED_RESOURCES: &str = "SELECT id FROM public.resources
-       WHERE id IN (SELECT * FROM authz.granted_resources())
-         OR organization_id IN (SELECT * FROM authz.granted_organizations())";
-
 /// Whether `tags_pkey` is reported on `sql`.
 fn reports_tags_key_on(sql: &str) -> bool {
     objects(sql).contains(&"tags.tags_pkey".to_owned())
@@ -3100,4 +3098,194 @@ fn a_restrictive_read_a_walk_named_like_a_table_its_seed_reads_leaves_open_is_re
         "AND organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
         "$$;",
     )]));
+}
+
+/// Whether `tags_pkey` is reported on [`TAGS`] with `resources_with`
+/// selecting `body`, after `edits`.
+fn reports_tags_key_through(body: &str, edits: &[(&str, &str)]) -> bool {
+    let (from, to) = (format!("{GRANTED_RESOURCES} $$;"), format!("{body} $$;"));
+    let mut all = vec![(from.as_str(), to.as_str())];
+    all.extend_from_slice(edits);
+    reports_tags_key(&all)
+}
+
+#[test]
+fn a_restrictive_read_every_source_of_a_helper_reading_with_items_excludes_is_clean() {
+    for body in itemized_granted_resources() {
+        assert!(!reports_tags_key_through(&body, &[]), "{body}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_source_of_a_helper_reading_with_items_leaves_open_is_reported() {
+    for body in itemized_granted_resources() {
+        for open in [
+            (
+                "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+                "$$;",
+            ),
+            (
+                "WHERE id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+                "$$;",
+            ),
+        ] {
+            assert!(reports_tags_key_through(&body, &[open]), "{body} {open:?}");
+        }
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_with_a_writing_or_walking_item_is_reported() {
+    for body in [
+        format!("WITH gone AS (DELETE FROM public.blocked RETURNING id) {GRANTED_RESOURCES}"),
+        "WITH RECURSIVE granted (id) AS (
+         SELECT * FROM authz.granted_resources()
+         UNION
+         SELECT resource.id FROM granted JOIN public.resources resource ON resource.id IS NOT NULL
+       ), reached AS (SELECT id FROM granted)
+       SELECT reached.id FROM reached"
+            .to_owned(),
+    ] {
+        assert!(reports_tags_key_through(&body, &[]), "{body}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_selecting_a_materialized_item_excludes_is_clean() {
+    assert!(!reports_tags_key_on(MATERIALIZED_SOURCE));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_selecting_a_materialized_item_leaves_open_is_reported() {
+    assert!(reports_tags_key_on(&materialized_source_left_open()));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_naming_its_item_after_a_table_excludes_is_clean() {
+    assert!(!reports_tags_key_on(&organizations_item(
+        MATERIALIZED_SOURCE
+    )));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_naming_its_item_after_a_table_leaves_open_is_reported() {
+    assert!(reports_tags_key_on(&organizations_item(
+        &materialized_source_left_open()
+    )));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_rows_that_exclude_is_clean() {
+    for body in joined_resources(true) {
+        assert!(
+            !reports_tags_key_on(&materialized_source_reading(&body)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_rows_that_leave_open_is_reported() {
+    for body in joined_resources(false) {
+        assert!(
+            reports_tags_key_on(&materialized_source_reading(&body)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_an_item_of_an_excluding_item_is_clean() {
+    assert!(!reports_tags_key_on(&chained_items(true)));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_an_item_of_an_open_item_is_reported() {
+    assert!(reports_tags_key_on(&chained_items(false)));
+}
+
+/// Grants whose rows the policies read through `authz.sharable()`, which
+/// runs `body`. `authz.granted()` yields the resources of grants outside
+/// blocked organizations, as `granted` filters them, and `authz.walk()`
+/// those with their descendants. Foreign keys keep a grant and a child
+/// resource in the organization of the resource they reference.
+fn shares(granted: &str, body: &str) -> String {
+    format!(
+        "CREATE ROLE owner BYPASSRLS;
+    CREATE SCHEMA authz;
+    ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    CREATE TABLE organizations (id UUID PRIMARY KEY);
+    CREATE TABLE blocked (id UUID PRIMARY KEY REFERENCES organizations);
+    CREATE TABLE resources (id UUID PRIMARY KEY, organization_id UUID NOT NULL REFERENCES organizations,
+      parent_id UUID, UNIQUE (organization_id, id),
+      FOREIGN KEY (organization_id, parent_id) REFERENCES resources (organization_id, id));
+    CREATE TABLE grants (resource_id UUID NOT NULL, grantee UUID NOT NULL, organization_id UUID NOT NULL,
+      PRIMARY KEY (resource_id, grantee),
+      FOREIGN KEY (organization_id, resource_id) REFERENCES resources (organization_id, id));
+    GRANT SELECT ON organizations, resources, blocked, grants TO app, owner;
+    GRANT INSERT ON grants TO app;
+    CREATE FUNCTION authz.blocking() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT id FROM public.blocked $$;
+    CREATE FUNCTION authz.granted() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT resource_id FROM public.grants {granted} $$;
+    CREATE FUNCTION authz.walk() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$
+      WITH RECURSIVE reached (id) AS (
+        SELECT granted.id FROM authz.granted() granted (id)
+        UNION
+        SELECT child.id FROM reached JOIN public.resources child ON child.parent_id = reached.id
+      ) SELECT reached.id FROM reached $$;
+    CREATE FUNCTION authz.sharable() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$ {body} $$;
+    ALTER FUNCTION authz.blocking() OWNER TO owner;
+    ALTER FUNCTION authz.granted() OWNER TO owner;
+    ALTER FUNCTION authz.walk() OWNER TO owner;
+    ALTER FUNCTION authz.sharable() OWNER TO owner;
+    GRANT USAGE ON SCHEMA authz TO app;
+    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
+    ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY grants_select ON grants FOR SELECT TO app
+      USING (resource_id IN (SELECT authz.sharable()));
+    CREATE POLICY grants_insert ON grants FOR INSERT TO app
+      WITH CHECK (resource_id IN (SELECT authz.sharable()));
+    CREATE POLICY grants_blocked ON grants AS RESTRICTIVE FOR ALL TO app
+      USING (organization_id NOT IN (SELECT authz.blocking()))
+      WITH CHECK (organization_id NOT IN (SELECT authz.blocking()));"
+    )
+}
+
+/// Bodies of `authz.sharable()` joining each resource they select to a row
+/// of `authz.granted()` or `authz.walk()`, by its key or by its parent.
+const JOINED_SHARES: [&str; 3] = [
+    "SELECT resource.id FROM authz.granted() granted (id)
+       JOIN public.resources resource ON resource.id = granted.id",
+    "SELECT resource.id FROM authz.walk() reached (id)
+       JOIN public.resources resource ON resource.id = reached.id",
+    "SELECT resource.id FROM authz.walk() reached (id)
+       JOIN public.resources resource ON resource.parent_id = reached.id",
+];
+
+#[test]
+fn a_restrictive_read_a_helper_joining_rows_of_unblocked_grants_is_clean() {
+    let granted = "WHERE organization_id NOT IN (SELECT authz.blocking())";
+    for body in JOINED_SHARES {
+        assert!(
+            !objects(&shares(granted, body)).contains(&"grants.grants_pkey".to_owned()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_rows_of_every_grant_is_reported() {
+    for body in JOINED_SHARES
+        .into_iter()
+        .chain(["SELECT resource.id FROM public.grants granted
+       JOIN public.resources resource ON resource.id = granted.resource_id"])
+    {
+        assert!(
+            objects(&shares("", body)).contains(&"grants.grants_pkey".to_owned()),
+            "{body}"
+        );
+    }
 }

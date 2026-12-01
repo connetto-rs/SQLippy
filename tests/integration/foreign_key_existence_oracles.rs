@@ -1,7 +1,11 @@
 //! Foreign keys that tell a client role whether a row it cannot read exists,
 //! observed through the public constrainer API.
 
-use crate::common::edited;
+use crate::common::{
+    GRANTED_RESOURCES, MATERIALIZED_SOURCE, chained_items, edited, itemized_granted_resources,
+    joined_resources, materialized_source_left_open, materialized_source_reading,
+    organizations_item,
+};
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
 
@@ -2861,11 +2865,16 @@ const REACHED: &str = "CREATE SCHEMA authz;
      CREATE POLICY resources_insert ON resources FOR INSERT TO app
        WITH CHECK (organization_id IN (SELECT * FROM authz.organizations_reaching()));";
 
+/// Whether the foreign key of `resources` into `organizations` is reported
+/// on `sql`.
+fn reports_organization_key(sql: &str) -> bool {
+    objects(sql).contains(&"resources.resources_organization_id_fkey".to_owned())
+}
+
 /// Whether the organization key of resources is reported on [`REACHED`]
 /// after `edits`, as [`edited`] applies them.
 fn reports_reached_key(edits: &[(&str, &str)]) -> bool {
-    objects(&edited(REACHED, edits))
-        .contains(&"resources.resources_organization_id_fkey".to_owned())
+    reports_organization_key(&edited(REACHED, edits))
 }
 
 #[test]
@@ -2899,4 +2908,91 @@ fn a_restrictive_read_a_source_of_a_helper_leaves_open_is_reported_on_the_refere
     ] {
         assert!(reports_reached_key(edits), "{edits:?}");
     }
+}
+
+#[test]
+fn a_restrictive_read_every_source_of_a_helper_reading_with_items_excludes_is_clean_on_the_referenced_row()
+ {
+    let from = format!("{GRANTED_RESOURCES} $$;");
+    for body in itemized_granted_resources() {
+        let to = format!("{body} $$;");
+        assert!(!reports_reached_key(&[(&from, &to)]), "{body}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_source_of_a_helper_reading_with_items_leaves_open_is_reported_on_the_referenced_row()
+ {
+    let from = format!("{GRANTED_RESOURCES} $$;");
+    for body in itemized_granted_resources() {
+        let to = format!("{body} $$;");
+        for open in [
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "WHERE id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+        ] {
+            assert!(
+                reports_reached_key(&[(&from, &to), (open, "$$;")]),
+                "{body} {open}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_selecting_a_materialized_item_excludes_is_clean_on_the_referenced_row()
+ {
+    assert!(!reports_organization_key(MATERIALIZED_SOURCE));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_selecting_a_materialized_item_leaves_open_is_reported_on_the_referenced_row()
+ {
+    assert!(reports_organization_key(&materialized_source_left_open()));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_naming_its_item_after_a_table_excludes_is_clean_on_the_referenced_row()
+ {
+    assert!(!reports_organization_key(&organizations_item(
+        MATERIALIZED_SOURCE
+    )));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_naming_its_item_after_a_table_leaves_open_is_reported_on_the_referenced_row()
+ {
+    assert!(reports_organization_key(&organizations_item(
+        &materialized_source_left_open()
+    )));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_rows_that_exclude_is_clean_on_the_referenced_row() {
+    for body in joined_resources(true) {
+        assert!(
+            !reports_organization_key(&materialized_source_reading(&body)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_rows_that_leave_open_is_reported_on_the_referenced_row() {
+    for body in joined_resources(false) {
+        assert!(
+            reports_organization_key(&materialized_source_reading(&body)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_an_item_of_an_excluding_item_is_clean_on_the_referenced_row()
+{
+    assert!(!reports_organization_key(&chained_items(true)));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_an_item_of_an_open_item_is_reported_on_the_referenced_row() {
+    assert!(reports_organization_key(&chained_items(false)));
 }

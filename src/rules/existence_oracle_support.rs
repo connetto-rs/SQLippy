@@ -5,6 +5,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
+    convert::Infallible,
     ops::ControlFlow,
     ptr,
     rc::Rc,
@@ -19,13 +20,14 @@ use sql_traits::{
     },
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
-    utils::walk::{walk_expressions, walk_mut, walk_relations},
+    utils::walk::{walk, walk_expressions, walk_mut, walk_relations},
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
+        BinaryOperator, Cte, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
         IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr,
-        SetOperator, TableAlias, TableFactor, Value, Visit, VisitorMut,
+        SetOperator, TableAlias, TableFactor, Value, Visit, Visitor, VisitorMut, With,
+        helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -36,7 +38,7 @@ use crate::{
     rules::{
         closed_set_support::{names_cast_column, names_column, stored_name},
         consumed_key_support::Consumption,
-        cte_support::stored_table,
+        cte_support::{WithScopes, modifies_data, stored_table},
         grant_support::schema_of,
         helper_set_support::{HelperSets, bound_body, recursive_walk},
         implication_support::{
@@ -159,7 +161,14 @@ struct Arm<'db, DB: DatabaseLike> {
     /// The rows of calls the arm draws outputs from without reading the
     /// called body.
     drawn_calls: Vec<DrawnCall<'db, DB>>,
+    /// The pairs of columns of two of `rows` an equality the arm filters on
+    /// holds one value in, never `NULL`.
+    equal: Vec<ColumnEquality>,
 }
+
+/// A column of one row and a column of another, each row by its position
+/// and each column by its stored name.
+type ColumnEquality = ((usize, String), (usize, String));
 
 /// A relation the `FROM` of an arm reads.
 struct Source<'db, DB: DatabaseLike> {
@@ -174,6 +183,9 @@ struct Source<'db, DB: DatabaseLike> {
     sets: Vec<Expr>,
     /// The call the relation is, when it calls one function.
     call: Option<Rc<Call<'db, DB>>>,
+    /// The position among the `WITH` items in scope of the plain item the
+    /// relation is, when it is one.
+    item: Option<usize>,
     kind: SourceKind,
 }
 
@@ -181,7 +193,7 @@ struct Source<'db, DB: DatabaseLike> {
 enum SourceKind {
     /// A table, whose row the arm reads at this position among its rows.
     Table(usize),
-    /// A helper whose body the arm reads as its arms.
+    /// A helper or a plain `WITH` item whose body the arm reads as its arms.
     Helper,
     /// A relation the arm learns nothing of.
     Opaque,
@@ -222,11 +234,14 @@ impl<DB: DatabaseLike> Clone for DrawnFrom<'_, DB> {
     }
 }
 
+/// A drawn column of a row, by stored name, with the position of the
+/// relation's column holding its value.
+type DrawnColumn = (String, usize);
+
 /// Columns of a row a filter draws from one row of a relation.
 struct Drawn<'db, DB: DatabaseLike> {
-    /// Each drawn column of the row, by stored name, with the position of
-    /// the relation's column holding its value.
-    columns: Vec<(String, usize)>,
+    /// Each drawn column of the row.
+    columns: Vec<DrawnColumn>,
     from: DrawnFrom<'db, DB>,
     /// Who reads the relation.
     reader: Reader,
@@ -324,7 +339,7 @@ impl<DB: DatabaseLike> Clone for Premise<'_, DB> {
 /// the columns pairs of them hold one value in, never `NULL`.
 struct Premises<'db, DB: DatabaseLike> {
     rows: Vec<Premise<'db, DB>>,
-    equal: Vec<((usize, String), (usize, String))>,
+    equal: Vec<ColumnEquality>,
 }
 
 impl<DB: DatabaseLike> Clone for Premises<'_, DB> {
@@ -396,6 +411,23 @@ struct WalkArms<'db, DB: DatabaseLike> {
     step: Arm<'db, DB>,
     /// The position of the edge row among the rows of the step.
     edge_row: usize,
+}
+
+/// A `WITH` item in scope while a query declaring it is read.
+struct Item {
+    /// The stored name of the item.
+    name: String,
+    rows: ItemRows,
+}
+
+/// The rows a `WITH` item yields.
+enum ItemRows {
+    /// A recursive item whose step is being read, with the stored names of
+    /// its columns, whose rows the walk's induction reads instead.
+    Walk(Vec<String>),
+    /// An item whose rows its query yields over the items before it, as
+    /// [`plain_items`] reads them.
+    Query(Box<Cte>),
 }
 
 /// The arms of the helper a check reads the written row from, with the
@@ -605,9 +637,9 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     /// values a relation yields in the columns it draws them into, `None`
     /// while it is being proved.
     drawn_invariants: RefCell<DrawnInvariantCache>,
-    /// The recursive `WITH` items in scope while a step is read, each with
-    /// the stored names of its columns.
-    walk_items: RefCell<Vec<(String, Vec<String>)>>,
+    /// The `WITH` items in scope, outermost first, a relation name reading
+    /// the last item of its name.
+    items: RefCell<Vec<Rc<Item>>>,
     /// The calls whose bodies read as no arms while [`Self::capped`] is set,
     /// as one too wide to read does, so that each is read once.
     unread: RefCell<HashSet<CallKey<DB>>>,
@@ -650,7 +682,7 @@ type DrawnInvariantCache = HashMap<
         DrawnRelation,
         Reader,
         *const (),
-        Vec<(String, usize)>,
+        Vec<DrawnColumn>,
         Option<(*const (), Vec<(String, String)>)>,
         Expr,
     ),
@@ -726,7 +758,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             walks: RefCell::new(HashMap::new()),
             invariants: RefCell::new(HashMap::new()),
             drawn_invariants: RefCell::new(HashMap::new()),
-            walk_items: RefCell::new(Vec::new()),
+            items: RefCell::new(Vec::new()),
             unread: RefCell::new(HashSet::new()),
             cases_left: Cell::new(MAX_CASES),
             capped: Cell::new(false),
@@ -1495,6 +1527,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 .iter()
                 .map(|row| equalities.add(row.table))
                 .collect();
+            for ((row, column), (other, other_column)) in &arm.equal {
+                equalities.equate(rows[*row], column, rows[*other], other_column)?;
+            }
             let mut drawn = false;
             for (referenced, origin) in self.referenced_columns.iter().zip(&origins) {
                 if let Some((index, column)) = origin.and_then(|origin| origin.row.as_ref()) {
@@ -1870,8 +1905,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let mut called = Vec::new();
         let relation = match &drawn.from {
             DrawnFrom::Query(query) => {
-                called = self.called_in_from(&query.body)?;
-                if query.with.is_some() || called.iter().any(|function| reached(function)) {
+                called = self.called_in_from(query)?;
+                if called.iter().any(|function| reached(function)) {
                     return Ok(None);
                 }
                 extend_once(&mut within, called.iter().copied());
@@ -1947,7 +1982,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     fn arm_case(
         premises: &Premises<'a, DB>,
         row: usize,
-        columns: &[(String, usize)],
+        columns: &[DrawnColumn],
         arm: &Arm<'a, DB>,
         (within, unread): (&[&'a DB::Function], &[&'a DB::Function]),
     ) -> Premises<'a, DB> {
@@ -1963,6 +1998,12 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             );
             added.open.extend(read.stated.iter().cloned());
         }
+        for ((read, column), (other, other_column)) in &arm.equal {
+            case.equal.push((
+                (first + read, column.clone()),
+                (first + other, other_column.clone()),
+            ));
+        }
         for (column, position) in columns {
             if let Some(Origin {
                 row: Some((index, drawn)),
@@ -1974,7 +2015,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
         }
         for call in &arm.drawn_calls {
-            let drawn: Vec<(String, usize)> = columns
+            let drawn: Vec<DrawnColumn> = columns
                 .iter()
                 .filter_map(|(column, position)| {
                     call.outputs
@@ -2036,7 +2077,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         self.drawn_invariants.borrow_mut().insert(key.clone(), None);
         let outer = self.capped.replace(true);
         let arms = match &drawn.from {
-            DrawnFrom::Query(query) => self.set_arms(&query.body, drawn.reader),
+            DrawnFrom::Query(query) => {
+                // The query declares every item it reads.
+                let items = self.items.take();
+                let arms = self.query_arms(query, drawn.reader);
+                *self.items.borrow_mut() = items;
+                arms
+            }
             DrawnFrom::Call(call) => {
                 self.helper_body_arms(call.function, drawn.reader, call.arguments.as_deref())
             }
@@ -2092,7 +2139,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         &self,
         premises: &Premises<'a, DB>,
         row: usize,
-        columns: &[(String, usize)],
+        columns: &[DrawnColumn],
         called: (&Call<'a, DB>, Reader),
         walk: &WalkArms<'a, DB>,
         within: &[&'a DB::Function],
@@ -2180,7 +2227,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         invariant: &Expr,
         within: &[&'a DB::Function],
     ) -> Result<bool, LookupError> {
-        let yielded: Vec<(String, usize)> = walk.to.iter().cloned().zip(0..).collect();
+        let yielded: Vec<DrawnColumn> = walk.to.iter().cloned().zip(0..).collect();
         let mut reached = Premises::new(walk.edge, Vec::new(), Vec::new());
         reached.rows[0].within = within.to_vec();
         for seed in &walk.seeds {
@@ -2220,11 +2267,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         self.premises_hold(stepped, invariant)
     }
 
-    /// The functions the `FROM` lists of the selects of `body` call.
-    fn called_in_from(&self, body: &SetExpr) -> Result<Vec<&'a DB::Function>, LookupError> {
+    /// The functions the `FROM` lists of the selects of `query` call, and
+    /// those of the `WITH` items those lists read, whose bodies its arms
+    /// read. Calls in items only subqueries read are left to those
+    /// subqueries.
+    fn called_in_from(&self, query: &Query) -> Result<Vec<&'a DB::Function>, LookupError> {
         let mut called = Vec::new();
-        let mut selects = vec![body];
-        while let Some(body) = selects.pop() {
+        let mut read_items: Vec<*const Cte> = Vec::new();
+        // Each set to read, with the items in scope where it stands.
+        let mut sets: Vec<(&SetExpr, Vec<ScopedItem<'_>>)> = vec![in_scope(query, Vec::new())];
+        while let Some((body, items)) = sets.pop() {
             match body {
                 SetExpr::Select(select) => {
                     for from in &select.from {
@@ -2236,15 +2288,21 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                                     self.database
                                         .functions_reached_by(call, IdentifierCase::Folded)?,
                                 );
+                            } else if let Some(position) = read_item(factor, &items)
+                                && !read_items.contains(&ptr::from_ref(items[position].0))
+                            {
+                                let (item, visible) = items[position];
+                                read_items.push(ptr::from_ref(item));
+                                sets.push(in_scope(&item.query, items[..visible].to_vec()));
                             }
                         }
                     }
                 }
                 SetExpr::SetOperation { left, right, .. } => {
-                    selects.push(left);
-                    selects.push(right);
+                    sets.push((left, items.clone()));
+                    sets.push((right, items));
                 }
-                SetExpr::Query(query) => selects.push(&query.body),
+                SetExpr::Query(query) => sets.push(in_scope(query, items)),
                 _ => {}
             }
         }
@@ -2447,6 +2505,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 && let [item] = items
                 && let Some((source, column)) = resolve(without_parentheses(item))
                 && self.admissible(&set, reader)?
+                && !self.names_item(set.as_ref())
             {
                 members.push((source, column, set.into_owned()));
             }
@@ -2459,6 +2518,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             rows[index].facts.extend(stated.facts);
             rows[index].stated.extend(stated.open);
         }
+        let equal = self.joined(select, sources, reader, &mut rows)?;
         // The source and column of each output, when it names one.
         let Some(projected) = projected_columns(sources, select) else {
             return Ok(None);
@@ -2501,6 +2561,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 calls: call_rows(sources, &drawn, None),
                 drawn_calls: drawn_calls(sources, &drawn, reader, None),
                 rows,
+                equal,
             }],
             Some(arms) => arms
                 .into_iter()
@@ -2512,9 +2573,102 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                     calls: call_rows(sources, &drawn, Some(&arm)),
                     drawn_calls: drawn_calls(sources, &drawn, reader, Some(&arm)),
                     rows: arm.rows,
+                    equal: arm.equal,
                 })
                 .collect(),
         }))
+    }
+
+    /// The pairs of columns of two of `rows`, the rows of the tables among
+    /// `sources`, that an equality `select` filters on holds one value in.
+    /// The columns of one of `rows` equalities join to columns of one call
+    /// or plain `WITH` item among `sources`, read by `reader`, are instead
+    /// drawn from one row of that relation, as an open of the row.
+    fn joined(
+        &self,
+        select: &Select,
+        sources: &[Source<'a, DB>],
+        reader: Reader,
+        rows: &mut [Row<'a, DB>],
+    ) -> Result<Vec<ColumnEquality>, LookupError> {
+        let mut equal = Vec::new();
+        // The columns each row draws from each relation, by the row and the
+        // relation's source.
+        let mut joined: Vec<((usize, usize), Vec<DrawnColumn>)> = Vec::new();
+        for filter in filters(select) {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = without_parentheses(filter)
+            else {
+                continue;
+            };
+            let (Some(left), Some(right)) = (
+                resolve_in(sources, without_parentheses(left)),
+                resolve_in(sources, without_parentheses(right)),
+            ) else {
+                continue;
+            };
+            for ((own, column), (other, other_column)) in [(&left, &right), (&right, &left)] {
+                let SourceKind::Table(row) = sources[*own].kind else {
+                    continue;
+                };
+                match sources[*other].kind {
+                    SourceKind::Table(other_row) if row < other_row => {
+                        equal.push(((row, column.clone()), (other_row, other_column.clone())));
+                    }
+                    SourceKind::Opaque => {
+                        let Some(position) = sources[*other]
+                            .columns
+                            .iter()
+                            .position(|name| name == other_column)
+                        else {
+                            continue;
+                        };
+                        let drawn = (column.clone(), position);
+                        match joined.iter_mut().find(|(key, _)| *key == (row, *other)) {
+                            Some((_, columns)) => columns.push(drawn),
+                            None => joined.push(((row, *other), vec![drawn])),
+                        }
+                    }
+                    SourceKind::Table(_) | SourceKind::Helper => {}
+                }
+            }
+        }
+        for ((row, source), columns) in joined {
+            let source = &sources[source];
+            let from = match (&source.call, source.item) {
+                (Some(call), _) => DrawnFrom::Call(Rc::clone(call)),
+                (None, Some(index)) => {
+                    let Some(query) = self.item_query(index) else {
+                        continue;
+                    };
+                    DrawnFrom::Query(Rc::new(query))
+                }
+                (None, None) => continue,
+            };
+            if let Some(drawn) = self.bound_drawn(Drawn {
+                columns,
+                from,
+                reader,
+                within: Vec::new(),
+            })? {
+                rows[row].stated.push(Open::Drawn(drawn));
+            }
+        }
+        Ok(equal)
+    }
+
+    /// The query selecting every column of the `WITH` item at `index` among
+    /// the items in scope, read where the item is the last of its name.
+    fn item_query(&self, index: usize) -> Option<Query> {
+        let name = Ident::with_quote('"', self.items.borrow()[index].name.as_str());
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&format!("SELECT * FROM {name}"))
+            .and_then(|mut parser| parser.parse_query())
+            .ok()
+            .map(|query| *query)
     }
 
     /// Adds to `stated` what `condition`, read by `reader`, states of the one
@@ -2551,12 +2705,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             {
                 either = Some(conjunctions);
             }
-        } else if let Some(mut drawn) = drawn(condition, sources, reader, row) {
-            if let DrawnFrom::Query(query) = &drawn.from
-                && let Some(call) = self.selected_call(query)?
-            {
-                drawn.from = DrawnFrom::Call(Rc::new(call));
-            }
+        } else if let Some(drawn) = drawn(condition, sources, reader, row)
+            && let Some(drawn) = self.bound_drawn(drawn)?
+        {
             stated.open.push(Open::Drawn(drawn));
         }
         let mut on = *row;
@@ -2572,7 +2723,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             Some(column)
         });
         if let Some(requalified) = &fact {
-            if self.admissible(requalified, reader)? {
+            if !self.names_item(condition) && self.admissible(requalified, reader)? {
                 *row = on;
             } else {
                 fact = None;
@@ -2619,6 +2770,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         sources: &[Source<'a, DB>],
         reader: Reader,
     ) -> Result<Option<(usize, String, String)>, LookupError> {
+        if self.names_item(filter) {
+            return Ok(None);
+        }
         let (outer, query) = match without_parentheses(filter) {
             Expr::Exists {
                 subquery,
@@ -2825,6 +2979,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 counted: false,
                 sets: Vec::new(),
                 call: None,
+                item: None,
                 kind: SourceKind::Opaque,
             }));
         }
@@ -2832,7 +2987,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             name, args: None, ..
         } = factor
         {
-            if let Some(source) = self.walk_item_source(name, alias, &renamed_columns) {
+            if let Some(source) = self.item_source(name, alias, &renamed_columns, reader)? {
                 return Ok(Some(source));
             }
             return self.table_source(name, alias, &renamed_columns, reader, rows);
@@ -2840,38 +2995,133 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         self.call_source(factor, alias, renamed_columns, reader)
     }
 
-    /// The rows of the recursive `WITH` item `name` names, read under `alias`
-    /// renaming its leading columns to `renamed_columns`, when a step of its
-    /// walk is being read. The walk's induction reads them instead.
-    fn walk_item_source(
+    /// The rows of the `WITH` item `name` names, read by `reader` under
+    /// `alias` renaming its leading columns to `renamed_columns`, when one
+    /// is in scope.
+    fn item_source(
         &self,
         name: &ObjectName,
         alias: Option<&TableAlias>,
         renamed_columns: &[String],
-    ) -> Option<Source<'a, DB>> {
+        reader: Reader,
+    ) -> Result<Option<Source<'a, DB>>, LookupError> {
         let [part] = name.0.as_slice() else {
-            return None;
+            return Ok(None);
         };
-        let part = identifier(part.as_ident()?);
-        let items = self.walk_items.borrow();
-        let (item, columns) = items.iter().rev().find(|(item, _)| *item == part)?;
-        let counted = renamed_columns.len() <= columns.len();
-        let mut named = columns.clone();
-        for (column, renamed) in named.iter_mut().zip(renamed_columns) {
-            column.clone_from(renamed);
-        }
-        Some(Source {
-            name: alias.map_or_else(|| item.clone(), |alias| identifier(&alias.name)),
-            columns: if counted {
-                named
-            } else {
-                renamed_columns.to_vec()
-            },
+        let Some(part) = part.as_ident().map(identifier) else {
+            return Ok(None);
+        };
+        let found = self
+            .items
+            .borrow()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| item.name == part)
+            .map(|(index, item)| (index, Rc::clone(item)));
+        let Some((index, item)) = found else {
+            return Ok(None);
+        };
+        let (columns, plain) = match &item.rows {
+            ItemRows::Walk(columns) => (Some(columns.clone()), None),
+            ItemRows::Query(cte) => (self.item_columns(index, cte, reader)?, Some(index)),
+        };
+        let (columns, counted) = match columns {
+            Some(mut columns) if renamed_columns.len() <= columns.len() => {
+                for (column, renamed) in columns.iter_mut().zip(renamed_columns) {
+                    column.clone_from(renamed);
+                }
+                (columns, true)
+            }
+            _ => (renamed_columns.to_vec(), false),
+        };
+        Ok(Some(Source {
+            name: alias.map_or_else(|| item.name.clone(), |alias| identifier(&alias.name)),
+            columns,
             counted,
             sets: Vec::new(),
             call: None,
+            item: plain,
             kind: SourceKind::Opaque,
-        })
+        }))
+    }
+
+    /// The stored names of the columns the plain `WITH` item `cte`, at
+    /// `index` among the items in scope, yields to `reader`, by position, or
+    /// `None` when its query does not name each.
+    fn item_columns(
+        &self,
+        index: usize,
+        cte: &Cte,
+        reader: Reader,
+    ) -> Result<Option<Vec<String>>, LookupError> {
+        let mut body = cte.query.body.as_ref();
+        while let SetExpr::SetOperation { left, .. } = body {
+            body = left;
+        }
+        let SetExpr::Select(select) = body else {
+            return Ok(None);
+        };
+        let sources = if select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        }) {
+            let Some(own) = cte
+                .query
+                .with
+                .as_ref()
+                .map_or(Some(Vec::new()), plain_items)
+            else {
+                return Ok(None);
+            };
+            let hidden = self.items.borrow_mut().split_off(index);
+            self.items.borrow_mut().extend(own);
+            let sources = self.read_sources(select, reader, &mut Vec::new());
+            self.items.borrow_mut().truncate(index);
+            self.items.borrow_mut().extend(hidden);
+            let Some(sources) = sources? else {
+                return Ok(None);
+            };
+            sources
+        } else {
+            Vec::new()
+        };
+        let mut columns = Vec::new();
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(_) => {
+                    for source in &sources {
+                        if !source.counted {
+                            return Ok(None);
+                        }
+                        columns.extend(source.columns.iter().cloned());
+                    }
+                }
+                SelectItem::QualifiedWildcard(kind, _) => {
+                    let name = normalize_relation(&kind.to_string());
+                    let Some(source) = sources
+                        .iter()
+                        .find(|source| source.name == name && source.counted)
+                    else {
+                        return Ok(None);
+                    };
+                    columns.extend(source.columns.iter().cloned());
+                }
+                SelectItem::UnnamedExpr(expression) => columns.push(output_name(expression)),
+                SelectItem::ExprWithAlias { alias, .. } => columns.push(identifier(alias)),
+                SelectItem::ExprWithAliases { .. } => return Ok(None),
+            }
+        }
+        let declared = renamed(Some(&cte.alias));
+        if declared.len() > columns.len() {
+            return Ok(None);
+        }
+        for (column, declared) in columns.iter_mut().zip(declared) {
+            *column = declared;
+        }
+        Ok(Some(columns))
     }
 
     /// The call `factor` makes, read under `alias` renaming its leading
@@ -2946,6 +3196,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             counted,
             sets,
             call,
+            item: None,
             kind: SourceKind::Opaque,
         }))
     }
@@ -2969,7 +3220,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         else {
             return Ok(Vec::new());
         };
-        if reads_column_or_parameter(&call) || !self.admissible(&call, reader)? {
+        if reads_column_or_parameter(&call)
+            || self.names_item(&call)
+            || !self.admissible(&call, reader)?
+        {
             return Ok(Vec::new());
         }
         Ok(match names {
@@ -3045,6 +3299,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             counted: true,
             sets: Vec::new(),
             call: None,
+            item: None,
             kind,
         }))
     }
@@ -3053,7 +3308,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// called by `reader` with `arguments` when they are known, read as its
     /// owner when it or a helper enclosing the call is a definer, or `None`
     /// when [`Self::helper_body`] reads no body, the body is not one query of
-    /// plain selects, or the call is within its own body.
+    /// plain selects over plain `WITH` items, or the call is within its own
+    /// body.
     fn helper_body_arms(
         &self,
         function: &'a DB::Function,
@@ -3066,9 +3322,6 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let Some(body) = self.helper_body(function, arguments)? else {
             return Ok(None);
         };
-        if body.with.is_some() {
-            return Ok(None);
-        }
         let key = self.capped.get().then(|| {
             (
                 ptr::from_ref(function),
@@ -3083,11 +3336,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         }
         // The body sees none of the caller's `WITH` items.
-        let items = self.walk_items.take();
+        let items = self.items.take();
         self.reading.borrow_mut().push(function);
-        let arms = self.set_arms(&body.body, body_reader(function, reader));
+        let arms = self.query_arms(&body, body_reader(function, reader));
         self.reading.borrow_mut().pop();
-        *self.walk_items.borrow_mut() = items;
+        *self.items.borrow_mut() = items;
         let arms = arms?;
         if let Some(key) = key
             && arms.is_none()
@@ -3191,9 +3444,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }
         let item = identifier(&walk.alias.name);
         self.reading.borrow_mut().push(function);
-        self.walk_items
-            .borrow_mut()
-            .push((item.clone(), columns.clone()));
+        self.items.borrow_mut().push(Rc::new(Item {
+            name: item.clone(),
+            rows: ItemRows::Walk(columns.clone()),
+        }));
         let read = self.walk_arms(
             &walk.seeds,
             step,
@@ -3201,7 +3455,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             columns.len(),
             body_reader(function, reader),
         );
-        self.walk_items.borrow_mut().pop();
+        self.items.borrow_mut().pop();
         self.reading.borrow_mut().pop();
         read
     }
@@ -3291,11 +3545,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }))
     }
 
-    /// The arms of the first call among `sources` whose body reads as arms,
-    /// read by `reader`, which a select reading no table, as `reads_table`
-    /// tells, yields one arm for each of. That source becomes the select's
-    /// [`SourceKind::Helper`], and every other call stays opaque, so only
-    /// one body is read.
+    /// The arms of the first call or plain `WITH` item among `sources` whose
+    /// body reads as arms, read by `reader`, which a select reading no
+    /// table, as `reads_table` tells, yields one arm for each of. That
+    /// source becomes the select's [`SourceKind::Helper`], and every other
+    /// stays opaque, so only one body is read.
     fn expanded_helper(
         &self,
         sources: &mut [Source<'a, DB>],
@@ -3306,17 +3560,109 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         }
         for source in sources {
-            let Some(call) = &source.call else {
-                continue;
+            let arms = match (&source.call, source.item) {
+                (Some(call), _) => {
+                    self.helper_body_arms(call.function, reader, call.arguments.as_deref())?
+                }
+                (None, Some(index)) => self.item_arms(index, reader)?,
+                (None, None) => continue,
             };
-            if let Some(arms) =
-                self.helper_body_arms(call.function, reader, call.arguments.as_deref())?
-            {
+            if let Some(arms) = arms {
                 source.kind = SourceKind::Helper;
                 return Ok(Some(arms));
             }
         }
         Ok(None)
+    }
+
+    /// The arms of `query`, read by `reader` with the items its `WITH`
+    /// declares in scope, or `None` when [`plain_items`] reads none.
+    fn query_arms(
+        &self,
+        query: &Query,
+        reader: Reader,
+    ) -> Result<Option<Vec<Arm<'a, DB>>>, LookupError> {
+        let Some(with) = &query.with else {
+            return self.set_arms(&query.body, reader);
+        };
+        let Some(items) = plain_items(with) else {
+            return Ok(None);
+        };
+        let depth = self.items.borrow().len();
+        self.items.borrow_mut().extend(items);
+        let arms = self.set_arms(&query.body, reader);
+        self.items.borrow_mut().truncate(depth);
+        arms
+    }
+
+    /// The arms of the plain `WITH` item at `index` among the items in
+    /// scope, read by `reader` with the items before it in scope.
+    fn item_arms(
+        &self,
+        index: usize,
+        reader: Reader,
+    ) -> Result<Option<Vec<Arm<'a, DB>>>, LookupError> {
+        let item = Rc::clone(&self.items.borrow()[index]);
+        let ItemRows::Query(cte) = &item.rows else {
+            return Ok(None);
+        };
+        let hidden = self.items.borrow_mut().split_off(index);
+        let arms = self.query_arms(&cte.query, reader);
+        self.items.borrow_mut().extend(hidden);
+        arms
+    }
+
+    /// Whether `node` reads a relation by the name of a `WITH` item in
+    /// scope, which no expression read outside the query declaring it reads.
+    fn names_item<V: Visit + ?Sized>(&self, node: &V) -> bool {
+        let items = self.items.borrow();
+        !items.is_empty() && names_relation(node, |name| items.iter().any(|item| item.name == name))
+    }
+
+    /// `drawn`, drawing from the call a subquery selects alone, and from a
+    /// subquery reading a `WITH` item in scope as [`Self::scoped`] declares
+    /// it, or `None` when it cannot.
+    fn bound_drawn(&self, mut drawn: Drawn<'a, DB>) -> Result<Option<Drawn<'a, DB>>, LookupError> {
+        let DrawnFrom::Query(query) = &drawn.from else {
+            return Ok(Some(drawn));
+        };
+        if let Some(call) = self.selected_call(query)? {
+            drawn.from = DrawnFrom::Call(Rc::new(call));
+        } else if self.names_item(query.as_ref()) {
+            let Some(scoped) = self.scoped(query) else {
+                return Ok(None);
+            };
+            drawn.from = DrawnFrom::Query(Rc::new(scoped));
+        }
+        Ok(Some(drawn))
+    }
+
+    /// `query` declaring the `WITH` items in scope before its own, so that
+    /// it reads the same rows wherever it is read, or `None` when an item in
+    /// scope is a walk or `query` declares its own under `WITH RECURSIVE`.
+    fn scoped(&self, query: &Query) -> Option<Query> {
+        let mut items = Vec::new();
+        for item in self.items.borrow().iter() {
+            match &item.rows {
+                ItemRows::Query(cte) => items.push(Cte::clone(cte)),
+                ItemRows::Walk(_) => return None,
+            }
+        }
+        let mut scoped = query.clone();
+        scoped.with = Some(match scoped.with.take() {
+            Some(own) if own.recursive => return None,
+            Some(mut own) => {
+                items.append(&mut own.cte_tables);
+                own.cte_tables = items;
+                own
+            }
+            None => With {
+                with_token: AttachedToken::empty(),
+                recursive: false,
+                cte_tables: items,
+            },
+        });
+        Some(scoped)
     }
 
     /// The arms of a `UNION` of plain selects, or `None` when there are more
@@ -3328,7 +3674,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     ) -> Result<Option<Vec<Arm<'a, DB>>>, LookupError> {
         match body {
             SetExpr::Select(select) => self.select_arms(select, reader),
-            SetExpr::Query(query) if query.with.is_none() => self.set_arms(&query.body, reader),
+            SetExpr::Query(query) => self.query_arms(query, reader),
             SetExpr::SetOperation {
                 op: SetOperator::Union,
                 left,
@@ -3545,19 +3891,22 @@ fn body_reader<F: FunctionLike>(function: &F, reader: Reader) -> Reader {
 }
 
 /// Whether every unqualified relation and function `body` names reaches on
-/// `path` what it reaches on the schema's own search path. A function name
-/// declared in more than one schema counts as reaching another, since
-/// overloads resolve by argument types the paths may order differently.
+/// `path` what it reaches on the schema's own search path. A relation name a
+/// `WITH` item binds where it stands reaches that item on every path. A
+/// function name declared in more than one schema counts as reaching
+/// another, since overloads resolve by argument types the paths may order
+/// differently.
 pub(crate) fn resolves_alike<DB: DatabaseLike, V: Visit>(
     database: &DB,
     body: &V,
     path: &[(Cow<'_, str>, bool)],
 ) -> Result<bool, LookupError> {
-    let mut names: Vec<ObjectName> = Vec::new();
-    let _ = walk_relations(body, |relation| {
-        names.push(relation.clone());
-        ControlFlow::<()>::Continue(())
-    });
+    let mut relations = StoredRelations {
+        items: WithScopes::default(),
+        names: Vec::new(),
+    };
+    let ControlFlow::Continue(()) = walk(body, &mut relations);
+    let mut names = relations.names;
     let _ = walk_expressions(body, |expression| {
         if let Expr::Function(call) = expression {
             names.push(call.name.clone());
@@ -3596,6 +3945,33 @@ pub(crate) fn resolves_alike<DB: DatabaseLike, V: Visit>(
         }
     }
     Ok(true)
+}
+
+/// The relation names a walk meets that no `WITH` item in scope binds.
+struct StoredRelations {
+    items: WithScopes,
+    names: Vec<ObjectName>,
+}
+
+impl Visitor for StoredRelations {
+    type Break = Infallible;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Infallible> {
+        self.items.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Infallible> {
+        self.items.leave(query);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Infallible> {
+        if self.items.binding(relation).is_none() {
+            self.names.push(relation.clone());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The column `condition` admits into the values a subquery yields, as
@@ -3871,6 +4247,110 @@ pub(crate) fn identifier(name: &Ident) -> String {
 /// The stored name of a relation written `name`, unquoted.
 fn normalize_relation(name: &str) -> String {
     normalize_identifier(name, false).into_owned()
+}
+
+/// The items `with` declares, or `None` when one modifies data or, under
+/// `WITH RECURSIVE`, reads itself or an item after it, so that the rows of
+/// each are those its query yields over the items before it.
+fn plain_items(with: &With) -> Option<Vec<Rc<Item>>> {
+    let names: Vec<String> = with
+        .cte_tables
+        .iter()
+        .map(|item| identifier(&item.alias.name))
+        .collect();
+    with.cte_tables
+        .iter()
+        .zip(&names)
+        .enumerate()
+        .map(|(position, (item, name))| {
+            let refused = item.from.is_some()
+                || modifies_data(item)
+                || (with.recursive
+                    && names_relation(item.query.as_ref(), |read| {
+                        names[position..].iter().any(|later| later == read)
+                    }));
+            (!refused).then(|| {
+                Rc::new(Item {
+                    name: name.clone(),
+                    rows: ItemRows::Query(Box::new(item.clone())),
+                })
+            })
+        })
+        .collect()
+}
+
+/// Whether `node` reads a relation written as one name whose stored name
+/// `named` accepts.
+fn names_relation<V: Visit + ?Sized>(node: &V, named: impl Fn(&str) -> bool) -> bool {
+    walk_relations(node, |relation| match relation.0.as_slice() {
+        [part] if part.as_ident().is_some_and(|part| named(&identifier(part))) => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// A `WITH` item with how many of the items in scope where it stands its
+/// own query sees, those before it, or every item of its `WITH RECURSIVE`.
+type ScopedItem<'q> = (&'q Cte, usize);
+
+/// The body of `query` with the `WITH` items in scope there, `outer` and
+/// then its own.
+fn in_scope<'q>(
+    query: &'q Query,
+    mut outer: Vec<ScopedItem<'q>>,
+) -> (&'q SetExpr, Vec<ScopedItem<'q>>) {
+    if let Some(with) = &query.with {
+        let start = outer.len();
+        let end = start + with.cte_tables.len();
+        outer.extend(with.cte_tables.iter().enumerate().map(|(position, item)| {
+            (
+                item,
+                if with.recursive {
+                    end
+                } else {
+                    start + position
+                },
+            )
+        }));
+    }
+    (&query.body, outer)
+}
+
+/// The position among `items` of the last one `factor` reads by its name.
+fn read_item(factor: &TableFactor, items: &[ScopedItem<'_>]) -> Option<usize> {
+    let TableFactor::Table {
+        name, args: None, ..
+    } = factor
+    else {
+        return None;
+    };
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let written = identifier(part.as_ident()?);
+    items
+        .iter()
+        .rposition(|(item, _)| identifier(&item.alias.name) == written)
+}
+
+/// The stored name of the column `expression` yields unnamed, as PostgreSQL
+/// names a column, a call or a cast of either, or `?column?`.
+fn output_name(expression: &Expr) -> String {
+    match without_parentheses(expression) {
+        Expr::Identifier(name) => Some(identifier(name)),
+        Expr::CompoundIdentifier(parts) => parts.last().map(identifier),
+        Expr::Function(call) => call
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .map(identifier),
+        Expr::Cast { expr, .. } => Some(output_name(expr)).filter(|named| named != "?column?"),
+        _ => None,
+    }
+    .unwrap_or_else(|| "?column?".to_owned())
 }
 
 /// The names `alias` gives the leading columns of the relation it names.
