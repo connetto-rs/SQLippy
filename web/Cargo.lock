@@ -1168,7 +1168,7 @@ checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
 dependencies = [
  "cfg-if",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1240,7 +1240,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2488,7 +2488,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2756,7 +2756,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3043,7 +3043,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d416234e97e9126c3695b465a578535291ca5cab"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#486048ba599b8895f612e807000903efbdc82f9d"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3064,8 +3064,8 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.7.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#bae94959a18b93a01e8deea3a78737a625730d0a"
+version = "0.8.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#4d65d2241db2f2d7a6a4bf04426eb3ae196ee974"
 dependencies = [
  "jiff",
  "thiserror 2.0.21",
@@ -3102,7 +3102,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#540e398ee9df978f3646b9558f3fa55ab201889e"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#20a8c47acbee6632eadc3c7db7ce94d5aeed9b1e"
 dependencies = [
  "log",
  "recursive",
@@ -3112,20 +3112,23 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#ecd553e1155ad5a8d2c4e5a245e51fb902ed9434"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#fd4807c195be15d6aa9e4060a9e53afade8eb87a"
 dependencies = [
  "recursive",
  "seahash",
+ "sql-values",
  "sqlparser",
+ "sqlparser-expr-eval",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#4c697d6963387d1f8ce66224e2a3ffb5ef3a7099"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f984a33589fbee0f4038e19d41af1ca45540477e"
 dependencies = [
  "quine-mc_cluskey",
+ "recursive",
  "rpds",
  "sql-values",
  "sqlparser",
@@ -3144,7 +3147,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#9d6abeb1b401312110337c66f5b144a4241ff2db"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#6fad5492b706711824df05d3a24d477646182a44"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
@@ -3156,7 +3159,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#540e398ee9df978f3646b9558f3fa55ab201889e"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#20a8c47acbee6632eadc3c7db7ce94d5aeed9b1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3848,7 +3851,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
