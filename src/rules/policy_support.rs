@@ -564,6 +564,36 @@ pub(crate) fn disjuncts(expression: &Expr) -> Vec<&Expr> {
     chain(expression, &BinaryOperator::Or)
 }
 
+/// The operand pairs the equality `conjunct` equates, one for `left =
+/// right` and one per field for a row-value equality `(l1, ..., ln) = (r1,
+/// ..., rn)`, which holds exactly when every pair of fields is equal.
+/// Empty for any other conjunct.
+pub(crate) fn equated(conjunct: &Expr) -> Vec<(&Expr, &Expr)> {
+    let mut pairs = Vec::new();
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = unnested(conjunct)
+    {
+        fields(left, right, &mut pairs);
+    }
+    pairs
+}
+
+/// Appends the pairs of fields `left = right` equates, through rows of
+/// rows.
+fn fields<'e>(left: &'e Expr, right: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) {
+    match (unnested(left), unnested(right)) {
+        (Expr::Tuple(lefts), Expr::Tuple(rights)) if lefts.len() == rights.len() => {
+            for (left, right) in lefts.iter().zip(rights) {
+                fields(left, right, pairs);
+            }
+        }
+        _ => pairs.push((left, right)),
+    }
+}
+
 /// The operands of the `operator` chain of an expression, through
 /// parentheses.
 fn chain<'e>(expression: &'e Expr, operator: &BinaryOperator) -> Vec<&'e Expr> {

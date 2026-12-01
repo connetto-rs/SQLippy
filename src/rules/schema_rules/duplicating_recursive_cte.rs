@@ -8,14 +8,15 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, Visit,
+    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableAlias,
+    Visit,
 };
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        cte_support::{same_name, stored_column, stored_table, walks},
+        cte_support::{RecursiveItem, same_name, stored_column, stored_table, walks},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         key_support::equality_keys,
     },
@@ -24,6 +25,68 @@ use crate::{
 
 /// Finds the `UNION ALL` walks that yield a row once per path reaching it.
 struct DuplicatingItems;
+
+/// What the recursive term of a walk projects of the walked table.
+struct Projection<'db, DB: DatabaseLike> {
+    /// The stored column each output holds, `None` for an output reading no
+    /// stored column.
+    held: Vec<Option<&'db DB::Column>>,
+    /// Whether `held` lines up with the item's columns by position, which a
+    /// wildcard of unknown width breaks.
+    aligned: bool,
+    /// The projected stored columns as written.
+    written: Vec<String>,
+}
+
+/// What the recursive term of `recursive` projects of `table`, read by
+/// `exposed` through its optional column `alias`.
+fn projection<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    table: &'db DB::Table,
+    recursive: &RecursiveItem<'_>,
+    exposed: &Ident,
+    alias: Option<&TableAlias>,
+) -> Result<Projection<'db, DB>, LookupError> {
+    let aliases = alias.map_or(&[][..], |alias| alias.columns.as_slice());
+    let mut projection = Projection {
+        held: Vec::new(),
+        aligned: true,
+        written: Vec::new(),
+    };
+    for output in &recursive.term.projection {
+        match output {
+            SelectItem::UnnamedExpr(expression)
+            | SelectItem::ExprWithAlias {
+                expr: expression, ..
+            } => {
+                let column = match recursive.walked_column(exposed, expression) {
+                    Some(column) => stored_column(database, table, alias, column)?,
+                    None => None,
+                };
+                if column.is_some() {
+                    projection.written.push(format!("`{expression}`"));
+                }
+                projection.held.push(column);
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)
+                if matches!(name.0.as_slice(), [ObjectNamePart::Identifier(written)] if same_name(written, exposed)) =>
+            {
+                for (position, column) in table.columns(database)?.enumerate() {
+                    let name = aliases.get(position).map_or_else(
+                        || TargetName::new(column.column_name(), column.column_name_is_quoted()),
+                        |alias| {
+                            TargetName::new(&alias.name.value, alias.name.quote_style.is_some())
+                        },
+                    );
+                    projection.written.push(format!("`{exposed}.{name}`"));
+                    projection.held.push(Some(column));
+                }
+            }
+            _ => projection.aligned = false,
+        }
+    }
+    Ok(projection)
+}
 
 /// The duplicating walks of `node`, resolving walked relations on `path`, or
 /// on the database's search path when `None`.
@@ -40,62 +103,43 @@ fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
         let Some(table) = stored_table(database, name, path)? else {
             return Ok(());
         };
-        let aliases = alias.map_or(&[][..], |alias| alias.columns.as_slice());
         let keys = equality_keys(database, table)?;
-        let keyed = |column: &Ident| -> Result<Option<bool>, LookupError> {
-            Ok(stored_column(database, table, alias, column)?
-                .map(|column| keys.iter().any(|key| key.as_slice() == [column])))
-        };
-        for column in recursive.joined_columns(exposed) {
-            if keyed(column)? == Some(true) {
-                return Ok(());
-            }
+        let mut equated = Vec::new();
+        let mut joined_positions = Vec::new();
+        for (column, working) in recursive.joins(exposed) {
+            equated.extend(stored_column(database, table, alias, column)?);
+            joined_positions.extend(
+                recursive
+                    .working_column(working)
+                    .and_then(|column| recursive.position(column)),
+            );
         }
-        let mut projected = Vec::new();
-        for output in &recursive.term.projection {
-            let expression = match output {
-                SelectItem::UnnamedExpr(expression)
-                | SelectItem::ExprWithAlias {
-                    expr: expression, ..
-                } => Some(expression),
-                SelectItem::QualifiedWildcard(
-                    SelectItemQualifiedWildcardKind::ObjectName(name),
-                    _,
-                ) if matches!(name.0.as_slice(), [ObjectNamePart::Identifier(written)] if same_name(written, exposed)) => {
-                    None
-                }
-                _ => continue,
-            };
-            if let Some(expression) = expression {
-                let Some(column) = recursive.walked_column(exposed, expression) else {
-                    continue;
-                };
-                match keyed(column)? {
-                    Some(true) => return Ok(()),
-                    Some(false) => projected.push(format!("`{expression}`")),
-                    None => {}
-                }
-            } else {
-                for (position, column) in table.columns(database)?.enumerate() {
-                    if keys.iter().any(|key| key.as_slice() == [column]) {
-                        return Ok(());
-                    }
-                    let name = aliases.get(position).map_or_else(
-                        || TargetName::new(column.column_name(), column.column_name_is_quoted()),
-                        |alias| {
-                            TargetName::new(&alias.name.value, alias.name.quote_style.is_some())
-                        },
-                    );
-                    projected.push(format!("`{exposed}.{name}`"));
-                }
-            }
+        if keys
+            .iter()
+            .any(|key| key.iter().all(|column| equated.contains(column)))
+        {
+            return Ok(());
         }
-        if !projected.is_empty() {
+        let projection = projection(database, table, recursive, exposed, alias)?;
+        let single_key = projection
+            .held
+            .iter()
+            .flatten()
+            .any(|column| keys.iter().any(|key| key.as_slice() == [*column]));
+        let joined_key = projection.aligned
+            && keys.iter().any(|key| {
+                key.iter().all(|column| {
+                    projection.held.iter().enumerate().any(|(position, held)| {
+                        *held == Some(*column) && joined_positions.contains(&position)
+                    })
+                })
+            });
+        if !single_key && !joined_key && !projection.written.is_empty() {
             found.push((
                 format!(
-                    "the recursive `WITH` item '{}' combined with `UNION ALL` and projecting {} of '{}', which no single-column key of it makes unique",
+                    "the recursive `WITH` item '{}' combined with `UNION ALL` and projecting {} of '{}', which no key of it keeps apart along the walk",
                     item.alias.name,
-                    projected.join(", "),
+                    projection.written.join(", "),
                     table.table_name()
                 ),
                 item.to_string(),
@@ -140,11 +184,15 @@ impl ExpressionFinder for DuplicatingItems {
 /// row of the walked relation reachable along two paths comes out twice, and
 /// its descendants twice each. A walk projecting a column some single-column
 /// key of the walked relation makes unique, such as a child's primary key in
-/// a tree where every row has one parent, reaches each row once, and so does
-/// a walk that equates such a key with the working table, which matches at
-/// most one row of the walked relation per working row. A walk over an edge
-/// table where a child has several parents does not, and a layered graph of
-/// 20 levels with two parents per node yields 2,097,151 rows for 41 nodes.
+/// a tree where every row has one parent, reaches each row once. So does a
+/// walk projecting every column of a composite key into working-table
+/// columns that the next step equates with walked columns, and a walk that
+/// equates every column of a key with the working table, field by field or
+/// as one row-value equality, which matches at most one row of the walked
+/// relation per working row. A walk over an edge table where a child has
+/// several parents does not, even projecting its whole `(child, parent)`
+/// key, and a layered graph of 20 levels with two parents per node yields
+/// 2,097,151 rows for 41 nodes.
 /// The rule reads views, materialized views, policies, SQL and PL/pgSQL
 /// function bodies, judging a body under the function's own `search_path`,
 /// and, as a query rule, statements.
