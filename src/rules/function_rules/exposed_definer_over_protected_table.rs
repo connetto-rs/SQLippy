@@ -159,6 +159,9 @@ use super::plpgsql_ambiguous_name::collision;
 /// whose rows the policies admit case by case, each arm of an `OR` or list
 /// it states, or each label of a `NOT NULL` enum column a policy helper's
 /// rows are told apart by, meeting a policy alone.
+/// A `SELECT` filter implying a condition whose rows the table's permissive
+/// `SELECT` policies are declared to admit, with
+/// [`Deployment::with_readable_rows`], meets them too.
 /// A policy condition naming a generated column, such as `NOT
 /// path_has_folder`, holds where the table's validated checks and the
 /// expressions its columns are generated as force it, given what the filter
@@ -1761,7 +1764,8 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
     /// row tested with each column of `assigned` set to its value and none
     /// naming a column of `opaque`. A conjunct comparing a written value
     /// with itself holds as [`left_to_prove`] reads it, the value not `NULL`
-    /// where its column is `NOT NULL`.
+    /// where its column is `NOT NULL`. A `SELECT` also passes the permissive
+    /// policies with a row the deployment declares readable.
     fn gates_admit(
         &self,
         table: &DB::Table,
@@ -1789,6 +1793,17 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             stored: false,
             ..existing_row
         };
+        let readable: Vec<&Expr> = if matches!(statement, RowStatement::Select) {
+            self.confinement
+                .deployment
+                .readable_rows(
+                    &schema_of(database, table.stored_table_schema()),
+                    &table.stored_table_name(),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
         for caller in &self.confinement.callers {
             let security = match table.row_security(statement, acting(*caller), database) {
                 Ok(security) => security,
@@ -1802,7 +1817,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                         .iter()
                         .partition(|gate| gate.row() == RowVersion::Existing);
                     let tautology = |condition: &Expr| self.is_tautology(table, condition);
-                    admits(existing, &existing_row, &[], tautology, |condition| {
+                    admits(existing, &existing_row, &readable, tautology, |condition| {
                         clause_implies(&existing_row, filter, condition, &[])
                     })? && admits(rewritten, &written_row, &[], tautology, |condition| {
                         if names_any(condition.original, opaque) {

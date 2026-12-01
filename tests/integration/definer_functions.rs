@@ -7120,6 +7120,83 @@ fn a_parameter_confines_nothing_unless_it_is_an_enum_no_column_shadows() {
     );
 }
 
+/// `resources` whose permissive read policies admit the rows of two sets,
+/// with a third set holding both, every set's helper executable by `app`.
+const SPLIT_READS: &str = "
+    CREATE ROLE app NOLOGIN;
+    CREATE SCHEMA authz;
+    CREATE TABLE resources (id INT PRIMARY KEY, hidden BOOLEAN NOT NULL);
+    ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+    GRANT SELECT ON resources TO app;
+    ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO app;
+    CREATE FUNCTION authz.owned_resources() RETURNS SETOF INT LANGUAGE sql STABLE
+      SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 1 $$;
+    CREATE FUNCTION authz.shared_resources() RETURNS SETOF INT LANGUAGE sql STABLE
+      SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 2 $$;
+    CREATE FUNCTION authz.readable_resources() RETURNS SETOF INT LANGUAGE sql STABLE
+      SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 1 UNION SELECT 2 $$;
+    CREATE POLICY owned ON resources FOR SELECT TO app
+      USING (id IN (SELECT authz.owned_resources()));
+    CREATE POLICY shared ON resources FOR SELECT TO app
+      USING (id IN (SELECT authz.shared_resources()));
+    CREATE FUNCTION readable_reach() RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT resource.id FROM public.resources resource
+        WHERE resource.id IN (SELECT authz.readable_resources()) $$;";
+
+/// Functions reported over [`SPLIT_READS`] and `sql`, with the rows of
+/// `authz.readable_resources()` declared readable when `declared` is set.
+fn exposed_over_split_reads(declared: bool, sql: &str) -> Vec<String> {
+    let deployment = Deployment::default().with_app_role("app");
+    let deployment = if declared {
+        deployment
+            .with_readable_rows(
+                "public",
+                "resources",
+                "id IN (SELECT authz.readable_resources())",
+            )
+            .expect("the readable rows condition parses")
+    } else {
+        deployment
+    };
+    exposed(deployment, &format!("{SPLIT_READS}{sql}"))
+}
+
+#[test]
+fn rows_declared_readable_confine_a_read_no_single_policy_admits() {
+    assert_eq!(exposed_over_split_reads(false, ""), ["readable_reach()"]);
+    assert_eq!(exposed_over_split_reads(true, ""), Vec::<String>::new());
+}
+
+#[test]
+fn rows_declared_readable_still_meet_the_restrictive_policies() {
+    assert_eq!(
+        exposed_over_split_reads(
+            true,
+            "CREATE POLICY shown ON resources AS RESTRICTIVE FOR SELECT TO app USING (NOT hidden);"
+        ),
+        ["readable_reach()"]
+    );
+}
+
+#[test]
+fn rows_declared_readable_confine_no_write() {
+    assert_eq!(
+        exposed_over_split_reads(
+            true,
+            "GRANT DELETE ON resources TO app;
+             CREATE POLICY removable ON resources FOR DELETE TO app
+               USING (id IN (SELECT authz.owned_resources()));
+             CREATE FUNCTION readable_removal() RETURNS VOID
+               LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 DELETE FROM public.resources resource
+                 WHERE resource.id IN (SELECT authz.readable_resources()) $$;"
+        ),
+        ["readable_removal()"]
+    );
+}
+
 const ALLOWED: &str = "
     CREATE ROLE app NOLOGIN;
     CREATE ROLE owner NOLOGIN BYPASSRLS;
