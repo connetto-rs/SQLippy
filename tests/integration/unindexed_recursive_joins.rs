@@ -11,7 +11,9 @@ const SCHEMA: &str = "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
     CREATE INDEX teams_parent ON teams (parent_id);
     CREATE TABLE units (id INT PRIMARY KEY, parent_id INT, active BOOLEAN);
     CREATE INDEX units_active_parent ON units (parent_id) WHERE active;
-    CREATE INDEX units_parent_plus ON units ((parent_id + 0));";
+    CREATE INDEX units_parent_plus ON units ((parent_id + 0));
+    CREATE TABLE folders (namespace_id INT, id INT, parent_namespace_id INT, parent_id INT,
+        PRIMARY KEY (namespace_id, id));";
 
 fn unindexed(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
@@ -36,6 +38,8 @@ fn a_join_on_a_column_no_index_leads_with_is_reported() {
         "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT u.id FROM units AS u JOIN r ON u.parent_id = r.id) SELECT id FROM r",
         // A column alias list renames the stored columns by position.
         "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT g.gid FROM groups AS g(gid, up) JOIN r ON g.up = r.id) SELECT id FROM r",
+        // A row-value equality joins field by field.
+        "WITH RECURSIVE r(namespace_id, id) AS (SELECT 1, 1 UNION SELECT f.namespace_id, f.id FROM folders AS f JOIN r ON (f.parent_namespace_id, f.parent_id) = (r.namespace_id, r.id)) SELECT id FROM r",
     ] {
         assert_eq!(unindexed(sql).len(), 1, "{sql}");
     }
@@ -48,6 +52,7 @@ fn a_join_an_index_serves_passes() {
         "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT t.tid FROM teams AS t(tid, up) JOIN r ON t.up = r.id) SELECT id FROM r",
         // Walking up joins on the primary key.
         "WITH RECURSIVE r(id, parent_id) AS (SELECT id, parent_id FROM groups WHERE id = 3 UNION SELECT g.id, g.parent_id FROM groups AS g JOIN r ON g.id = r.parent_id) SELECT id FROM r",
+        "WITH RECURSIVE r(namespace_id, id, parent_namespace_id, parent_id) AS (SELECT 1, 6, 1, 3 UNION SELECT f.* FROM folders AS f JOIN r ON (f.namespace_id, f.id) = (r.parent_namespace_id, r.parent_id)) SELECT id FROM r",
         // Without RECURSIVE nothing is walked.
         "WITH r(id) AS (SELECT g.id FROM groups AS g JOIN teams AS t ON g.parent_id = t.id) SELECT id FROM r",
     ] {

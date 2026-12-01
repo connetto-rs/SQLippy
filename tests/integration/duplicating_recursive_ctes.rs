@@ -11,7 +11,10 @@ const SCHEMA: &str = "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
     CREATE TABLE links (child INT NOT NULL, parent INT);
     CREATE UNIQUE INDEX links_child ON links (child);
     CREATE TABLE deferred_groups (id INT, parent_id INT, PRIMARY KEY (id) DEFERRABLE);
-    CREATE TABLE deferred_links (child INT NOT NULL UNIQUE DEFERRABLE, parent INT);";
+    CREATE TABLE deferred_links (child INT NOT NULL UNIQUE DEFERRABLE, parent INT);
+    CREATE TABLE procedures (namespace_id INT, id INT, parent_namespace_id INT, parent_id INT,
+        PRIMARY KEY (namespace_id, id),
+        FOREIGN KEY (parent_namespace_id, parent_id) REFERENCES procedures (namespace_id, id));";
 
 fn duplicating(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = DuplicatingRecursiveCte::default().into();
@@ -86,6 +89,37 @@ fn aliases_and_wildcards_preserve_single_column_keys() {
         "WITH RECURSIVE r(id) AS (SELECT 6 UNION ALL SELECT g.parent_id FROM groups g(renamed) JOIN r ON g.renamed = r.id) SELECT id FROM r",
     ] {
         assert_eq!(duplicating(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+#[test]
+fn a_walk_keeping_a_composite_key_apart_passes() {
+    for sql in [
+        // Upward, each step joins at most one row through the whole key.
+        "WITH RECURSIVE line(namespace_id, id, parent_namespace_id, parent_id) AS (SELECT 1, 6, 1, 3 UNION ALL SELECT run.namespace_id, run.id, run.parent_namespace_id, run.parent_id FROM procedures run JOIN line ON (run.namespace_id, run.id) = (line.parent_namespace_id, line.parent_id)) SELECT id FROM line",
+        "WITH RECURSIVE line(namespace_id, id, parent_namespace_id, parent_id) AS (SELECT 1, 6, 1, 3 UNION ALL SELECT run.namespace_id, run.id, run.parent_namespace_id, run.parent_id FROM procedures run JOIN line ON run.namespace_id = line.parent_namespace_id AND run.id = line.parent_id) SELECT id FROM line",
+        "WITH RECURSIVE line(namespace_id, id, parent_namespace_id, parent_id) AS (SELECT 1, 6, 1, 3 UNION ALL SELECT run.* FROM procedures run, line WHERE (line.parent_namespace_id, line.parent_id) = (run.namespace_id, run.id)) SELECT id FROM line",
+        // Downward, the next step joins on the working columns holding the whole key.
+        "WITH RECURSIVE below(namespace_id, id) AS (SELECT 1, 1 UNION ALL SELECT run.namespace_id, run.id FROM procedures run JOIN below ON (run.parent_namespace_id, run.parent_id) = (below.namespace_id, below.id)) SELECT id FROM below",
+        "WITH RECURSIVE below(depth, namespace_id, id) AS (SELECT 0, 1, 1 UNION ALL SELECT below.depth + 1, run.namespace_id, run.id FROM procedures run JOIN below ON run.parent_namespace_id = below.namespace_id AND run.parent_id = below.id WHERE below.depth < 20) SELECT id FROM below",
+    ] {
+        assert_eq!(duplicating(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+#[test]
+fn a_walk_holding_part_of_a_composite_key_is_reported() {
+    for sql in [
+        // Upward, `id` alone matches one row in each namespace.
+        "WITH RECURSIVE line(namespace_id, id, parent_namespace_id, parent_id) AS (SELECT 1, 6, 1, 3 UNION ALL SELECT run.* FROM procedures run JOIN line ON run.id = line.parent_id) SELECT id FROM line",
+        // Downward, the step joins on the working `id` only.
+        "WITH RECURSIVE below(namespace_id, id) AS (SELECT 1, 1 UNION ALL SELECT run.namespace_id, run.id FROM procedures run JOIN below ON run.parent_id = below.id) SELECT id FROM below",
+        // Downward, the working columns the step joins on hold the parent pair, no key.
+        "WITH RECURSIVE below(namespace_id, id, parent_namespace_id, parent_id) AS (SELECT 1, 1, 1, 0 UNION ALL SELECT run.* FROM procedures run JOIN below ON (run.parent_namespace_id, run.parent_id) = (below.parent_namespace_id, below.parent_id)) SELECT id FROM below",
+        // Over a graph the whole edge key is projected, yet the step joins on `child` alone.
+        "WITH RECURSIVE r(id, parent) AS (SELECT 0, 0 UNION ALL SELECT e.child, e.parent FROM dag_edges e JOIN r ON e.parent = r.id) SELECT id FROM r",
+    ] {
+        assert_eq!(duplicating(sql).len(), 1, "{sql}");
     }
 }
 

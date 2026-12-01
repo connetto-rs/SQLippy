@@ -35,7 +35,7 @@ fn unindexed<DB: DatabaseLike, V: Visit + ?Sized>(
             return Ok(());
         };
         let mut unindexed = None;
-        for column in recursive.joined_columns(exposed) {
+        for (column, _) in recursive.joins(exposed) {
             let Some(column) = stored_column(database, table, alias, column)? else {
                 continue;
             };

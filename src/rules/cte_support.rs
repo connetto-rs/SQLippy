@@ -12,12 +12,11 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Cte, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart,
-    Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, Visit,
-    Visitor,
+    Cte, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, Visit, Visitor,
 };
 
-use crate::rules::policy_support::{conjuncts, unnested};
+use crate::rules::policy_support::{conjuncts, equated, unnested};
 
 /// The `WITH` items visible where a walk over a query stands, scoped as
 /// PostgreSQL scopes them.
@@ -367,24 +366,19 @@ impl<'q> RecursiveItem<'q> {
 
     /// The columns of the walked relation, read by `exposed`, that a
     /// condition of the recursive term equates with an expression over the
-    /// working table.
-    pub(crate) fn joined_columns(&self, exposed: &Ident) -> Vec<&'q Ident> {
+    /// working table, each with that expression, reading a row-value
+    /// equality field by field.
+    pub(crate) fn joins(&self, exposed: &Ident) -> Vec<(&'q Ident, &'q Expr)> {
         self.conditions()
             .into_iter()
-            .filter_map(|condition| {
-                let Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Eq,
-                    right,
-                } = unnested(condition)
-                else {
-                    return None;
-                };
+            .flat_map(equated)
+            .filter_map(|(left, right)| {
                 [(left, right), (right, left)]
                     .into_iter()
                     .find_map(|(walked, working)| {
                         self.walked_column(exposed, walked)
                             .filter(|_| self.reads_working(working))
+                            .map(|column| (column, working))
                     })
             })
             .collect()
