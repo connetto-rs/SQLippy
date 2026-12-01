@@ -7104,13 +7104,14 @@ const ALLOWED: &str = "
     GRANT SELECT ON resources TO app, owner;
     ALTER TABLE resources ENABLE ROW LEVEL SECURITY;";
 
-/// Functions reported over [`ALLOWED`], the read policy of `resources`
-/// admitting rows under `admitted`, and a definer `visible` per body of
-/// `bodies`, each executable by `app` alone and named after its position.
-fn reported_over_allowed(admitted: &str, bodies: &[&str]) -> Vec<String> {
+/// Functions reported over [`ALLOWED`], the `helpers` declared after it, the
+/// read policy of `resources` admitting rows under `admitted`, and a definer
+/// `visible` per body of `bodies`, each executable by `app` alone and named
+/// after its position.
+fn reported_over_allowed(helpers: &str, admitted: &str, bodies: &[&str]) -> Vec<String> {
     use std::fmt::Write;
     let mut sql = format!(
-        "{ALLOWED}
+        "{ALLOWED}{helpers}
          CREATE POLICY resources_select ON resources FOR SELECT TO app USING ({admitted});"
     );
     for (position, body) in bodies.iter().enumerate() {
@@ -7136,6 +7137,7 @@ fn a_set_tested_through_a_with_item_reads_as_the_items_set() {
                   WHERE resource.id IN (SELECT * FROM granted)";
     assert_eq!(
         reported_over_allowed(
+            "",
             GRANTED_ROWS,
             &[
                 &format!("WITH granted AS MATERIALIZED (SELECT authz.allowed(min_role)) {tested}"),
@@ -7159,6 +7161,7 @@ fn a_with_item_yielding_another_set_or_rows_confines_nothing() {
                   WHERE resource.id IN (SELECT * FROM granted)";
     assert_eq!(
         reported_over_allowed(
+            "",
             GRANTED_ROWS,
             &[
                 &format!("WITH granted AS (SELECT authz.listed()) {tested}"),
@@ -7204,6 +7207,7 @@ fn a_with_item_yielding_another_set_or_rows_confines_nothing() {
 fn a_row_read_through_a_with_items_set_meets_the_conditions_it_was_drawn_under() {
     assert_eq!(
         reported_over_allowed(
+            "",
             "user_id = current_setting('app.user_id', true)",
             &[
                 "SELECT resource.id FROM public.resources resource
@@ -7214,6 +7218,152 @@ fn a_row_read_through_a_with_items_set_meets_the_conditions_it_was_drawn_under()
             ]
         ),
         Vec::<String>::new()
+    );
+}
+
+/// A definer per spelling of a row of `resources` joined by `user_id` to a
+/// row whose `id` lies in the set of `granting`, directly, through a derived
+/// table and through a `WITH` item.
+fn joined_to_granted(granting: &str) -> [String; 3] {
+    [
+        format!(
+            "SELECT resource.id FROM public.resources granted
+             JOIN public.resources resource ON resource.user_id = granted.user_id
+             WHERE granted.id IN (SELECT * FROM {granting})"
+        ),
+        format!(
+            "SELECT resource.id FROM (SELECT granted.user_id FROM public.resources granted
+               WHERE granted.id IN (SELECT * FROM {granting})) owners
+             JOIN public.resources resource ON resource.user_id = owners.user_id"
+        ),
+        format!(
+            "WITH granted AS (SELECT * FROM {granting}),
+               owners AS (SELECT resource.user_id FROM public.resources resource
+                 WHERE resource.id IN (SELECT * FROM granted))
+             SELECT resource.id FROM owners JOIN public.resources resource
+               ON resource.user_id = owners.user_id"
+        ),
+    ]
+}
+
+/// `authz.owners` returning the users of the rows `authz.allowed` returns,
+/// those meeting `owned` appended to its filter, executable by `app`.
+fn owners_helper(owned: &str) -> String {
+    format!(
+        "CREATE FUNCTION authz.owners(min_role authz.role) RETURNS SETOF TEXT
+           LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT resource.user_id FROM public.resources resource
+             WHERE resource.id IN (SELECT * FROM authz.allowed(min_role)){owned} $$;
+         ALTER FUNCTION authz.owners(authz.role) OWNER TO owner;
+         REVOKE EXECUTE ON FUNCTION authz.owners(authz.role) FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION authz.owners(authz.role) TO app;"
+    )
+}
+
+#[test]
+fn a_row_joined_to_a_row_tested_against_a_set_is_in_the_set_that_row_witnesses() {
+    let [direct, derived, item] = joined_to_granted("authz.allowed('reader')");
+    let [listed_direct, listed_derived, listed_item] = joined_to_granted("authz.listed()");
+    assert_eq!(
+        reported_over_allowed(
+            &owners_helper(""),
+            "id IN (SELECT authz.allowed('reader'))
+             OR user_id IN (SELECT * FROM authz.owners('reader'))",
+            &[
+                &direct,
+                &derived,
+                &item,
+                &listed_direct,
+                &listed_derived,
+                &listed_item
+            ]
+        ),
+        [
+            "visible_3(authz.role)",
+            "visible_4(authz.role)",
+            "visible_5(authz.role)"
+        ]
+    );
+}
+
+#[test]
+fn a_joined_witness_meets_the_conditions_its_row_was_drawn_under() {
+    let [direct, derived, item] = joined_to_granted("authz.allowed(min_role)");
+    let owned = owners_helper(" AND resource.user_id = current_setting('app.user_id', true)");
+    assert_eq!(
+        reported_over_allowed(
+            &owned,
+            "user_id IN (SELECT * FROM authz.owners('reader'))",
+            &[&direct, &derived, &item]
+        ),
+        Vec::<String>::new()
+    );
+    let reported: Vec<String> = reported_over_allowed(
+        &owned,
+        "user_id IN (SELECT * FROM authz.owners('admin'))",
+        &[&direct, &derived, &item],
+    )
+    .into_iter()
+    .filter(|function| function.starts_with("visible_"))
+    .collect();
+    assert_eq!(
+        reported,
+        [
+            "visible_0(authz.role)",
+            "visible_1(authz.role)",
+            "visible_2(authz.role)"
+        ]
+    );
+}
+
+/// A definer `authz.reach_i` per spelling of [`joined_to_granted`] over
+/// `granting`, and the body of a definer reading the rows of `resources`
+/// whose `id` lies in its set, each executable by `app` alone.
+fn reaching(granting: &str) -> (String, Vec<String>) {
+    use std::fmt::Write;
+    let mut helpers = owners_helper("");
+    let mut callers = Vec::new();
+    for (position, body) in joined_to_granted(granting).iter().enumerate() {
+        write!(
+            helpers,
+            "CREATE FUNCTION authz.reach_{position}(min_role authz.role) RETURNS SETOF TEXT
+               LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ {body} $$;
+             ALTER FUNCTION authz.reach_{position}(authz.role) OWNER TO owner;
+             REVOKE EXECUTE ON FUNCTION authz.reach_{position}(authz.role) FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION authz.reach_{position}(authz.role) TO app;"
+        )
+        .expect("a `String` takes every write");
+        callers.push(format!(
+            "SELECT resource.id FROM public.resources resource
+             WHERE resource.id IN (SELECT * FROM authz.reach_{position}(min_role))"
+        ));
+    }
+    (helpers, callers)
+}
+
+#[test]
+fn a_row_drawn_from_a_joined_arm_carries_the_set_its_witness_is_in() {
+    let admitted = "id IN (SELECT authz.allowed('reader'))
+                    OR user_id IN (SELECT * FROM authz.owners('reader'))";
+    let (helpers, callers) = reaching("authz.allowed('reader')");
+    let callers: Vec<&str> = callers.iter().map(String::as_str).collect();
+    assert_eq!(
+        reported_over_allowed(&helpers, admitted, &callers),
+        Vec::<String>::new()
+    );
+    let (helpers, callers) = reaching("authz.listed()");
+    let callers: Vec<&str> = callers.iter().map(String::as_str).collect();
+    assert_eq!(
+        reported_over_allowed(&helpers, admitted, &callers),
+        [
+            "reach_0(authz.role)",
+            "reach_1(authz.role)",
+            "reach_2(authz.role)",
+            "visible_0(authz.role)",
+            "visible_1(authz.role)",
+            "visible_2(authz.role)"
+        ]
     );
 }
 

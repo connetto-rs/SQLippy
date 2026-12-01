@@ -1093,6 +1093,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             lineage: &lineage,
             written,
             inserted,
+            witness_draws: RefCell::default(),
         };
         walk(&mut reads, query).map(Some)
     }
@@ -1476,7 +1477,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                         .flatten(),
                     function,
                 };
-                reads.draw_query(query, &mut drawing)?;
+                reads.draw_query(query, &[], &mut drawing)?;
                 drawing.arms.complete &= drawing.leaves.is_empty();
                 Ok(drawing.arms)
             },
@@ -2633,7 +2634,14 @@ struct Reads<'c, 'q, 'a, DB: DatabaseLike> {
     /// The `INSERT` the body runs, read as the `SELECT`s of the rows it
     /// inserts, which each caller has to be allowed to insert alike.
     inserted: Option<Insertion<'a, DB>>,
+    /// What [`Self::drawn_witness`] draws of a joined row from the sets its
+    /// own conditions test, by its table and those conditions.
+    witness_draws: RefCell<HashMap<WitnessRow<DB>, Vec<Expr>>>,
 }
+
+/// A joined row [`Reads::joined_in_sets`] draws: its table and its own
+/// conditions.
+type WitnessRow<DB> = (*const <DB as DatabaseLike>::Table, Vec<Expr>);
 
 /// How a body writes the rows of the relation it reads them from.
 enum Write {
@@ -3220,7 +3228,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// `EXISTS`, written as [`renamed`] writes a subquery, over the stored
     /// tables besides `relation` holding a row on every row the `SELECT`
     /// yields, of its `FROM`, its sources and the queries its `WHERE` finds
-    /// a row of, under the conjuncts and `IN` equalities that read them.
+    /// a row of, under the conjuncts and `IN` equalities that read them. A
+    /// conjunct testing them `IN` a subquery that reads no column from
+    /// outside itself holds there with the subquery as [`renamed`] writes it.
     fn joined_rows<'r>(
         &self,
         filters: &Filters<'_>,
@@ -3244,7 +3254,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let mut conditions: Vec<String> = dropping
             .iter()
             .filter(|(clause, _)| !matches!(clause, Clause::Held))
-            .filter_map(|(_, conjunct)| write(conjunct))
+            .filter_map(|(_, conjunct)| {
+                self.written_tested(filters, resolver, equalities, relation, &joined, conjunct)
+            })
             .filter(|(_, reads_joined)| *reads_joined)
             .map(|(conjunct, _)| format!("({})", written(&conjunct)))
             .collect();
@@ -3283,6 +3295,51 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     |call| helper_value(self.body.confinement, call),
                 )
             })
+    }
+
+    /// `conjunct` as [`written_over_joined`] writes it, or, testing a value
+    /// `IN` a subquery, with the value written so and the subquery as
+    /// [`renamed`] writes it, reading no column from outside itself but the
+    /// input parameters.
+    fn written_tested(
+        &self,
+        filters: &Filters<'_>,
+        resolver: &Resolver<'_, '_, 'a, DB>,
+        equalities: &Equalities<'_>,
+        relation: &TableFactor,
+        joined: &[*const TableFactor],
+        conjunct: &Expr,
+    ) -> Option<(Expr, bool)> {
+        let Expr::In {
+            expr,
+            target: InTarget::Subquery(set),
+            negated,
+            global,
+        } = unnested(conjunct)
+        else {
+            return written_over_joined(resolver, equalities, relation, joined, conjunct);
+        };
+        let (tested, reads_joined) =
+            written_over_joined(resolver, equalities, relation, joined, expr)?;
+        let set = renamed(
+            set.as_ref(),
+            |reference| match term(resolver, reference, relation, equalities)? {
+                Term::Parameter(ordinal) => Some(Term::Parameter(ordinal)),
+                Term::Column(_) => None,
+            },
+            |name| self.subquery_relation(name),
+            |name| self.item_body(name, &filters.owners),
+            |call| helper_value(self.body.confinement, call),
+        )?;
+        Some((
+            Expr::In {
+                expr: Box::new(tested),
+                target: InTarget::Subquery(Box::new(set)),
+                negated: *negated,
+                global: *global,
+            },
+            reads_joined,
+        ))
     }
 
     /// Adds to `joined` each stored table but `relation` that holds a row on
@@ -3556,7 +3613,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             }
             if let Some(filter) = walk.filter_under(arguments.as_deref())
                 && let Some(reached) =
-                    self.walked_alternatives(table, tested, walk, &filter, &seeded, &sets)?
+                    self.walked_alternatives(table, tested, walk, &filter, &seeded, &sets, visited)?
             {
                 alternatives.extend(reached);
                 walked.extend(walk.seeds.iter().copied().chain([walk.step]));
@@ -3611,7 +3668,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             through.extend(self.drawn_condition(drawn.table, condition, &met, visited)?);
         }
         met.to_mut().extend(through);
-        let found = self.found_in_sets(sets, drawn, &met)?;
+        let found = self.found_in_sets(sets, drawn, &met, visited)?;
         met.to_mut().extend(found);
         Ok(met)
     }
@@ -3629,7 +3686,12 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// [`walked_key`] pairs them with columns of `table`, hold those of a
     /// seed row, which [`Self::joined_in_sets`] may find in a set, so each
     /// conjunct of the seed's conditions reading only those columns holds of
-    /// the tested row as well.
+    /// the tested row as well. `visited` are the functions being read, as
+    /// [`Self::drawn_condition`] keeps them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the walk, its seeds and the sets are read together"
+    )]
     fn walked_alternatives(
         &self,
         table: &'a DB::Table,
@@ -3638,6 +3700,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         filter: &[Expr],
         seeded: &[(&Drawn<'a, DB>, Cow<'_, [Expr]>)],
         sets: &[SetCall<'a, DB>],
+        visited: &mut Vec<*const DB::Function>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         let database = self.body.confinement.database;
         let Some(KeptRow {
@@ -3678,7 +3741,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                         .into_iter()
                         .collect();
                 if let Some(row) = self.kept_row(walked, &kept, &part) {
-                    self.joined_in_sets(table, sets, &[], &row, &mut alternative)?;
+                    self.joined_in_sets(table, sets, &[], &row, &mut alternative, visited)?;
                     alternative.push(row);
                 }
                 alternative.extend(part.iter().flat_map(conjuncts).filter_map(|condition| {
@@ -3821,12 +3884,14 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// over that table whose conditions, those reading a parameter stated of
     /// the literal its call passes, `met` implies, the columns that arm
     /// returns, and for each such arm over the table of a row an `EXISTS` of
-    /// `met` binds, as [`Self::joined_in_sets`] finds them.
+    /// `met` binds, as [`Self::joined_in_sets`] finds them, with the
+    /// functions being read `visited`.
     fn found_in_sets(
         &self,
         sets: &[SetCall<'a, DB>],
         drawn: &Drawn<'_, DB>,
         met: &[Expr],
+        visited: &mut Vec<*const DB::Function>,
     ) -> Result<Vec<Expr>, LookupError> {
         let clause = conjunction(met.to_vec());
         let mut found = Vec::new();
@@ -3847,7 +3912,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             }
         }
         for condition in met {
-            self.joined_in_sets(drawn.table, sets, met, condition, &mut found)?;
+            self.joined_in_sets(drawn.table, sets, met, condition, &mut found, visited)?;
         }
         Ok(found)
     }
@@ -3856,10 +3921,13 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// helper, as [`in_set`] tests them, for each set of `sets` with an
     /// exhaustive arm over the table of a row that `exists`, an `EXISTS` as
     /// [`Self::joined_rows`] writes it, finds through equalities with the
-    /// row. The conditions of the found row, and those of `met` that read
-    /// only columns the equalities bind, have to imply every condition of
-    /// the arm, those reading a parameter stated of the literal its call
-    /// passes, and the equalities have to bind each column the arm returns.
+    /// row. The conditions of the found row, those of `met` that read only
+    /// columns the equalities bind, and what those tell of the sets the row
+    /// is drawn from, as [`Self::drawn_condition`] reads them, have to imply
+    /// every condition of the arm, those reading a parameter stated of the
+    /// literal its call passes, and the equalities have to bind each column
+    /// the arm returns. `visited` are the functions being read, which the
+    /// found row's sets are not read through again.
     fn joined_in_sets(
         &self,
         table: &DB::Table,
@@ -3867,6 +3935,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         met: &[Expr],
         exists: &Expr,
         found: &mut Vec<Expr>,
+        visited: &mut Vec<*const DB::Function>,
     ) -> Result<(), LookupError> {
         let database = self.body.confinement.database;
         let Some(select) = semi_join(exists) else {
@@ -3915,55 +3984,76 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 .filter(|(column, _)| !bound.iter().any(|(_, row)| *row == column.as_ref()))
                 .cloned()
                 .collect();
-            let row: Vec<Expr> = filter
+            let renamed_row = |condition: &Expr| {
+                renamed(
+                    condition,
+                    rename,
+                    |name| self.subquery_relation(name),
+                    |_| None,
+                    |call| helper_value(self.body.confinement, call),
+                )
+            };
+            let own: Vec<Expr> = filter
                 .iter()
-                .map(|condition| Cow::Borrowed(*condition))
-                .chain(met.iter().map(|condition| fixed_in(condition, &fixed)))
-                .filter_map(|condition| {
-                    renamed(
-                        &condition,
-                        rename,
-                        |name| self.subquery_relation(name),
-                        |_| None,
-                        |call| helper_value(self.body.confinement, call),
-                    )
-                })
+                .filter_map(|condition| renamed_row(condition))
                 .collect();
+            let mut row = own.clone();
+            row.extend(
+                met.iter()
+                    .filter_map(|condition| renamed_row(&fixed_in(condition, &fixed))),
+            );
+            let candidates = joined_arms(sets, table, &bound);
+            let Some(found_table) = table.filter(|_| !candidates.is_empty()) else {
+                continue;
+            };
+            let clause = conjunction(row.clone());
+            let mut unmet = Vec::new();
+            for (call, columns, arm_table, required) in candidates {
+                if self.implies_every(&clause, arm_table, &required, &mut Vec::new())? {
+                    add_membership(found, in_set(&columns, call));
+                } else {
+                    unmet.push((call, columns, arm_table, required));
+                }
+            }
+            if unmet.is_empty() || !visited.is_empty() {
+                continue;
+            }
+            let drawn = self.drawn_witness(found_table, own, visited)?;
+            if drawn.is_empty() {
+                continue;
+            }
+            for condition in drawn {
+                split_conjuncts(condition, &mut row);
+            }
             let clause = conjunction(row);
-            for set in sets {
-                let arguments = set.literals.then(|| listed_arguments(&set.call)).flatten();
-                for arm in set
-                    .arms
-                    .arms
-                    .iter()
-                    .filter(|arm| arm.exhaustive && Some(arm.drawn.table) == table)
-                {
-                    let columns: Option<Vec<&str>> = arm
-                        .drawn
-                        .column_names()
-                        .into_iter()
-                        .map(|name| {
-                            bound
-                                .iter()
-                                .find(|(column, _)| *column == name)
-                                .map(|(_, row)| *row)
-                        })
-                        .collect();
-                    if let Some(columns) = columns
-                        && let Some(required) = arm.drawn.under(arguments.as_deref())
-                        && self.implies_every(
-                            &clause,
-                            arm.drawn.table,
-                            &required,
-                            &mut Vec::new(),
-                        )?
-                    {
-                        add_membership(found, in_set(&columns, &set.call));
-                    }
+            for (call, columns, arm_table, required) in unmet {
+                if self.implies_every(&clause, arm_table, &required, &mut Vec::new())? {
+                    add_membership(found, in_set(&columns, call));
                 }
             }
         }
         Ok(())
+    }
+
+    /// What a joined row of `table` meeting its `own` conditions draws from
+    /// the sets those conditions test, as [`Self::drawn_condition`] tells
+    /// it, each row once for the whole body.
+    fn drawn_witness(
+        &self,
+        table: &'a DB::Table,
+        own: Vec<Expr>,
+        visited: &mut Vec<*const DB::Function>,
+    ) -> Result<Vec<Expr>, LookupError> {
+        let key = (ptr::from_ref(table), own);
+        if let Some(drawn) = self.witness_draws.borrow().get(&key) {
+            return Ok(drawn.clone());
+        }
+        let mut drawn = Vec::new();
+        for condition in &key.1 {
+            drawn.extend(self.drawn_condition(table, condition, &key.1, visited)?);
+        }
+        self.witness_draws.borrow_mut().insert(key, drawn.clone());
+        Ok(drawn)
     }
 
     /// The columns of `relation`, a read of `table` its filters state
@@ -4063,7 +4153,14 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             }
         }
         for condition in conditions {
-            self.joined_in_sets(table, &sets, conditions, condition, &mut witnessed)?;
+            self.joined_in_sets(
+                table,
+                &sets,
+                conditions,
+                condition,
+                &mut witnessed,
+                &mut Vec::new(),
+            )?;
         }
         Ok(witnessed)
     }
@@ -4287,12 +4384,18 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     }
 
     /// Reads, standing in the `WITH` scopes of each, the rows each leaf of
-    /// `drawing` in `query` draws its value from.
-    fn draw_query(
+    /// `drawing` in `query` draws its value from. `owners` are the queries
+    /// around `query` whose `WITH` holds items in reach.
+    fn draw_query<'w>(
         &mut self,
-        query: &Query,
+        query: &'w Query,
+        owners: &[&'w Query],
         drawing: &mut Drawing<'a, DB>,
     ) -> Result<(), LookupError> {
+        let mut owners = owners.to_vec();
+        if query.with.is_some() {
+            owners.push(query);
+        }
         self.items.enter(query);
         let drawn = query
             .with
@@ -4303,10 +4406,10 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     .map(move |item| (item, with.recursive.then(|| stepped(item)).flatten()))
             })
             .try_for_each(|(item, stepped)| match stepped {
-                Some(stepped) => self.draw_walk(&item.query, &stepped, drawing),
-                None => self.draw_query(&item.query, drawing),
+                Some(stepped) => self.draw_walk(&item.query, &stepped, &owners, drawing),
+                None => self.draw_query(&item.query, &owners, drawing),
             })
-            .and_then(|()| self.draw_body(&query.body, drawing));
+            .and_then(|()| self.draw_body(&query.body, &owners, drawing));
         self.items.leave(query);
         drawn
     }
@@ -4314,10 +4417,11 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// [`Self::draw_query`] over `query`, the body of a recursive `WITH`
     /// item read as `stepped`, recording its walk when every `SELECT` of its
     /// seed and its step are leaves of `drawing` and each is drawn.
-    fn draw_walk(
+    fn draw_walk<'w>(
         &mut self,
-        query: &Query,
-        stepped: &Stepped<'_>,
+        query: &'w Query,
+        stepped: &Stepped<'w>,
+        owners: &[&'w Query],
         drawing: &mut Drawing<'a, DB>,
     ) -> Result<(), LookupError> {
         let mut seeds = Vec::new();
@@ -4330,9 +4434,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let complete = mem::replace(&mut drawing.arms.complete, true);
         let start = drawing.arms.arms.len();
         self.items.enter(query);
-        let drawn = self.draw_body(stepped.seed, drawing);
+        let drawn = self.draw_body(stepped.seed, owners, drawing);
         let step = drawing.arms.arms.len();
-        let drawn = drawn.and_then(|()| self.draw_body(stepped.step, drawing));
+        let drawn = drawn.and_then(|()| self.draw_body(stepped.step, owners, drawing));
         let filter = match drawn {
             Ok(()) => self.step_filter(stepped),
             Err(error) => Err(error),
@@ -4409,9 +4513,10 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     }
 
     /// [`Self::draw_query`] over the arms of `body`.
-    fn draw_body(
+    fn draw_body<'w>(
         &mut self,
-        body: &SetExpr,
+        body: &'w SetExpr,
+        owners: &[&'w Query],
         drawing: &mut Drawing<'a, DB>,
     ) -> Result<(), LookupError> {
         match body {
@@ -4419,15 +4524,15 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 let address = ptr::from_ref(select.as_ref());
                 if let Some(position) = drawing.leaves.iter().position(|leaf| *leaf == address) {
                     drawing.leaves.swap_remove(position);
-                    self.draw_select(select, drawing)?;
+                    self.draw_select(select, owners, drawing)?;
                 }
                 Ok(())
             }
             SetExpr::SetOperation { left, right, .. } => {
-                self.draw_body(left, drawing)?;
-                self.draw_body(right, drawing)
+                self.draw_body(left, owners, drawing)?;
+                self.draw_body(right, owners, drawing)
             }
-            SetExpr::Query(query) => self.draw_query(query, drawing),
+            SetExpr::Query(query) => self.draw_query(query, owners, drawing),
             _ => Ok(()),
         }
     }
@@ -4437,13 +4542,15 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// of the function whose call it returns columns of, each returning the
     /// columns of its row at the positions the leaf projects, with what
     /// those state of that function's parameters for the arguments the call
-    /// passes, and marks the arms incomplete for any other leaf.
-    fn draw_select(
+    /// passes, and marks the arms incomplete for any other leaf. `owners`
+    /// are the queries around it whose `WITH` holds items in reach.
+    fn draw_select<'w>(
         &self,
-        select: &Select,
+        select: &'w Select,
+        owners: &[&'w Query],
         drawing: &mut Drawing<'a, DB>,
     ) -> Result<(), LookupError> {
-        if !self.draws_row(select, drawing)? {
+        if !self.draws_row(select, owners, drawing)? {
             drawing.arms.complete = false;
         }
         Ok(())
@@ -4451,9 +4558,10 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
 
     /// [`Self::draw_select`] for a leaf projecting columns of one relation,
     /// whether every row of the leaf is drawn.
-    fn draws_row(
+    fn draws_row<'w>(
         &self,
-        select: &Select,
+        select: &'w Select,
+        owners: &[&'w Query],
         drawing: &mut Drawing<'a, DB>,
     ) -> Result<bool, LookupError> {
         let projected = carried_row(select).expect("leaves are carried");
@@ -4484,7 +4592,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let relation = relation_at(from, position);
         let database = self.body.confinement.database;
         if let Some(table) = self.stored(relation)? {
-            let filters = self.filters(select, &[], &[])?;
+            let filters = self.filters(select, &[], owners)?;
             let Stated {
                 resolver,
                 equalities,
@@ -5666,6 +5774,54 @@ struct SetCall<'a, DB: DatabaseLike> {
 
 /// A function, by its address, with the rows it draws from.
 type ReadArms<'a, DB> = (*const <DB as DatabaseLike>::Function, Rc<Arms<'a, DB>>);
+
+/// An exhaustive arm of a set a joined row may stand in: the call, the
+/// columns of the row the arm returns, the arm's table and the conditions
+/// its rows meet for the call.
+type JoinedArm<'s, 'b, 'a, DB> = (
+    &'s Function,
+    Vec<&'b str>,
+    &'a <DB as DatabaseLike>::Table,
+    Cow<'s, [Expr]>,
+);
+
+/// The exhaustive arms of `sets` over `table`, those reading a parameter
+/// stated of the literal the call passes, whose every returned column one
+/// of the `bound` equalities binds to a column of the joined row.
+fn joined_arms<'s, 'b, 'a, DB: DatabaseLike>(
+    sets: &'s [SetCall<'a, DB>],
+    table: Option<&DB::Table>,
+    bound: &[(&str, &'b str)],
+) -> Vec<JoinedArm<'s, 'b, 'a, DB>> {
+    let mut candidates = Vec::new();
+    for set in sets {
+        let arguments = set.literals.then(|| listed_arguments(&set.call)).flatten();
+        for arm in set
+            .arms
+            .arms
+            .iter()
+            .filter(|arm| arm.exhaustive && Some(arm.drawn.table) == table)
+        {
+            let columns: Option<Vec<&str>> = arm
+                .drawn
+                .column_names()
+                .into_iter()
+                .map(|name| {
+                    bound
+                        .iter()
+                        .find(|(column, _)| *column == name)
+                        .map(|(_, row)| *row)
+                })
+                .collect();
+            if let Some(columns) = columns
+                && let Some(required) = arm.drawn.under(arguments.as_deref())
+            {
+                candidates.push((&set.call, columns, arm.drawn.table, required));
+            }
+        }
+    }
+    candidates
+}
 
 /// Resolves the columns the filters of the relations of one `FROM` item
 /// name.
