@@ -1698,25 +1698,6 @@ pub(crate) fn projected_row(select: &Select) -> Option<Expr> {
     ))
 }
 
-/// The call `select` reads alone under an alias naming one column, when it
-/// projects that column through the alias and filters nothing, so it yields
-/// every value of the first column of the call.
-pub(crate) fn renamed_column_call(select: &Select) -> Option<Function> {
-    if !filters_nothing(select) {
-        return None;
-    }
-    let (call, alias, columns) = aliased_columns(select)?;
-    match (alias.columns.as_slice(), columns.as_slice()) {
-        ([renamed], [column])
-            if normalize_identifier(&renamed.name.value, renamed.name.quote_style.is_some())
-                == *column =>
-        {
-            Some(call)
-        }
-        _ => None,
-    }
-}
-
 /// The call `select` reads alone, with its alias and the stored name of
 /// each column it projects through that alias, when it projects nothing
 /// else. The call reads no column or parameter, which could stand for
