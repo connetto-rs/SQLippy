@@ -979,6 +979,9 @@ impl Deployment {
     /// read the condition as they read a permissive policy, so a check
     /// confining the key within the set it tests, directly or through
     /// [`Self::with_set_within`], makes every row the key can match readable.
+    /// [`ExposedDefinerOverProtectedTable`](crate::prelude::ExposedDefinerOverProtectedTable)
+    /// reads it the same way for a definer's `SELECT`, so a read confined
+    /// within the set it tests reads only rows every caller reads.
     ///
     /// # Errors
     ///
