@@ -202,15 +202,27 @@ pub fn materialized_source_reading(body: &str) -> String {
     )
 }
 
+/// A condition on `organization_id` that excludes blocked organizations
+/// when `excluding` holds and only reads the column otherwise.
+pub fn keeping(excluding: bool) -> &'static str {
+    if excluding {
+        "organization_id NOT IN (SELECT authz.blocking())"
+    } else {
+        "organization_id IS NOT NULL"
+    }
+}
+
+/// [`MATERIALIZED_SOURCE`] with `template`, its `{kept}` replaced by
+/// [`keeping`], as the query of `resources_with`.
+pub fn materialized_source_keeping(template: &str, excluding: bool) -> String {
+    materialized_source_reading(&template.replace("{kept}", keeping(excluding)))
+}
+
 /// Bodies of `resources_with` joining each resource they select by its key
 /// to a row of a `WITH` item, or of a table, excluding blocked
 /// organizations when `excluding` holds.
 pub fn joined_resources(excluding: bool) -> [String; 2] {
-    let kept = if excluding {
-        "organization_id NOT IN (SELECT authz.blocking())"
-    } else {
-        "organization_id IS NOT NULL"
-    };
+    let kept = keeping(excluding);
     [
         format!(
             "WITH granted AS MATERIALIZED (SELECT id FROM public.resources WHERE {kept})
@@ -240,11 +252,7 @@ pub fn organizations_item(schema: &str) -> String {
 /// `authz.unblocked()`, which excludes blocked organizations when
 /// `excluding` holds.
 pub fn chained_items(excluding: bool) -> String {
-    let kept = if excluding {
-        "organization_id NOT IN (SELECT authz.blocking())"
-    } else {
-        "organization_id IS NOT NULL"
-    };
+    let kept = keeping(excluding);
     let unblocked = format!(
         "SELECT id FROM public.blocked $$;
     CREATE FUNCTION authz.unblocked() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER

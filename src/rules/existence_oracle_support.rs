@@ -25,9 +25,9 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, Cte, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
-        IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr,
-        SetOperator, TableAlias, TableFactor, Value, Visit, Visitor, VisitorMut, With,
-        helpers::attached_token::AttachedToken,
+        IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
+        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor, Value,
+        Visit, Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -184,8 +184,8 @@ struct Source<'db, DB: DatabaseLike> {
     /// The call the relation is, when it calls one function.
     call: Option<Rc<Call<'db, DB>>>,
     /// The position among the `WITH` items in scope of the plain item the
-    /// relation is, when it is one.
-    item: Option<usize>,
+    /// relation is, with the item, when it is one.
+    item: Option<(usize, Rc<Cte>)>,
     kind: SourceKind,
 }
 
@@ -427,7 +427,7 @@ enum ItemRows {
     Walk(Vec<String>),
     /// An item whose rows its query yields over the items before it, as
     /// [`plain_items`] reads them.
-    Query(Box<Cte>),
+    Query(Rc<Cte>),
 }
 
 /// The arms of the helper a check reads the written row from, with the
@@ -2288,7 +2288,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                                     self.database
                                         .functions_reached_by(call, IdentifierCase::Folded)?,
                                 );
-                            } else if let Some(position) = read_item(factor, &items)
+                            } else if let TableFactor::Table {
+                                name, args: None, ..
+                            } = factor
+                                && let Some(position) = read_item(name, &items)
                                 && !read_items.contains(&ptr::from_ref(items[position].0))
                             {
                                 let (item, visible) = items[position];
@@ -2518,9 +2521,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             rows[index].facts.extend(stated.facts);
             rows[index].stated.extend(stated.open);
         }
-        let equal = self.joined(select, sources, reader, &mut rows)?;
+        let equal = self.joined(select, sources, reader, &mut rows);
         // The source and column of each output, when it names one.
-        let Some(projected) = projected_columns(sources, select) else {
+        let Some(projected) = outputs(sources, select).map(|outputs| {
+            outputs
+                .into_iter()
+                .map(|(_, origin)| origin)
+                .collect::<Vec<_>>()
+        }) else {
             return Ok(None);
         };
         let helper = self.expanded_helper(sources, !rows.is_empty(), reader)?;
@@ -2590,7 +2598,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         sources: &[Source<'a, DB>],
         reader: Reader,
         rows: &mut [Row<'a, DB>],
-    ) -> Result<Vec<ColumnEquality>, LookupError> {
+    ) -> Vec<ColumnEquality> {
         let mut equal = Vec::new();
         // The columns each row draws from each relation, by the row and the
         // relation's source.
@@ -2605,31 +2613,26 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 continue;
             };
             let (Some(left), Some(right)) = (
-                resolve_in(sources, without_parentheses(left)),
-                resolve_in(sources, without_parentheses(right)),
+                resolved_at(sources, without_parentheses(left)),
+                resolved_at(sources, without_parentheses(right)),
             ) else {
                 continue;
             };
-            for ((own, column), (other, other_column)) in [(&left, &right), (&right, &left)] {
-                let SourceKind::Table(row) = sources[*own].kind else {
+            for ((own, position), (other, other_position)) in [(left, right), (right, left)] {
+                let SourceKind::Table(row) = sources[own].kind else {
                     continue;
                 };
-                match sources[*other].kind {
+                let column = sources[own].columns[position].clone();
+                match sources[other].kind {
                     SourceKind::Table(other_row) if row < other_row => {
-                        equal.push(((row, column.clone()), (other_row, other_column.clone())));
+                        let other_column = sources[other].columns[other_position].clone();
+                        equal.push(((row, column), (other_row, other_column)));
                     }
                     SourceKind::Opaque => {
-                        let Some(position) = sources[*other]
-                            .columns
-                            .iter()
-                            .position(|name| name == other_column)
-                        else {
-                            continue;
-                        };
-                        let drawn = (column.clone(), position);
-                        match joined.iter_mut().find(|(key, _)| *key == (row, *other)) {
+                        let drawn = (column, other_position);
+                        match joined.iter_mut().find(|(key, _)| *key == (row, other)) {
                             Some((_, columns)) => columns.push(drawn),
-                            None => joined.push(((row, *other), vec![drawn])),
+                            None => joined.push(((row, other), vec![drawn])),
                         }
                     }
                     SourceKind::Table(_) | SourceKind::Helper => {}
@@ -2638,37 +2641,24 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }
         for ((row, source), columns) in joined {
             let source = &sources[source];
-            let from = match (&source.call, source.item) {
+            let from = match (&source.call, &source.item) {
                 (Some(call), _) => DrawnFrom::Call(Rc::clone(call)),
-                (None, Some(index)) => {
-                    let Some(query) = self.item_query(index) else {
+                (None, Some((index, item))) => {
+                    let Some(query) = self.scoped(&item.query, *index) else {
                         continue;
                     };
                     DrawnFrom::Query(Rc::new(query))
                 }
                 (None, None) => continue,
             };
-            if let Some(drawn) = self.bound_drawn(Drawn {
+            rows[row].stated.push(Open::Drawn(Drawn {
                 columns,
                 from,
                 reader,
                 within: Vec::new(),
-            })? {
-                rows[row].stated.push(Open::Drawn(drawn));
-            }
+            }));
         }
-        Ok(equal)
-    }
-
-    /// The query selecting every column of the `WITH` item at `index` among
-    /// the items in scope, read where the item is the last of its name.
-    fn item_query(&self, index: usize) -> Option<Query> {
-        let name = Ident::with_quote('"', self.items.borrow()[index].name.as_str());
-        Parser::new(&PostgreSqlDialect {})
-            .try_with_sql(&format!("SELECT * FROM {name}"))
-            .and_then(|mut parser| parser.parse_query())
-            .ok()
-            .map(|query| *query)
+        equal
     }
 
     /// Adds to `stated` what `condition`, read by `reader`, states of the one
@@ -2705,8 +2695,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             {
                 either = Some(conjunctions);
             }
-        } else if let Some(drawn) = drawn(condition, sources, reader, row)
-            && let Some(drawn) = self.bound_drawn(drawn)?
+        } else if let Some((columns, query)) = drawn(condition, sources, row)
+            && let Some(drawn) = self.bound_drawn(columns, query, reader)?
         {
             stated.open.push(Open::Drawn(drawn));
         }
@@ -3005,10 +2995,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         renamed_columns: &[String],
         reader: Reader,
     ) -> Result<Option<Source<'a, DB>>, LookupError> {
-        let [part] = name.0.as_slice() else {
-            return Ok(None);
-        };
-        let Some(part) = part.as_ident().map(identifier) else {
+        let Some(part) = single_name(name) else {
             return Ok(None);
         };
         let found = self
@@ -3024,7 +3011,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         let (columns, plain) = match &item.rows {
             ItemRows::Walk(columns) => (Some(columns.clone()), None),
-            ItemRows::Query(cte) => (self.item_columns(index, cte, reader)?, Some(index)),
+            ItemRows::Query(cte) => (
+                self.item_columns(index, cte, reader)?,
+                Some((index, Rc::clone(cte))),
+            ),
         };
         let (columns, counted) = match columns {
             Some(mut columns) if renamed_columns.len() <= columns.len() => {
@@ -3088,37 +3078,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         } else {
             Vec::new()
         };
-        let mut columns = Vec::new();
-        for item in &select.projection {
-            match item {
-                SelectItem::Wildcard(_) => {
-                    for source in &sources {
-                        if !source.counted {
-                            return Ok(None);
-                        }
-                        columns.extend(source.columns.iter().cloned());
-                    }
-                }
-                SelectItem::QualifiedWildcard(kind, _) => {
-                    let name = normalize_relation(&kind.to_string());
-                    let Some(source) = sources
-                        .iter()
-                        .find(|source| source.name == name && source.counted)
-                    else {
-                        return Ok(None);
-                    };
-                    columns.extend(source.columns.iter().cloned());
-                }
-                SelectItem::UnnamedExpr(expression) => columns.push(output_name(expression)),
-                SelectItem::ExprWithAlias { alias, .. } => columns.push(identifier(alias)),
-                SelectItem::ExprWithAliases { .. } => return Ok(None),
-            }
-        }
-        let declared = renamed(Some(&cte.alias));
-        if declared.len() > columns.len() {
+        let Some(outputs) = outputs(&sources, select) else {
             return Ok(None);
-        }
-        for (column, declared) in columns.iter_mut().zip(declared) {
+        };
+        let mut columns: Vec<String> = outputs.into_iter().map(|(name, _)| name).collect();
+        for (column, declared) in columns.iter_mut().zip(renamed(Some(&cte.alias))) {
             *column = declared;
         }
         Ok(Some(columns))
@@ -3560,11 +3524,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         }
         for source in sources {
-            let arms = match (&source.call, source.item) {
+            let arms = match (&source.call, &source.item) {
                 (Some(call), _) => {
                     self.helper_body_arms(call.function, reader, call.arguments.as_deref())?
                 }
-                (None, Some(index)) => self.item_arms(index, reader)?,
+                (None, Some((index, item))) => self.item_arms(*index, item, reader)?,
                 (None, None) => continue,
             };
             if let Some(arms) = arms {
@@ -3595,19 +3559,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         arms
     }
 
-    /// The arms of the plain `WITH` item at `index` among the items in
-    /// scope, read by `reader` with the items before it in scope.
+    /// The arms of the plain `WITH` item `item` at `index` among the items
+    /// in scope, read by `reader` with the items before it in scope.
     fn item_arms(
         &self,
         index: usize,
+        item: &Cte,
         reader: Reader,
     ) -> Result<Option<Vec<Arm<'a, DB>>>, LookupError> {
-        let item = Rc::clone(&self.items.borrow()[index]);
-        let ItemRows::Query(cte) = &item.rows else {
-            return Ok(None);
-        };
         let hidden = self.items.borrow_mut().split_off(index);
-        let arms = self.query_arms(&cte.query, reader);
+        let arms = self.query_arms(&item.query, reader);
         self.items.borrow_mut().extend(hidden);
         arms
     }
@@ -3619,30 +3580,40 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         !items.is_empty() && names_relation(node, |name| items.iter().any(|item| item.name == name))
     }
 
-    /// `drawn`, drawing from the call a subquery selects alone, and from a
-    /// subquery reading a `WITH` item in scope as [`Self::scoped`] declares
-    /// it, or `None` when it cannot.
-    fn bound_drawn(&self, mut drawn: Drawn<'a, DB>) -> Result<Option<Drawn<'a, DB>>, LookupError> {
-        let DrawnFrom::Query(query) = &drawn.from else {
-            return Ok(Some(drawn));
-        };
-        if let Some(call) = self.selected_call(query)? {
-            drawn.from = DrawnFrom::Call(Rc::new(call));
-        } else if self.names_item(query.as_ref()) {
-            let Some(scoped) = self.scoped(query) else {
+    /// The row `columns` draw from `query` for `reader`, from the call the
+    /// query selects alone, and reading a `WITH` item in scope as
+    /// [`Self::scoped`] declares it, or `None` when it cannot.
+    fn bound_drawn(
+        &self,
+        columns: Vec<DrawnColumn>,
+        query: &Query,
+        reader: Reader,
+    ) -> Result<Option<Drawn<'a, DB>>, LookupError> {
+        let from = if let Some(call) = self.selected_call(query)? {
+            DrawnFrom::Call(Rc::new(call))
+        } else if self.names_item(query) {
+            let Some(scoped) = self.scoped(query, self.items.borrow().len()) else {
                 return Ok(None);
             };
-            drawn.from = DrawnFrom::Query(Rc::new(scoped));
-        }
-        Ok(Some(drawn))
+            DrawnFrom::Query(Rc::new(scoped))
+        } else {
+            DrawnFrom::Query(Rc::new(query.clone()))
+        };
+        Ok(Some(Drawn {
+            columns,
+            from,
+            reader,
+            within: Vec::new(),
+        }))
     }
 
-    /// `query` declaring the `WITH` items in scope before its own, so that
-    /// it reads the same rows wherever it is read, or `None` when an item in
-    /// scope is a walk or `query` declares its own under `WITH RECURSIVE`.
-    fn scoped(&self, query: &Query) -> Option<Query> {
+    /// `query` declaring the first `depth` of the `WITH` items in scope
+    /// before its own, so that it reads the same rows wherever it is read,
+    /// or `None` when one of them is a walk or `query` declares its own
+    /// under `WITH RECURSIVE`.
+    fn scoped(&self, query: &Query, depth: usize) -> Option<Query> {
         let mut items = Vec::new();
-        for item in self.items.borrow().iter() {
+        for item in &self.items.borrow()[..depth] {
             match &item.rows {
                 ItemRows::Query(cte) => items.push(Cte::clone(cte)),
                 ItemRows::Walk(_) => return None,
@@ -4004,47 +3975,58 @@ fn sublink_operands(condition: &Expr) -> Option<(&Expr, &Query)> {
     }
 }
 
-/// The source and column of each output of `select` over `sources`, when
-/// the output names one, or `None` when the outputs cannot be counted.
-fn projected_columns<DB: DatabaseLike>(
-    sources: &[Source<'_, DB>],
-    select: &Select,
-) -> Option<Vec<Option<(usize, String)>>> {
+/// An output of a select, by stored name, with the source and column it
+/// reads when it names one.
+type Output = (String, Option<(usize, String)>);
+
+/// Each output of `select` over `sources`, or `None` when the outputs
+/// cannot be counted.
+fn outputs<DB: DatabaseLike>(sources: &[Source<'_, DB>], select: &Select) -> Option<Vec<Output>> {
     /// The columns of the source at `index`, as outputs, or `None` when the
     /// source does not list them all.
     fn source_columns<'s, DB: DatabaseLike>(
         (index, source): (usize, &'s Source<'_, DB>),
-    ) -> Option<impl Iterator<Item = Option<(usize, String)>> + 's> {
+    ) -> Option<impl Iterator<Item = Output> + 's> {
         source.counted.then(|| {
             source
                 .columns
                 .iter()
-                .map(move |column| Some((index, column.clone())))
+                .map(move |column| (column.clone(), Some((index, column.clone()))))
         })
     }
-    let mut projected = Vec::new();
+    let mut outputs = Vec::new();
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(_) => {
                 for source in sources.iter().enumerate() {
-                    projected.extend(source_columns(source)?);
+                    outputs.extend(source_columns(source)?);
                 }
             }
-            SelectItem::QualifiedWildcard(kind, _) => {
-                let name = normalize_relation(&kind.to_string());
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                let name = single_name(name)?;
                 let found = sources
                     .iter()
                     .enumerate()
                     .find(|(_, source)| source.name == name)?;
-                projected.extend(source_columns(found)?);
+                outputs.extend(source_columns(found)?);
             }
-            SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => {
-                projected.push(resolve_in(sources, without_parentheses(value)));
+            SelectItem::UnnamedExpr(value) => {
+                let value = without_parentheses(value);
+                outputs.push((output_name(value), resolve_in(sources, value)));
             }
-            SelectItem::ExprWithAliases { .. } => return None,
+            SelectItem::ExprWithAlias { expr, alias } => {
+                outputs.push((
+                    identifier(alias),
+                    resolve_in(sources, without_parentheses(expr)),
+                ));
+            }
+            SelectItem::ExprWithAliases { .. }
+            | SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(_), _) => {
+                return None;
+            }
         }
     }
-    Some(projected)
+    Some(outputs)
 }
 
 /// The source and column `expression` names among `sources`.
@@ -4052,15 +4034,28 @@ fn resolve_in<DB: DatabaseLike>(
     sources: &[Source<'_, DB>],
     expression: &Expr,
 ) -> Option<(usize, String)> {
+    resolved_at(sources, expression)
+        .map(|(index, position)| (index, sources[index].columns[position].clone()))
+}
+
+/// The source `expression` names among `sources`, with the position of the
+/// column among its columns.
+fn resolved_at<DB: DatabaseLike>(
+    sources: &[Source<'_, DB>],
+    expression: &Expr,
+) -> Option<(usize, usize)> {
+    let position = |source: &Source<'_, DB>, column: &str| {
+        source.columns.iter().position(|named| named == column)
+    };
     match expression {
         Expr::Identifier(name) => {
             let column = identifier(name);
             let mut found = sources
                 .iter()
                 .enumerate()
-                .filter(|(_, source)| source.columns.contains(&column));
-            let (index, _) = found.next()?;
-            found.next().is_none().then_some((index, column))
+                .filter_map(|(index, source)| Some((index, position(source, &column)?)));
+            let first = found.next()?;
+            found.next().is_none().then_some(first)
         }
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
             [relation, name] => {
@@ -4068,8 +4063,9 @@ fn resolve_in<DB: DatabaseLike>(
                 let column = identifier(name);
                 sources
                     .iter()
-                    .position(|source| source.name == relation && source.columns.contains(&column))
-                    .map(|index| (index, column))
+                    .enumerate()
+                    .filter(|(_, source)| source.name == relation)
+                    .find_map(|(index, source)| Some((index, position(source, &column)?)))
             }
             _ => None,
         },
@@ -4185,15 +4181,14 @@ fn drawn_calls<'db, DB: DatabaseLike>(
 }
 
 /// The columns of the one row of a table among `sources`, recorded in `row`,
-/// that `condition`, read by `reader`, draws from the rows of a subquery, as
+/// that `condition` draws from the rows of a subquery, as
 /// `column IN (SELECT ...)`, a row value of columns `IN (SELECT ...)` or
-/// `column = ANY (ARRAY(SELECT ...))`.
-fn drawn<'db, DB: DatabaseLike>(
-    condition: &Expr,
-    sources: &[Source<'db, DB>],
-    reader: Reader,
+/// `column = ANY (ARRAY(SELECT ...))`, with the subquery.
+fn drawn<'c, DB: DatabaseLike>(
+    condition: &'c Expr,
+    sources: &[Source<'_, DB>],
     row: &mut Option<usize>,
-) -> Option<Drawn<'db, DB>> {
+) -> Option<(Vec<DrawnColumn>, &'c Query)> {
     let (tested, query) = sublink_operands(condition)?;
     let items = match without_parentheses(tested) {
         Expr::Tuple(items) => items.as_slice(),
@@ -4218,12 +4213,7 @@ fn drawn<'db, DB: DatabaseLike>(
         return None;
     }
     *row = on;
-    Some(Drawn {
-        columns,
-        from: DrawnFrom::Query(Rc::new(query.clone())),
-        reader,
-        within: Vec::new(),
-    })
+    Some((columns, query))
 }
 
 /// `arguments`, when there are some and each is a literal other than
@@ -4242,11 +4232,6 @@ fn literal_arguments(arguments: Option<Vec<&Expr>>) -> Option<Vec<Expr>> {
 /// The stored name of an identifier.
 pub(crate) fn identifier(name: &Ident) -> String {
     normalize_identifier(&name.value, name.quote_style.is_some()).into_owned()
-}
-
-/// The stored name of a relation written `name`, unquoted.
-fn normalize_relation(name: &str) -> String {
-    normalize_identifier(name, false).into_owned()
 }
 
 /// The items `with` declares, or `None` when one modifies data or, under
@@ -4272,7 +4257,7 @@ fn plain_items(with: &With) -> Option<Vec<Rc<Item>>> {
             (!refused).then(|| {
                 Rc::new(Item {
                     name: name.clone(),
-                    rows: ItemRows::Query(Box::new(item.clone())),
+                    rows: ItemRows::Query(Rc::new(item.clone())),
                 })
             })
         })
@@ -4318,39 +4303,31 @@ fn in_scope<'q>(
     (&query.body, outer)
 }
 
-/// The position among `items` of the last one `factor` reads by its name.
-fn read_item(factor: &TableFactor, items: &[ScopedItem<'_>]) -> Option<usize> {
-    let TableFactor::Table {
-        name, args: None, ..
-    } = factor
-    else {
-        return None;
-    };
-    let [part] = name.0.as_slice() else {
-        return None;
-    };
-    let written = identifier(part.as_ident()?);
+/// The position among `items` of the last one `name` names.
+fn read_item(name: &ObjectName, items: &[ScopedItem<'_>]) -> Option<usize> {
+    let written = single_name(name)?;
     items
         .iter()
         .rposition(|(item, _)| identifier(&item.alias.name) == written)
 }
 
-/// The stored name of the column `expression` yields unnamed, as PostgreSQL
-/// names a column, a call or a cast of either, or `?column?`.
-fn output_name(expression: &Expr) -> String {
-    match without_parentheses(expression) {
-        Expr::Identifier(name) => Some(identifier(name)),
-        Expr::CompoundIdentifier(parts) => parts.last().map(identifier),
-        Expr::Function(call) => call
-            .name
-            .0
-            .last()
-            .and_then(|part| part.as_ident())
-            .map(identifier),
-        Expr::Cast { expr, .. } => Some(output_name(expr)).filter(|named| named != "?column?"),
+/// The stored name of `name` when it is written as one identifier.
+fn single_name(name: &ObjectName) -> Option<String> {
+    match name.0.as_slice() {
+        [part] => part.as_ident().map(identifier),
         _ => None,
     }
-    .unwrap_or_else(|| "?column?".to_owned())
+}
+
+/// The stored name of the column `expression` yields unnamed when it reads
+/// a column, or `?column?`, which no reference names.
+fn output_name(expression: &Expr) -> String {
+    let unnamed = || "?column?".to_owned();
+    match expression {
+        Expr::Identifier(name) => identifier(name),
+        Expr::CompoundIdentifier(parts) => parts.last().map_or_else(unnamed, identifier),
+        _ => unnamed(),
+    }
 }
 
 /// The names `alias` gives the leading columns of the relation it names.
