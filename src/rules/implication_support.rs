@@ -747,7 +747,7 @@ pub(crate) struct StoredRelation {
     pub(crate) columns: Vec<String>,
 }
 
-/// `expression` with every column reference of the row it tests named,
+/// `node` with every column reference of the row it tests named,
 /// quoted, by the column `rename` resolves it to, every parameter reference
 /// written as `$n`, every call `inline` resolves replaced by the value it
 /// returns, every scalar subquery that reads no relation, such as
@@ -760,7 +760,7 @@ pub(crate) struct StoredRelation {
 /// subquery rename alike and renaming the result again yields it unchanged.
 /// A subquery yielding every row of a `WITH` item, whose body `item`
 /// resolves its name to, is written as that body, renamed alike, when no
-/// query around it inside `expression` declares a `WITH` of its own and the
+/// query around it inside `node` declares a `WITH` of its own and the
 /// body reads no column from outside itself and only stored tables `relation`
 /// resolves or calls, which name the same relations where the subquery
 /// stands. `rename` is called on the references resolving to no relation
@@ -768,14 +768,14 @@ pub(crate) struct StoredRelation {
 /// reference is ambiguous, or a reference other than a parameter is read
 /// inside a subquery that reads anything but stored tables or may name its
 /// output where a column is expected.
-pub(crate) fn renamed<'q>(
-    expression: &Expr,
+pub(crate) fn renamed<'q, N: Visit + VisitMut + Clone>(
+    node: &N,
     rename: impl Fn(&Expr) -> Option<Term>,
     relation: impl Fn(&ObjectName) -> Option<StoredRelation>,
     item: impl Fn(&ObjectName) -> Option<&'q Query>,
     inline: impl Fn(&Function) -> Option<Expr>,
-) -> Option<Expr> {
-    Resolver::new(&rename, &relation, &item, &inline, 0).renamed(expression)
+) -> Option<N> {
+    Resolver::new(&rename, &relation, &item, &inline, 0).renamed(node)
 }
 
 /// The relation `query` yields every row of, unchanged and in no order,
