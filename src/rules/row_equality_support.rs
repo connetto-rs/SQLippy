@@ -302,10 +302,32 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         row: usize,
         other: usize,
     ) -> Result<ColumnPairs<'db, DB>, LookupError> {
+        self.pairs(row, other, false)
+    }
+
+    /// [`Self::shared_columns`] holding a value, never `NULL`.
+    pub(crate) fn valued_shared_columns(
+        &self,
+        row: usize,
+        other: usize,
+    ) -> Result<ColumnPairs<'db, DB>, LookupError> {
+        self.pairs(row, other, true)
+    }
+
+    /// [`Self::shared_columns`], only those holding a value when `valued`.
+    fn pairs(
+        &self,
+        row: usize,
+        other: usize,
+        valued: bool,
+    ) -> Result<ColumnPairs<'db, DB>, LookupError> {
         let database = self.database;
         let mut shared = Vec::new();
         for column in self.rows[row].table.columns(database)? {
-            let Some(cell) = self.find_cell(row, column) else {
+            let Some(cell) = self
+                .find_cell(row, column)
+                .filter(|cell| !valued || self.holds_value(*cell))
+            else {
                 continue;
             };
             for candidate in self.rows[other].table.columns(database)? {
@@ -319,6 +341,47 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             }
         }
         Ok(shared)
+    }
+
+    /// Whether a row of `table` holds, in the first column of each of
+    /// `columns`, the value `row` holds in the second, each named by its
+    /// stored name. A column of `row` no equality names holds a value no
+    /// other row is known to hold.
+    pub(crate) fn holds_row_of(
+        &self,
+        table: &DB::Table,
+        row: usize,
+        columns: &[(&str, &str)],
+    ) -> Result<bool, LookupError> {
+        let mut held = Vec::with_capacity(columns.len());
+        for (_, own) in columns {
+            held.push(self.root_of(row, own)?);
+        }
+        for (candidate, known) in self.rows.iter().enumerate() {
+            if !ptr::eq(known.table, table) || known.same_as.is_some() {
+                continue;
+            }
+            let mut holds = true;
+            for ((name, _), root) in columns.iter().zip(&held) {
+                holds = root.is_some() && self.root_of(candidate, name)? == *root;
+                if !holds {
+                    break;
+                }
+            }
+            if holds {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The root of the cell of the column of `row` stored as `name`, when an
+    /// equality names it.
+    fn root_of(&self, row: usize, name: &str) -> Result<Option<usize>, LookupError> {
+        Ok(self
+            .column(row, name)?
+            .and_then(|column| self.find_cell(row, column))
+            .map(|cell| self.root(cell)))
     }
 
     /// Follows each foreign key that checks `row` and was not followed from

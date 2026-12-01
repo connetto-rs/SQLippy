@@ -1,6 +1,7 @@
 //! Foreign keys that tell a client role whether a row it cannot read exists,
 //! observed through the public constrainer API.
 
+use crate::common::edited;
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
 
@@ -2818,5 +2819,84 @@ fn a_key_within_rows_declared_readable_is_clean_for_a_role_meeting_a_permissive_
             ["parameters.parameters_archive true"],
             "{readable:?} {sql}"
         );
+    }
+}
+
+const REACHED: &str = "CREATE SCHEMA authz;
+     CREATE TABLE organizations (id UUID PRIMARY KEY);
+     CREATE TABLE resources (id UUID PRIMARY KEY,
+       organization_id UUID NOT NULL REFERENCES organizations, UNIQUE (id, organization_id));
+     CREATE TABLE blocked (id UUID PRIMARY KEY REFERENCES organizations);
+     CREATE TABLE allowed (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,
+       FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+     GRANT SELECT ON organizations, blocked, allowed TO app;
+     GRANT SELECT, INSERT ON resources TO app;
+     CREATE FUNCTION authz.blocking_organizations() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.blocked $$;
+     CREATE FUNCTION authz.granted_resources() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT resource_id FROM public.allowed
+       WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;
+     CREATE FUNCTION authz.granted_organizations() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.organizations
+       WHERE id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;
+     CREATE FUNCTION authz.resources_with() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;
+     CREATE FUNCTION authz.organizations_reaching() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT organization_id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.resources_with()) $$;
+     ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY organizations_select ON organizations FOR SELECT TO app
+       USING (id IN (SELECT * FROM authz.organizations_reaching()));
+     CREATE POLICY organizations_blocked ON organizations AS RESTRICTIVE FOR SELECT TO app
+       USING (id NOT IN (SELECT * FROM authz.blocking_organizations()));
+     ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY resources_select ON resources FOR SELECT TO app USING (true);
+     CREATE POLICY resources_insert ON resources FOR INSERT TO app
+       WITH CHECK (organization_id IN (SELECT * FROM authz.organizations_reaching()));";
+
+/// Whether the organization key of resources is reported on [`REACHED`]
+/// after `edits`, as [`edited`] applies them.
+fn reports_reached_key(edits: &[(&str, &str)]) -> bool {
+    objects(&edited(REACHED, edits))
+        .contains(&"resources.resources_organization_id_fkey".to_owned())
+}
+
+#[test]
+fn a_restrictive_read_every_source_of_a_helper_excludes_is_clean_on_the_referenced_row() {
+    for edits in [
+        &[][..],
+        &[(
+            "\n         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+            " $$;",
+        )],
+    ] {
+        assert!(!reports_reached_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_source_of_a_helper_leaves_open_is_reported_on_the_referenced_row() {
+    for edits in [
+        &[(
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "$$;",
+        )][..],
+        &[(
+            "WHERE id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "$$;",
+        )],
+        &[(
+            "FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));",
+            "FOREIGN KEY (resource_id) REFERENCES resources (id));",
+        )],
+    ] {
+        assert!(reports_reached_key(edits), "{edits:?}");
     }
 }

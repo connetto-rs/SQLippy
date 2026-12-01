@@ -462,7 +462,7 @@ fn call_field(field: &Expr) -> Option<(&Expr, &Ident)> {
 /// for it, or `None` when the schema cannot resolve the body's relations,
 /// settle whether a name references a parameter or a column, or a
 /// placeholder names no parameter.
-fn bound_body<DB: DatabaseLike>(
+pub(crate) fn bound_body<DB: DatabaseLike>(
     database: &DB,
     function: &DB::Function,
     body: Query,
@@ -521,23 +521,33 @@ fn bound_body<DB: DatabaseLike>(
 }
 
 /// The arms whose every row the query `query` returns: the arms seeding the
-/// walk [`recursive_seeds`] reads, or the arms the body of a query declaring
+/// walk [`recursive_walk`] reads, or the arms the body of a query declaring
 /// no `WITH` and limiting nothing joins by `UNION`, or that body alone.
 fn yielding_arms(query: &Query) -> Option<Vec<&SetExpr>> {
-    if let Some(seeds) = recursive_seeds(query) {
-        return Some(seeds);
+    if let Some(walk) = recursive_walk(query) {
+        return Some(walk.seeds);
     }
     let mut arms = Vec::new();
     (query.with.is_none() && limits_nothing(query) && union_arms(&query.body, &mut arms))
         .then_some(arms)
 }
 
-/// The arms seeding the walk `query` runs, when it is `WITH RECURSIVE walk
-/// AS (<seed arms> UNION <step arms>)` reselecting every column of the walk
-/// in order, without filtering or limiting it. PostgreSQL returns every row
-/// of the arms left of the last top-level `UNION`, and the arms right of it
-/// only add rows.
-fn recursive_seeds(query: &Query) -> Option<Vec<&SetExpr>> {
+/// A walk a recursive `WITH` item runs, with the arms seeding it and the arm
+/// stepping from its rows.
+pub(crate) struct RecursiveWalk<'q> {
+    /// The name of the item and the columns it declares.
+    pub(crate) alias: &'q TableAlias,
+    /// The arms left of the last top-level `UNION` of the item.
+    pub(crate) seeds: Vec<&'q SetExpr>,
+    /// The arm right of it.
+    pub(crate) step: &'q SetExpr,
+}
+
+/// The walk `query` runs, when it is `WITH RECURSIVE walk AS (<seed arms>
+/// UNION <step>)` reselecting every column of the walk in order, without
+/// filtering or limiting it. PostgreSQL returns every row of the seed arms,
+/// and the step only adds rows.
+pub(crate) fn recursive_walk(query: &Query) -> Option<RecursiveWalk<'_>> {
     let with = query.with.as_ref().filter(|with| with.recursive)?;
     let SetExpr::Select(outer) = query.body.as_ref() else {
         return None;
@@ -558,13 +568,17 @@ fn recursive_seeds(query: &Query) -> Option<Vec<&SetExpr>> {
         op: SetOperator::Union,
         set_quantifier,
         left,
-        ..
+        right,
     } = walk.query.body.as_ref()
     else {
         return None;
     };
     let mut seeds = Vec::new();
-    (positional(*set_quantifier) && union_arms(left, &mut seeds)).then_some(seeds)
+    (positional(*set_quantifier) && union_arms(left, &mut seeds)).then_some(RecursiveWalk {
+        alias: &walk.alias,
+        seeds,
+        step: right,
+    })
 }
 
 /// Collects into `arms` the arms of `body` that `UNION` joins, or returns
