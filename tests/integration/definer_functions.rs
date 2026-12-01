@@ -7175,13 +7175,27 @@ fn a_with_item_yielding_another_set_or_rows_confines_nothing() {
              WHERE resource.id IN (SELECT * FROM granted LIMIT 1 OFFSET 0)
                OR resource.id IN (SELECT * FROM (WITH granted AS (SELECT authz.listed())
                  SELECT * FROM granted) listed)",
+                &format!(
+                    "WITH listed AS (SELECT authz.listed()), granted AS (SELECT * FROM listed)
+                 {tested}"
+                ),
+                "WITH granted (id) AS (SELECT authz.allowed(min_role)),
+               listed (id) AS (SELECT authz.listed())
+             SELECT resource.id FROM public.resources resource
+             WHERE resource.id IN (SELECT * FROM granted NATURAL FULL JOIN listed)",
+                "WITH granted AS (SELECT authz.listed()) SELECT resource.id
+             FROM public.resources resource
+             WHERE resource.id IN (SELECT DISTINCT * FROM granted)",
             ]
         ),
         [
             "visible_0(authz.role)",
             "visible_1(authz.role)",
             "visible_2(authz.role)",
-            "visible_3(authz.role)"
+            "visible_3(authz.role)",
+            "visible_4(authz.role)",
+            "visible_5(authz.role)",
+            "visible_6(authz.role)"
         ]
     );
 }

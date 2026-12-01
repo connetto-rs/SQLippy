@@ -989,9 +989,8 @@ impl<'r, 'q> Resolver<'r, 'q> {
             return None;
         }
         let body = (self.item)(every_row_of(query)?)?;
-        let rename = |reference: &Expr| match (self.rename)(reference)? {
-            Term::Parameter(ordinal) => Some(Term::Parameter(ordinal)),
-            Term::Column(_) => None,
+        let rename = |reference: &Expr| {
+            (self.rename)(reference).filter(|term| matches!(term, Term::Parameter(_)))
         };
         let mut resolver = Resolver::new(&rename, self.relation, &|_| None, self.inline, depth - 1);
         resolver.stored_only = true;

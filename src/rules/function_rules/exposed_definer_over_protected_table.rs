@@ -3417,10 +3417,10 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// walked statement, reads where it stands, outside the item's own body,
     /// among the items of `owners`.
     fn item_body<'o>(&self, name: &ObjectName, owners: &[&'o Query]) -> Option<&'o Query> {
-        let binding = self.item_bindings.get(&ptr::from_ref(name))?;
-        if binding.in_own_body {
-            return None;
-        }
+        let binding = self
+            .item_bindings
+            .get(&ptr::from_ref(name))
+            .filter(|binding| !binding.in_own_body)?;
         let owner = owners
             .iter()
             .find(|owner| ptr::eq(**owner, binding.owner))?;
