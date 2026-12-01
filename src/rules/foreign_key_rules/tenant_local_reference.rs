@@ -193,42 +193,35 @@ fn root_bindings<'db, DB: DatabaseLike>(
 fn share_root_row<'db, DB: DatabaseLike>(
     database: &'db DB,
     foreign_key: &'db DB::ForeignKey,
-    host_tenant: &[&'db DB::Column],
-    parent_tenant: &[&'db DB::Column],
+    (host, host_tenant): (&'db DB::Table, &[&'db DB::Column]),
+    (parent, parent_tenant): (&'db DB::Table, &[&'db DB::Column]),
 ) -> Result<bool, LookupError> {
     if host_tenant.len() != parent_tenant.len() {
         return Ok(false);
     }
     let pairs = key_pairs(database, foreign_key)?;
     let (hosts, parents): (Vec<&DB::Column>, Vec<&DB::Column>) = pairs.iter().copied().unzip();
-    let parent_bindings = root_bindings(
-        database,
-        foreign_key.referenced_table(database)?,
-        parent_tenant,
-        &parents,
-    )?;
-    let host_bindings = root_bindings(
-        database,
-        foreign_key.host_table(database),
-        host_tenant,
-        &hosts,
-    )?;
-    for (root, host_tenant_roots, host_pairs) in host_bindings {
+    let parent_bindings = root_bindings(database, parent, parent_tenant, &parents)?;
+    for (root, host_tenant_roots, host_pairs) in root_bindings(database, host, host_tenant, &hosts)?
+    {
         for (parent_root, parent_tenant_roots, parent_pairs) in &parent_bindings {
             if *parent_root != root
-                || !host_tenant_roots
-                    .iter()
-                    .zip(parent_tenant_roots)
-                    .all(|(host, parent)| host.iter().any(|column| parent.contains(column)))
+                || !host_tenant_roots.iter().zip(parent_tenant_roots).all(
+                    |(host_roots, parent_roots)| {
+                        host_roots
+                            .iter()
+                            .any(|column| parent_roots.contains(column))
+                    },
+                )
             {
                 continue;
             }
             let shared: Vec<&DB::Column> = pairs
                 .iter()
-                .flat_map(|&(host, parent)| {
-                    bound_to::<DB>(&host_pairs, host)
+                .flat_map(|&(host_column, parent_column)| {
+                    bound_to::<DB>(&host_pairs, host_column)
                         .into_iter()
-                        .filter(move |&column| parent_pairs.contains(&(parent, column)))
+                        .filter(move |&column| parent_pairs.contains(&(parent_column, column)))
                 })
                 .collect();
             if !shared.is_empty()
@@ -309,7 +302,12 @@ impl<DB: DatabaseLike> ForeignKeyRule for TenantLocalReference<DB> {
                 return Ok(());
             }
         }
-        if share_root_row(database, foreign_key, &host_tenant, &parent_tenant)? {
+        if share_root_row(
+            database,
+            foreign_key,
+            (host, &host_tenant),
+            (parent, &parent_tenant),
+        )? {
             return Ok(());
         }
         let (host_name, parent_name) = (host.table_name(), parent.table_name());
