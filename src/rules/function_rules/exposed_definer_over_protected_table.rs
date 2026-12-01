@@ -54,8 +54,8 @@ use crate::{
             stored_name,
         },
         cte_support::{
-            WithScopes, join_constraint, modifies_data, same_name, stored_column, stored_relation,
-            stored_table,
+            ItemBinding, WithScopes, item_reads, join_constraint, modifies_data, same_name,
+            stored_column, stored_relation, stored_table,
         },
         grant_support::{function_callers, granted_callers, schema_of},
         helper_set_support::HelperSets,
@@ -1089,6 +1089,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             context: &context,
             path,
             items: WithScopes::default(),
+            item_bindings: item_reads(query),
             lineage: &lineage,
             written,
             inserted,
@@ -2622,6 +2623,9 @@ struct Reads<'c, 'q, 'a, DB: DatabaseLike> {
     context: &'c ExpressionContext<'q, 'a, DB>,
     path: Option<&'c [(Cow<'c, str>, bool)]>,
     items: WithScopes,
+    /// The `WITH` item each relation name of the statement reads, by the
+    /// address of the name.
+    item_bindings: HashMap<*const ObjectName, ItemBinding>,
     lineage: &'c Lineage,
     /// The relation the body writes and how, read as a `SELECT` of the rows
     /// it writes, which each caller has to be allowed to write alike.
@@ -3041,6 +3045,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 value,
                 &rename,
                 |name| self.subquery_relation(name),
+                |_| None,
                 |call| helper_value(self.body.confinement, call),
             ) else {
                 return Ok(None);
@@ -3098,6 +3103,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             from: &select.from,
             rejected,
             merges,
+            owners: owners.to_vec(),
         })
     }
 
@@ -3162,10 +3168,11 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 conjunct,
                 |reference| term(&resolver, reference, relation, &equalities),
                 |name| self.subquery_relation(name),
+                |name| self.item_body(name, &filters.owners),
                 |call| helper_value(self.body.confinement, call),
             );
             match stated {
-                Some(stated) if self.reads_alike(conjunct)? => {
+                Some(stated) if self.reads_alike(conjunct)? || self.reads_alike(&stated)? => {
                     conditions.push(stated);
                 }
                 Some(stated) => {
@@ -3272,6 +3279,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                         _ => None,
                     },
                     |name| self.subquery_relation(name),
+                    |_| None,
                     |call| helper_value(self.body.confinement, call),
                 )
             })
@@ -3403,6 +3411,20 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             return None;
         }
         stored_relation_named(self.body.confinement.database, name, self.path)
+    }
+
+    /// The body of the `WITH` item the relation name `name`, a node of the
+    /// walked statement, reads where it stands, outside the item's own body,
+    /// among the items of `owners`.
+    fn item_body<'o>(&self, name: &ObjectName, owners: &[&'o Query]) -> Option<&'o Query> {
+        let binding = self.item_bindings.get(&ptr::from_ref(name))?;
+        if binding.in_own_body {
+            return None;
+        }
+        let owner = owners
+            .iter()
+            .find(|owner| ptr::eq(**owner, binding.owner))?;
+        Some(owner.with.as_ref()?.cte_tables[binding.item].query.as_ref())
     }
 
     /// The stored table `relation` reads every row of under its own column
@@ -3902,6 +3924,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                         &condition,
                         rename,
                         |name| self.subquery_relation(name),
+                        |_| None,
                         |call| helper_value(self.body.confinement, call),
                     )
                 })
@@ -4372,6 +4395,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 conjunct,
                 |reference| term(&stated.resolver, reference, relation, &stated.equalities),
                 |name| self.subquery_relation(name),
+                |_| None,
                 |call| helper_value(self.body.confinement, call),
             ) else {
                 return Ok(None);
@@ -5581,6 +5605,8 @@ struct Filters<'e> {
     rejected: Vec<Vec<bool>>,
     /// The columns the `USING` joins of the `SELECT` merge.
     merges: Vec<Merge>,
+    /// The queries around the `SELECT` whose `WITH` holds items in reach.
+    owners: Vec<&'e Query>,
 }
 
 impl Filters<'_> {
@@ -6766,6 +6792,7 @@ fn carried_conditions<DB: DatabaseLike>(
                         .find(|(from, _)| *from == name)
                         .map(|(_, to)| Term::Column((*to).to_owned()))
                 },
+                |_| None,
                 |_| None,
                 |_| None,
             )

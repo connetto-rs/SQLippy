@@ -13,7 +13,7 @@ use sqlparser::ast::{
     AccessExpr, BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, JoinConstraint,
     JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr,
-    TableAlias, TableFactor, UnaryOperator, Value, Visit, Visitor, VisitorMut,
+    TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
     WildcardAdditionalOptions,
 };
 
@@ -220,6 +220,7 @@ pub(crate) fn stated<C: Columns>(columns: &C, condition: &Expr) -> Option<Expr> 
                 .map(Term::Column)
         },
         |name| columns.relation(name),
+        |_| None,
         |call| columns.inlined(call),
     )
     .map(|renamed| untyped_labels(renamed, columns))
@@ -254,6 +255,7 @@ pub(crate) fn clause_implies<C: Columns>(
             clause,
             |column| stored_name(column).map(|name| Term::Column(name.into_owned())),
             |name| columns.relation(name),
+            |_| None,
             |_| None,
         )
         .map(|written| untyped_labels(written, columns))
@@ -346,6 +348,7 @@ fn row_conditions<C: Columns>(columns: &C, clause: &Expr, context: &[&Expr]) -> 
                 conjunct,
                 |column| stored_name(column).map(|name| Term::Column(name.into_owned())),
                 |name| columns.relation(name),
+                |_| None,
                 |_| None,
             )
         })
@@ -755,40 +758,62 @@ pub(crate) struct StoredRelation {
 /// alias `"depth.position"`, names their columns through that alias and the
 /// columns of the tested row through `"0"`, so that two spellings of one
 /// subquery rename alike and renaming the result again yields it unchanged.
-/// `rename` is called on the references resolving to no relation of a
-/// subquery. `None` when `rename` resolves a reference to nothing, a
+/// A subquery yielding every row of a `WITH` item, whose body `item`
+/// resolves its name to, is written as that body, renamed alike, when no
+/// query around it inside `expression` declares a `WITH` of its own and the
+/// body reads no column from outside itself and only stored tables `relation`
+/// resolves or calls, which name the same relations where the subquery
+/// stands. `rename` is called on the references resolving to no relation
+/// of a subquery. `None` when `rename` resolves a reference to nothing, a
 /// reference is ambiguous, or a reference other than a parameter is read
 /// inside a subquery that reads anything but stored tables or may name its
 /// output where a column is expected.
-pub(crate) fn renamed(
+pub(crate) fn renamed<'q>(
     expression: &Expr,
     rename: impl Fn(&Expr) -> Option<Term>,
     relation: impl Fn(&ObjectName) -> Option<StoredRelation>,
+    item: impl Fn(&ObjectName) -> Option<&'q Query>,
     inline: impl Fn(&Function) -> Option<Expr>,
 ) -> Option<Expr> {
-    let mut resolver = Resolver {
-        rename,
-        relation,
-        inline,
-        scopes: Vec::new(),
-        inlining: None,
-        resolved: Vec::new(),
-        relations: Vec::new(),
-        inlined: Vec::new(),
-    };
-    if walk(expression, &mut resolver).is_break() {
+    Resolver::new(&rename, &relation, &item, &inline, 0).renamed(expression)
+}
+
+/// The relation `query` yields every row of, unchanged and in no order,
+/// written `SELECT * FROM name`.
+fn every_row_of(query: &Query) -> Option<&ObjectName> {
+    let select = unfiltered(query)?;
+    if query.order_by.is_some()
+        || select.distinct.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(grouped, _) if grouped.is_empty())
+        || !select.lateral_views.is_empty()
+    {
         return None;
     }
-    let mut renamed = expression.clone();
-    let ControlFlow::Continue(()) = walk_mut(
-        &mut renamed,
-        &mut Renamer {
-            resolved: resolver.resolved.into_iter(),
-            relations: resolver.relations.into_iter(),
-            inlined: resolver.inlined.into_iter(),
-        },
-    );
-    Some(renamed)
+    let ([SelectItem::Wildcard(options)], [from]) =
+        (select.projection.as_slice(), select.from.as_slice())
+    else {
+        return None;
+    };
+    if *options != WildcardAdditionalOptions::default() || !from.joins.is_empty() {
+        return None;
+    }
+    match &from.relation {
+        TableFactor::Table {
+            name,
+            args: None,
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            index_directives,
+            ..
+        } if with_hints.is_empty() && partitions.is_empty() && index_directives.is_empty() => {
+            Some(name)
+        }
+        _ => None,
+    }
 }
 
 /// A query around a node of a renamed condition.
@@ -801,6 +826,9 @@ struct Scope {
     /// Whether the query is a scalar subquery reading nothing, which renames
     /// to the value it projects.
     inlined: bool,
+    /// Whether the query declares a `WITH`, whose items may shadow the
+    /// names a `WITH` item around the condition reads.
+    declares_with: bool,
 }
 
 /// A stored table a subquery reads.
@@ -881,12 +909,19 @@ fn bound(
     Some(bound)
 }
 
-/// Resolves each reference, relation and call of a subquery, in the order
-/// [`Renamer`] meets them.
-struct Resolver<F, R, I> {
-    rename: F,
-    relation: R,
-    inline: I,
+/// Resolves each reference, relation, call and `WITH` item of a subquery,
+/// in the order [`Renamer`] meets them.
+struct Resolver<'r, 'q> {
+    rename: &'r dyn Fn(&Expr) -> Option<Term>,
+    relation: &'r dyn Fn(&ObjectName) -> Option<StoredRelation>,
+    item: &'r dyn Fn(&ObjectName) -> Option<&'q Query>,
+    inline: &'r dyn Fn(&Function) -> Option<Expr>,
+    /// How many queries stand around the renamed node outside it.
+    outer: usize,
+    /// Whether every relation the node reads has to be a stored table
+    /// `relation` resolves or a call, as in the body of a `WITH` item
+    /// renamed where a subquery reads it.
+    stored_only: bool,
     /// The queries around the walked node, innermost last.
     scopes: Vec<Scope>,
     /// The scalar subquery about to be walked, when it reads nothing and
@@ -898,11 +933,71 @@ struct Resolver<F, R, I> {
     relations: Vec<Option<(ObjectName, Ident)>>,
     /// The value each call returns, `None` for one left as written.
     inlined: Vec<Option<Expr>>,
+    /// The renamed body of the `WITH` item each query yields every row of,
+    /// `None` for one left as written.
+    substituted: Vec<Option<Query>>,
 }
 
-impl<F: Fn(&Expr) -> Option<Term>, R: Fn(&ObjectName) -> Option<StoredRelation>, I>
-    Resolver<F, R, I>
-{
+impl<'r, 'q> Resolver<'r, 'q> {
+    fn new(
+        rename: &'r dyn Fn(&Expr) -> Option<Term>,
+        relation: &'r dyn Fn(&ObjectName) -> Option<StoredRelation>,
+        item: &'r dyn Fn(&ObjectName) -> Option<&'q Query>,
+        inline: &'r dyn Fn(&Function) -> Option<Expr>,
+        outer: usize,
+    ) -> Self {
+        Self {
+            rename,
+            relation,
+            item,
+            inline,
+            outer,
+            stored_only: false,
+            scopes: Vec::new(),
+            inlining: None,
+            resolved: Vec::new(),
+            relations: Vec::new(),
+            inlined: Vec::new(),
+            substituted: Vec::new(),
+        }
+    }
+
+    /// `node` renamed, or `None` when a reference does not resolve.
+    fn renamed<N: Visit + VisitMut + Clone>(mut self, node: &N) -> Option<N> {
+        if walk(node, &mut self).is_break() {
+            return None;
+        }
+        let mut renamed = node.clone();
+        let ControlFlow::Continue(()) = walk_mut(
+            &mut renamed,
+            &mut Renamer {
+                resolved: self.resolved.into_iter(),
+                relations: self.relations.into_iter(),
+                inlined: self.inlined.into_iter(),
+                substituted: self.substituted.into_iter(),
+                pending: Vec::new(),
+            },
+        );
+        Some(renamed)
+    }
+
+    /// The body of the `WITH` item `query` yields every row of, renamed as
+    /// it reads standing `depth` queries deep, when no query around `query`
+    /// inside the renamed node declares a `WITH` of its own.
+    fn substituted(&self, query: &Query, depth: usize) -> Option<Query> {
+        if self.stored_only || self.scopes.iter().any(|scope| scope.declares_with) {
+            return None;
+        }
+        let body = (self.item)(every_row_of(query)?)?;
+        let rename = |reference: &Expr| match (self.rename)(reference)? {
+            Term::Parameter(ordinal) => Some(Term::Parameter(ordinal)),
+            Term::Column(_) => None,
+        };
+        let mut resolver = Resolver::new(&rename, self.relation, &|_| None, self.inline, depth - 1);
+        resolver.stored_only = true;
+        resolver.renamed(body)
+    }
+
     /// `reference`, written as `parts`, as the renamed condition writes it,
     /// resolved first against the tables of the innermost query and last
     /// against the tested row.
@@ -946,7 +1041,7 @@ impl<F: Fn(&Expr) -> Option<Term>, R: Fn(&ObjectName) -> Option<StoredRelation>,
     /// How many queries around the walked node remain once the scalar
     /// subqueries are inlined.
     fn depth(&self) -> usize {
-        self.scopes.iter().filter(|scope| !scope.inlined).count()
+        self.outer + self.scopes.iter().filter(|scope| !scope.inlined).count()
     }
 
     /// `reference`, resolving to no relation of a subquery, as `rename`
@@ -965,12 +1060,7 @@ impl<F: Fn(&Expr) -> Option<Term>, R: Fn(&ObjectName) -> Option<StoredRelation>,
     }
 }
 
-impl<
-    F: Fn(&Expr) -> Option<Term>,
-    R: Fn(&ObjectName) -> Option<StoredRelation>,
-    I: Fn(&Function) -> Option<Expr>,
-> Visitor for Resolver<F, R, I>
-{
+impl Visitor for Resolver<'_, '_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
@@ -987,11 +1077,14 @@ impl<
             .inlining
             .is_some_and(|inlining| ptr::eq(inlining, query));
         let depth = self.depth() + usize::from(!inlined);
-        let bound = bound(query, depth, &self.relation);
+        let substituted = self.substituted(query, depth);
+        self.substituted.push(substituted);
+        let bound = bound(query, depth, self.relation);
         self.scopes.push(Scope {
             bound,
             met: 0,
             inlined,
+            declares_with: query.with.is_some(),
         });
         ControlFlow::Continue(())
     }
@@ -1001,7 +1094,15 @@ impl<
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if self.stored_only
+            && let TableFactor::Table {
+                name, args: None, ..
+            } = factor
+            && (self.relation)(name).is_none()
+        {
+            return ControlFlow::Break(());
+        }
         let renamed = self.scopes.last_mut().and_then(|scope| {
             let bound = scope.bound.as_ref()?.get(scope.met)?;
             scope.met += 1;
@@ -1029,21 +1130,39 @@ impl<
     }
 }
 
-/// Writes the resolved references, relations and calls and inlines the
-/// scalar subqueries.
-struct Renamer<E, T, C> {
+/// Writes the resolved references, relations, calls and `WITH` item bodies
+/// and inlines the scalar subqueries.
+struct Renamer<E, T, C, S> {
     resolved: E,
     relations: T,
     inlined: C,
+    substituted: S,
+    /// The item body each query around the walked node is written as, met
+    /// in the order [`Resolver`] met them and written once the walk leaves
+    /// the query, innermost last.
+    pending: Vec<Option<Query>>,
 }
 
 impl<
     E: Iterator<Item = Expr>,
     T: Iterator<Item = Option<(ObjectName, Ident)>>,
     C: Iterator<Item = Option<Expr>>,
-> VisitorMut for Renamer<E, T, C>
+    S: Iterator<Item = Option<Query>>,
+> VisitorMut for Renamer<E, T, C, S>
 {
     type Break = Infallible;
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Infallible> {
+        self.pending.push(self.substituted.next().flatten());
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Infallible> {
+        if let Some(Some(body)) = self.pending.pop() {
+            *query = body;
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
         if let Some(Some((stored, renamed))) = self.relations.next()
