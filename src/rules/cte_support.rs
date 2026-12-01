@@ -2,7 +2,10 @@
 //! reads, and the terms of a recursive item, shared by the rules on common
 //! table expressions.
 
-use std::{borrow::Cow, iter, marker::PhantomData, ops::ControlFlow, ptr};
+use std::{
+    borrow::Cow, collections::HashMap, convert::Infallible, iter, marker::PhantomData,
+    ops::ControlFlow, ptr,
+};
 
 use sql_traits::{
     errors::LookupError,
@@ -128,6 +131,48 @@ impl WithScopes {
                 })
         })
     }
+}
+
+/// The `WITH` item each relation name of `query` reads, by the address of
+/// the name, each resolved where it stands.
+pub(crate) fn item_reads(query: &Query) -> HashMap<*const ObjectName, ItemBinding> {
+    /// The visitor behind [`item_reads`].
+    struct ItemReads {
+        items: WithScopes,
+        found: HashMap<*const ObjectName, ItemBinding>,
+    }
+
+    impl Visitor for ItemReads {
+        type Break = Infallible;
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Infallible> {
+            self.items.enter(query);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Infallible> {
+            self.items.leave(query);
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Infallible> {
+            if let TableFactor::Table {
+                name, args: None, ..
+            } = factor
+                && let Some(binding) = self.items.binding(name)
+            {
+                self.found.insert(ptr::from_ref(name), binding);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut reads = ItemReads {
+        items: WithScopes::default(),
+        found: HashMap::new(),
+    };
+    let ControlFlow::Continue(()) = walk(query, &mut reads);
+    reads.found
 }
 
 /// Whether two written identifiers name the same object.

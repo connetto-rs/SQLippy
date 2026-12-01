@@ -7082,6 +7082,127 @@ fn a_parameter_confines_nothing_unless_it_is_an_enum_no_column_shadows() {
     );
 }
 
+const ALLOWED: &str = "
+    CREATE ROLE app NOLOGIN;
+    CREATE ROLE owner NOLOGIN BYPASSRLS;
+    CREATE SCHEMA authz;
+    CREATE TYPE authz.role AS ENUM ('reader', 'writer', 'admin');
+    CREATE TABLE resources (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, role authz.role NOT NULL);
+    CREATE TABLE listed_ids (id TEXT);
+    CREATE FUNCTION authz.allowed(min_role authz.role) RETURNS SETOF TEXT
+      LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT resource.id FROM public.resources resource
+        WHERE resource.user_id = current_setting('app.user_id', true) AND resource.role >= min_role $$;
+    CREATE FUNCTION authz.listed() RETURNS SETOF TEXT
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT listed.id FROM public.listed_ids listed $$;
+    ALTER FUNCTION authz.allowed(authz.role) OWNER TO owner;
+    ALTER FUNCTION authz.listed() OWNER TO owner;
+    REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION authz.allowed(authz.role), authz.listed() TO app;
+    GRANT USAGE ON SCHEMA authz TO app;
+    GRANT SELECT ON resources TO app, owner;
+    ALTER TABLE resources ENABLE ROW LEVEL SECURITY;";
+
+/// Functions reported over [`ALLOWED`], the read policy of `resources`
+/// admitting rows under `admitted`, and a definer `visible` per body of
+/// `bodies`, each executable by `app` alone and named after its position.
+fn reported_over_allowed(admitted: &str, bodies: &[&str]) -> Vec<String> {
+    use std::fmt::Write;
+    let mut sql = format!(
+        "{ALLOWED}
+         CREATE POLICY resources_select ON resources FOR SELECT TO app USING ({admitted});"
+    );
+    for (position, body) in bodies.iter().enumerate() {
+        write!(
+            sql,
+            "CREATE FUNCTION authz.visible_{position}(min_role authz.role) RETURNS SETOF TEXT
+               LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ {body} $$;
+             ALTER FUNCTION authz.visible_{position}(authz.role) OWNER TO owner;
+             REVOKE EXECUTE ON FUNCTION authz.visible_{position}(authz.role) FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION authz.visible_{position}(authz.role) TO app;"
+        )
+        .expect("a `String` takes every write");
+    }
+    exposed(Deployment::default().with_app_role("app"), &sql)
+}
+
+const GRANTED_ROWS: &str = "id IN (SELECT authz.allowed('reader'))";
+
+#[test]
+fn a_set_tested_through_a_with_item_reads_as_the_items_set() {
+    let tested = "SELECT resource.id FROM public.resources resource
+                  WHERE resource.id IN (SELECT * FROM granted)";
+    assert_eq!(
+        reported_over_allowed(
+            GRANTED_ROWS,
+            &[
+                &format!("WITH granted AS MATERIALIZED (SELECT authz.allowed(min_role)) {tested}"),
+                &format!("WITH granted AS (SELECT authz.allowed(min_role)) {tested}"),
+                &format!("WITH granted AS (SELECT authz.allowed('reader')) {tested}"),
+                &format!("WITH granted AS (SELECT * FROM authz.allowed(min_role)) {tested}"),
+                &format!("WITH granted (id) AS (SELECT authz.allowed(min_role)) {tested}"),
+                &format!(
+                    "WITH granted AS (SELECT authz.allowed(min_role)), unused AS (SELECT 1)
+                 SELECT tested.id FROM ({tested}) tested"
+                ),
+            ]
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_with_item_yielding_another_set_or_rows_confines_nothing() {
+    let tested = "SELECT resource.id FROM public.resources resource
+                  WHERE resource.id IN (SELECT * FROM granted)";
+    assert_eq!(
+        reported_over_allowed(
+            GRANTED_ROWS,
+            &[
+                &format!("WITH granted AS (SELECT authz.listed()) {tested}"),
+                &format!(
+                    "WITH granted AS (SELECT authz.allowed(min_role)
+                   UNION SELECT authz.listed()) {tested}"
+                ),
+                "WITH granted AS (SELECT authz.allowed(min_role)) SELECT resource.id
+             FROM public.resources resource
+             WHERE resource.id IN (WITH granted AS (SELECT authz.listed())
+               SELECT * FROM granted)",
+                "WITH granted AS (SELECT authz.allowed(min_role)) SELECT resource.id
+             FROM public.resources resource
+             WHERE resource.id IN (SELECT * FROM granted LIMIT 1 OFFSET 0)
+               OR resource.id IN (SELECT * FROM (WITH granted AS (SELECT authz.listed())
+                 SELECT * FROM granted) listed)",
+            ]
+        ),
+        [
+            "visible_0(authz.role)",
+            "visible_1(authz.role)",
+            "visible_2(authz.role)",
+            "visible_3(authz.role)"
+        ]
+    );
+}
+
+#[test]
+fn a_row_read_through_a_with_items_set_meets_the_conditions_it_was_drawn_under() {
+    assert_eq!(
+        reported_over_allowed(
+            "user_id = current_setting('app.user_id', true)",
+            &[
+                "SELECT resource.id FROM public.resources resource
+                 WHERE resource.id IN (SELECT * FROM authz.allowed(min_role))",
+                "WITH granted AS MATERIALIZED (SELECT * FROM authz.allowed(min_role))
+                 SELECT resource.id FROM public.resources resource
+                 WHERE resource.id IN (SELECT * FROM granted)",
+            ]
+        ),
+        Vec::<String>::new()
+    );
+}
+
 const OWNED: &str = "
     CREATE ROLE app NOLOGIN;
     CREATE SCHEMA authz;

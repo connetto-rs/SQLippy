@@ -515,7 +515,7 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
                 None
             }
         };
-        let written = renamed(condition, rename, |_| None, |_| None);
+        let written = renamed(condition, rename, |_| None, |_| None, |_| None);
         failure
             .into_inner()
             .map_or(Ok(written.map(|written| (factor, written))), Err)
