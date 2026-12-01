@@ -1,6 +1,9 @@
 //! Unique keys that tell a client role whether a row it cannot read exists,
 //! observed through the public constrainer API.
 
+use std::fmt::Write;
+
+use crate::common::edited;
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
 
@@ -815,6 +818,15 @@ fn a_key_another_trigger_form_consumes_is_clean() {
             vec![(
                 "FOR EACH ROW EXECUTE",
                 "REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE".to_owned(),
+            )],
+        ]
+        .concat(),
+        [
+            removing("DELETE FROM invitations WHERE id = NEW.invitation_id"),
+            vec![(
+                "SELECT id FROM invitations WHERE email = current_setting('app.email') AND NOT accepted",
+                "SELECT id FROM invitations WHERE email = current_setting('app.email') OR id IN (SELECT 1)"
+                    .to_owned(),
             )],
         ]
         .concat(),
@@ -1901,4 +1913,1189 @@ fn a_key_within_rows_declared_readable_is_clean() {
         objects_under(deployment(Some("kind = 'ownable'")), schema),
         ["resources.resources_pkey"]
     );
+}
+
+const TAGS: &str = "CREATE SCHEMA authz;
+     CREATE TABLE organizations (id UUID PRIMARY KEY);
+     CREATE TABLE resources (id UUID PRIMARY KEY,
+       organization_id UUID NOT NULL REFERENCES organizations, UNIQUE (id, organization_id));
+     CREATE TABLE blocked (id UUID PRIMARY KEY REFERENCES organizations);
+     CREATE TABLE allowed (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,
+       FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+     CREATE TABLE tags (resource_id UUID CONSTRAINT tags_pkey PRIMARY KEY,
+       organization_id UUID NOT NULL,
+       FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+     GRANT SELECT ON organizations, resources, blocked, allowed TO app;
+     GRANT SELECT, INSERT ON tags TO app;
+     CREATE FUNCTION authz.blocking_organizations() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.blocked $$;
+     CREATE FUNCTION authz.granted_organizations() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.organizations
+       WHERE id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;
+     CREATE FUNCTION authz.granted_resources() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT resource_id FROM public.allowed
+       WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;
+     CREATE FUNCTION authz.resources_with() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;
+     ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY tags_select ON tags FOR SELECT TO app
+       USING (resource_id IN (SELECT * FROM authz.resources_with()));
+     CREATE POLICY tags_insert ON tags FOR INSERT TO app
+       WITH CHECK (resource_id IN (SELECT * FROM authz.resources_with()));
+     CREATE POLICY tags_blocked ON tags AS RESTRICTIVE FOR ALL TO app
+       USING (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()))
+       WITH CHECK (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()));";
+
+/// Whether `tags_pkey` is reported on [`TAGS`] after `edits`, as [`edited`]
+/// applies them.
+fn reports_tags_key(edits: &[(&str, &str)]) -> bool {
+    reports_tags_key_on(&edited(TAGS, edits))
+}
+
+#[test]
+fn a_restrictive_read_every_source_of_a_helper_excludes_is_clean() {
+    for edits in [
+        &[][..],
+        &[(
+            "\n         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+            " $$;",
+        )],
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())\n         OR",
+            "WHERE id = ANY (ARRAY(SELECT authz.granted_resources())) OR",
+        )],
+        &[
+            (
+                "CREATE TABLE allowed (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,",
+                "CREATE TABLE allowed (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,
+       namespace_id UUID NOT NULL,",
+            ),
+            (
+                "SELECT resource_id FROM public.allowed",
+                "SELECT resource_id FROM public.allowed JOIN public.organizations
+         ON organizations.id = allowed.namespace_id",
+            ),
+        ],
+    ] {
+        assert!(!reports_tags_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_source_of_a_helper_leaves_open_is_reported() {
+    for edits in [
+        &[(
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "$$;",
+        )][..],
+        &[(
+            "WHERE id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "$$;",
+        )],
+        &[(
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "WHERE organization_id NOT IN (SELECT * FROM authz.granted_organizations()) $$;",
+        )],
+        // The grant may name a resource of another organization.
+        &[(
+            "FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));\n     CREATE TABLE tags",
+            "FOREIGN KEY (resource_id) REFERENCES resources (id));\n     CREATE TABLE tags",
+        )],
+        &[
+            (
+                "CREATE TABLE allowed (resource_id UUID PRIMARY KEY",
+                "CREATE TABLE allowed (resource_id UUID PRIMARY KEY, other_id UUID NOT NULL",
+            ),
+            (
+                "SELECT resource_id FROM public.allowed",
+                "SELECT other_id FROM public.allowed",
+            ),
+        ],
+    ] {
+        assert!(reports_tags_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_draws_through_subqueries_excluding_it_is_clean() {
+    for edits in [
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "WHERE id IN (SELECT * FROM authz.granted_resources()
+         UNION (SELECT * FROM authz.granted_resources()))",
+        )][..],
+        // The literal and the blocked organization constrain nothing drawn.
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "WHERE (id, '00000000-0000-0000-0000-000000000000'::uuid) IN (
+         SELECT granted.granted, blocking.blocking
+         FROM authz.granted_resources() granted, authz.blocking_organizations() blocking)",
+        )],
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "WHERE id IN (SELECT granted.granted FROM authz.granted_resources() granted
+         WHERE granted.granted IN (SELECT * FROM authz.granted_resources()))",
+        )],
+    ] {
+        assert!(!reports_tags_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_draws_from_rows_it_cannot_bound_is_reported() {
+    for edits in [
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "WHERE id IN (WITH granted AS (SELECT resource_id FROM public.allowed)
+         SELECT * FROM granted)",
+        )][..],
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "WHERE id IN (SELECT * FROM authz.granted_resources()
+         UNION VALUES (gen_random_uuid()))",
+        )],
+        &[(
+            "WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "WHERE id = ANY (ARRAY(SELECT gen_random_uuid()))",
+        )],
+        &[(
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())
+       UNION VALUES (gen_random_uuid()) $$;",
+        )],
+        &[(
+            "SELECT resource_id FROM public.allowed",
+            "VALUES (gen_random_uuid()) UNION SELECT resource_id FROM public.allowed",
+        )],
+        // The pair's second column reads every resource.
+        &[
+            (
+                "     CREATE FUNCTION authz.resources_with()",
+                "     CREATE FUNCTION authz.pair() RETURNS TABLE (a UUID, b UUID) LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT granted.granted, r.id FROM authz.granted_resources() granted, public.resources r $$;
+     CREATE FUNCTION authz.resources_with()",
+            ),
+            (
+                "WHERE id IN (SELECT * FROM authz.granted_resources())",
+                "WHERE id IN (SELECT p.b FROM authz.pair() p)",
+            ),
+        ],
+        // An arm reading a table states nothing inside a definer.
+        &[(
+            "\n         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+            "\n         OR EXISTS (SELECT 1 FROM public.blocked) $$;",
+        )],
+        // The grant pairs any resource with any organization.
+        &[(
+            "SELECT id FROM public.resources\n       WHERE id IN (SELECT * FROM authz.granted_resources())",
+            "SELECT resources.id FROM public.resources, public.organizations
+       WHERE (resources.id, organizations.id) IN (
+         SELECT allowed.resource_id, allowed.organization_id FROM public.allowed)",
+        )],
+        // The helper draws from itself.
+        &[
+            UNCHECKED_BODIES,
+            (
+                "\n         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+                "\n         OR id = ANY (ARRAY(SELECT authz.resources_with())) $$;",
+            ),
+        ],
+    ] {
+        assert!(reports_tags_key(edits), "{edits:?}");
+    }
+}
+
+/// Whether `tags_pkey` is reported on [`TAGS`] with `granted_resources` also
+/// meeting, joined to its own filter by `joined`, a filter drawing
+/// `resource_id` from `resources_with`, which draws from it in turn.
+fn reports_self_drawn_tags_key(joined: &str) -> Vec<bool> {
+    [
+        "resource_id IN (SELECT * FROM authz.resources_with())",
+        "resource_id = ANY (ARRAY(SELECT authz.resources_with()))",
+    ]
+    .into_iter()
+    .map(|drawn| {
+        reports_tags_key(&[
+            UNCHECKED_BODIES,
+            (
+                "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+                &format!(
+                    "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())
+         {joined} {drawn} $$;"
+                ),
+            ),
+        ])
+    })
+    .collect()
+}
+
+#[test]
+fn a_restrictive_read_a_helper_drawing_from_itself_beside_its_exclusion_is_clean() {
+    assert_eq!(reports_self_drawn_tags_key("AND"), [false, false]);
+}
+
+#[test]
+fn a_restrictive_read_a_helper_drawing_from_itself_instead_of_its_exclusion_is_reported() {
+    assert_eq!(reports_self_drawn_tags_key("OR"), [true, true]);
+}
+
+const WALKED_TAGS: &str = "CREATE SCHEMA authz;
+     CREATE TABLE organizations (id UUID PRIMARY KEY);
+     CREATE TABLE resources (id UUID PRIMARY KEY,
+       organization_id UUID NOT NULL REFERENCES organizations, parent_id UUID,
+       UNIQUE (id, organization_id),
+       FOREIGN KEY (parent_id, organization_id) REFERENCES resources (id, organization_id));
+     CREATE TABLE blocked (id UUID PRIMARY KEY REFERENCES organizations);
+     CREATE TABLE allowed (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,
+       role TEXT NOT NULL,
+       FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+     CREATE TABLE tags (resource_id UUID CONSTRAINT tags_pkey PRIMARY KEY,
+       organization_id UUID NOT NULL,
+       FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+     GRANT SELECT ON organizations, resources, blocked, allowed TO app;
+     GRANT SELECT, INSERT ON tags TO app;
+     CREATE FUNCTION authz.blocking_organizations() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.blocked $$;
+     CREATE FUNCTION authz.granted_resources(min_role TEXT) RETURNS TABLE (id UUID)
+       LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT resource_id FROM public.allowed
+       WHERE role = min_role
+         AND organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;
+     CREATE FUNCTION authz.containers_with(min_role TEXT) RETURNS TABLE (id UUID)
+       LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       WITH RECURSIVE reached (id) AS (
+         SELECT granted.id FROM authz.granted_resources(min_role) granted
+         UNION
+         SELECT child.id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id
+       )
+       SELECT reached.id FROM reached $$;
+     CREATE FUNCTION authz.resources_with() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;
+     ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY tags_select ON tags FOR SELECT TO app
+       USING (resource_id IN (SELECT * FROM authz.resources_with()));
+     CREATE POLICY tags_insert ON tags FOR INSERT TO app
+       WITH CHECK (resource_id IN (SELECT * FROM authz.resources_with()));
+     CREATE POLICY tags_blocked ON tags AS RESTRICTIVE FOR ALL TO app
+       USING (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()))
+       WITH CHECK (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()));";
+
+/// Whether `tags_pkey` is reported on [`WALKED_TAGS`] after `edits`, as
+/// [`edited`] applies them.
+fn reports_walked_tags_key(edits: &[(&str, &str)]) -> bool {
+    reports_tags_key_on(&edited(WALKED_TAGS, edits))
+}
+
+#[test]
+fn a_restrictive_read_every_seed_of_a_walk_keeping_the_organization_excludes_is_clean() {
+    for edits in [
+        &[][..],
+        &[(
+            "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+            "WHERE id = ANY (ARRAY(SELECT authz.containers_with('reader'))) $$;",
+        )],
+        &[(
+            "ON child.parent_id = reached.id\n",
+            "ON reached.id = child.parent_id\n",
+        )],
+    ] {
+        assert!(!reports_walked_tags_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_walk_may_leave_is_reported() {
+    for edits in [
+        // A seed keeps rows of blocked organizations.
+        &[(
+            "AND organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "$$;",
+        )][..],
+        // A step may reach a child of another organization.
+        &[(
+            "FOREIGN KEY (parent_id, organization_id) REFERENCES resources (id, organization_id));",
+            "FOREIGN KEY (parent_id) REFERENCES resources (id));",
+        )],
+        // A step may reach any resource.
+        &[(
+            "ON child.parent_id = reached.id\n",
+            "ON child.parent_id IS NOT NULL\n",
+        )],
+    ] {
+        assert!(reports_walked_tags_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_walk_drawn_with_its_ordinality_is_clean() {
+    assert!(!reports_walked_tags_key(ORDINALITY_EDITS));
+}
+
+#[test]
+fn a_walk_drawn_with_its_ordinality_leaves_open_is_reported() {
+    assert!(reports_walked_tags_key(
+        &[
+            ORDINALITY_EDITS,
+            &[(
+                "AND organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+                "$$;",
+            )],
+        ]
+        .concat()
+    ));
+}
+
+/// Edits drawing [`WALKED_TAGS`]'s walk with its ordinality, which a column
+/// of resources holds.
+const ORDINALITY_EDITS: &[(&str, &str)] = &[
+    (
+        "parent_id UUID,\n",
+        "parent_id UUID, seq BIGINT NOT NULL,\n",
+    ),
+    (
+        "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+        "WHERE (id, seq) IN (SELECT walked.id, walked.n
+         FROM authz.containers_with('reader') WITH ORDINALITY AS walked (id, n)) $$;",
+    ),
+];
+
+#[test]
+fn a_walk_its_step_aliases_under_more_columns_than_it_has_is_reported() {
+    // PostgreSQL refuses the step only when it checks the body.
+    assert!(reports_walked_tags_key(&[
+        (
+            "CREATE SCHEMA authz;",
+            "SET check_function_bodies = false; CREATE SCHEMA authz;",
+        ),
+        (
+            "SELECT child.id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id",
+            "SELECT child.id FROM reached AS r (id, extra) JOIN public.resources child
+           ON child.parent_id = r.extra",
+        ),
+    ]));
+}
+
+/// The policies of [`TAGS`], drawing from `authz.l0a()`.
+const L0A_TAGS_POLICIES: &str = "ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY tags_select ON tags FOR SELECT TO app
+       USING (resource_id IN (SELECT * FROM authz.l0a()));
+     CREATE POLICY tags_insert ON tags FOR INSERT TO app
+       WITH CHECK (resource_id IN (SELECT * FROM authz.l0a()));
+     CREATE POLICY tags_blocked ON tags AS RESTRICTIVE FOR ALL TO app
+       USING (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()))
+       WITH CHECK (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()));";
+
+/// The definition of the helper `authz.{name}()` returning what `body`
+/// selects.
+fn helper(name: &str, body: &str) -> String {
+    format!(
+        "CREATE FUNCTION authz.{name}() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ {body} $$;\n"
+    )
+}
+
+/// [`TAGS`] up to `resources_with`, with its policies drawing from `depth`
+/// levels of pairs of helpers over `level_table`, each drawing from either
+/// helper of the next level, as an `OR` of two filters or, when `union` is
+/// set, a `UNION` of two selects. The first level reads `resources`, and the
+/// last level's helpers select `last`.
+fn layered_tags(depth: usize, level_table: &str, union: bool, last: &str) -> String {
+    let (tables, _) = TAGS
+        .split_once("     CREATE FUNCTION authz.resources_with()")
+        .expect("TAGS declares resources_with");
+    let mut sql = format!(
+        "{tables}CREATE TABLE links (id UUID PRIMARY KEY);\nGRANT SELECT ON links TO app;\n"
+    );
+    for name in ["a", "b"] {
+        sql.push_str(&helper(&format!("l{depth}{name}"), last));
+    }
+    for level in (0..depth).rev() {
+        let next = level + 1;
+        let table = if level == 0 { "resources" } else { level_table };
+        let body = if union {
+            format!(
+                "SELECT id FROM public.{table} WHERE id IN (SELECT * FROM authz.l{next}a())
+       UNION SELECT id FROM public.{table} WHERE id IN (SELECT * FROM authz.l{next}b())"
+            )
+        } else {
+            format!(
+                "SELECT id FROM public.{table}
+       WHERE id IN (SELECT * FROM authz.l{next}a()) OR id IN (SELECT * FROM authz.l{next}b())"
+            )
+        };
+        for name in ["a", "b"] {
+            sql.push_str(&helper(&format!("l{level}{name}"), &body));
+        }
+    }
+    sql.push_str(L0A_TAGS_POLICIES);
+    sql
+}
+
+/// Grants of resources outside blocked organizations.
+const UNBLOCKED_GRANTS: &str = "SELECT resource_id FROM public.allowed
+       WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())";
+
+/// Resources outside blocked organizations.
+const UNBLOCKED_RESOURCES: &str = "SELECT id FROM public.resources
+       WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())";
+
+/// Resources granted or of granted organizations, as `resources_with` in
+/// [`TAGS`] selects them.
+const GRANTED_RESOURCES: &str = "SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations())";
+
+/// Whether `tags_pkey` is reported on `sql`.
+fn reports_tags_key_on(sql: &str) -> bool {
+    objects(sql).contains(&"tags.tags_pkey".to_owned())
+}
+
+#[test]
+fn a_restrictive_read_deeply_nested_helpers_every_source_of_which_excludes_is_clean() {
+    for sql in [
+        layered_tags(10, "resources", false, UNBLOCKED_GRANTS),
+        layered_tags(10, "links", false, UNBLOCKED_RESOURCES),
+        layered_tags(16, "links", true, GRANTED_RESOURCES),
+    ] {
+        assert!(!reports_tags_key_on(&sql), "{sql}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_deeply_nested_helper_source_leaves_open_is_reported() {
+    for sql in [
+        layered_tags(
+            10,
+            "resources",
+            false,
+            "SELECT resource_id FROM public.allowed",
+        ),
+        layered_tags(10, "links", false, "SELECT id FROM public.resources"),
+        layered_tags(16, "links", true, "SELECT id FROM public.resources"),
+    ] {
+        assert!(reports_tags_key_on(&sql), "{sql}");
+    }
+}
+
+/// [`TAGS`] with `resources_with` also meeting `guards` disjunctions, each
+/// drawing from `drawn` or holding a value in `organization_id`.
+fn guarded_tags(guards: usize, drawn: &str) -> String {
+    let predicate = "WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;";
+    let guard = format!("(id IN ({drawn}) OR organization_id IS NOT NULL) AND ");
+    let guarded = format!(
+        "WHERE {}(id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations())) $$;",
+        guard.repeat(guards)
+    );
+    let junk = helper("junk", "SELECT id FROM public.resources");
+    TAGS.replacen(predicate, &guarded, 1).replacen(
+        "     CREATE FUNCTION authz.resources_with()",
+        &format!("{junk}     CREATE FUNCTION authz.resources_with()"),
+        1,
+    )
+}
+
+#[test]
+fn a_restrictive_read_a_helper_excludes_behind_guards_is_clean() {
+    for drawn in [
+        "SELECT r.id FROM public.resources r",
+        "SELECT * FROM authz.junk()",
+    ] {
+        assert!(!reports_tags_key_on(&guarded_tags(5, drawn)), "{drawn}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_helper_leaves_open_behind_guards_is_reported() {
+    for drawn in [
+        "SELECT r.id FROM public.resources r",
+        "SELECT * FROM authz.junk()",
+    ] {
+        let sql = guarded_tags(5, drawn).replacen(
+            "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+            "$$;",
+            1,
+        );
+        assert!(reports_tags_key_on(&sql), "{drawn}");
+    }
+}
+
+#[test]
+fn a_walk_beside_an_item_shadowing_its_edge_is_reported() {
+    assert!(reports_walked_tags_key(&[
+        (
+            "SET search_path = pg_catalog, pg_temp AS $$
+       WITH RECURSIVE reached (id) AS (",
+            "SET search_path = public, pg_temp AS $$
+       WITH RECURSIVE resources (id, organization_id, parent_id) AS (
+         SELECT c.id, c.organization_id, p.id FROM public.resources c CROSS JOIN public.resources p
+       ), reached (id) AS (",
+        ),
+        ("JOIN public.resources child", "JOIN resources child"),
+    ]));
+}
+
+/// Edits turning [`WALKED_TAGS`]'s walk into one over the identifier and
+/// the organization of each resource.
+const TWO_COLUMN_WALK_EDITS: &[(&str, &str)] = &[
+    (
+        "containers_with(min_role TEXT) RETURNS TABLE (id UUID)",
+        "containers_with(min_role TEXT) RETURNS TABLE (id UUID, organization_id UUID)",
+    ),
+    (
+        "WITH RECURSIVE reached (id) AS (",
+        "WITH RECURSIVE reached (id, organization_id) AS (",
+    ),
+    (
+        "SELECT granted.id FROM authz.granted_resources(min_role) granted",
+        "SELECT r.id, r.organization_id FROM public.resources r
+         WHERE r.id IN (SELECT * FROM authz.granted_resources(min_role))",
+    ),
+    (
+        "SELECT child.id FROM reached",
+        "SELECT child.id, child.organization_id FROM reached",
+    ),
+    (
+        "ON child.parent_id = reached.id\n",
+        "ON child.parent_id = reached.id AND child.organization_id = reached.organization_id\n",
+    ),
+    (
+        "SELECT reached.id FROM reached $$;",
+        "SELECT reached.id, reached.organization_id FROM reached $$;",
+    ),
+];
+
+/// Edits naming [`WALKED_TAGS`]'s walk parameter `parent_id`, which the step
+/// leaves to the column of that name.
+const SHADOWED_PARAMETER_EDITS: &[(&str, &str)] = &[
+    (
+        "containers_with(min_role TEXT)",
+        "containers_with(parent_id TEXT)",
+    ),
+    (
+        "authz.granted_resources(min_role) granted",
+        "authz.granted_resources(parent_id) granted",
+    ),
+    (
+        "ON child.parent_id = reached.id\n",
+        "ON parent_id = reached.id\n",
+    ),
+];
+
+/// The edit leaving PostgreSQL's checks of function bodies off.
+const UNCHECKED_BODIES: (&str, &str) = (
+    "CREATE SCHEMA authz;",
+    "SET check_function_bodies = false; CREATE SCHEMA authz;",
+);
+
+#[test]
+fn a_walk_drawn_whole_is_clean() {
+    for edits in [
+        [
+            TWO_COLUMN_WALK_EDITS,
+            &[(
+                "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+                "WHERE (id, organization_id) IN (SELECT * FROM authz.containers_with('reader')) $$;",
+            )],
+        ]
+        .concat(),
+        vec![(
+            "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+            "WHERE id IN (SELECT * FROM authz.containers_with('reader'))
+         OR id = ANY (ARRAY(SELECT authz.containers_with('reader'))) $$;",
+        )],
+        SHADOWED_PARAMETER_EDITS.to_vec(),
+    ] {
+        assert!(!reports_walked_tags_key(&edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_walk_drawn_in_part_is_reported() {
+    assert!(reports_walked_tags_key(
+        &[
+            TWO_COLUMN_WALK_EDITS,
+            &[(
+                "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+                "WHERE id IN (SELECT walked.id FROM authz.containers_with('reader') walked) $$;",
+            )],
+        ]
+        .concat()
+    ));
+}
+
+#[test]
+fn a_walk_leaving_the_organization_is_reported() {
+    for edits in [
+        // No foreign key keeps a child in its parent's organization.
+        &[(
+            "UNIQUE (id, organization_id),
+       FOREIGN KEY (parent_id, organization_id) REFERENCES resources (id, organization_id));",
+            "UNIQUE (id, organization_id));",
+        )][..],
+        // A tag may name a resource of another organization.
+        &[(
+            "FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));\n     GRANT",
+            "FOREIGN KEY (resource_id) REFERENCES resources (id));\n     GRANT",
+        )],
+        // A tag drawn straight from the walk may name a resource of another
+        // organization.
+        &[
+            (
+                "FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));\n     GRANT",
+                "FOREIGN KEY (resource_id) REFERENCES resources (id));\n     GRANT",
+            ),
+            (
+                "USING (resource_id IN (SELECT * FROM authz.resources_with()));",
+                "USING (resource_id = ANY (ARRAY(SELECT authz.containers_with('reader'))));",
+            ),
+            (
+                "WITH CHECK (resource_id IN (SELECT * FROM authz.resources_with()));",
+                "WITH CHECK (resource_id = ANY (ARRAY(SELECT authz.containers_with('reader'))));",
+            ),
+        ],
+        // A resource drawn through its parent may lie in another organization.
+        &[
+            (
+                "FOREIGN KEY (parent_id, organization_id) REFERENCES resources (id, organization_id));",
+                "FOREIGN KEY (parent_id) REFERENCES resources (id));",
+            ),
+            (
+                "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+                "WHERE parent_id = ANY (ARRAY(SELECT authz.containers_with('reader'))) $$;",
+            ),
+        ],
+        // A walk over grants from a seed reading every grant.
+        &[
+            (
+                "AND organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+                "$$;",
+            ),
+            (
+                "SELECT child.id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id",
+                "SELECT child.resource_id FROM reached JOIN public.allowed child
+           ON child.resource_id = reached.id",
+            ),
+        ],
+        // A seed reads every resource.
+        &[(
+            "SELECT granted.id FROM authz.granted_resources(min_role) granted",
+            "SELECT r.id FROM public.resources r LEFT JOIN public.blocked b ON b.id = r.organization_id",
+        )],
+    ] {
+        assert!(reports_walked_tags_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_walk_the_rule_cannot_read_is_reported() {
+    let two_columns = |edits: &[(&'static str, &'static str)]| {
+        [TWO_COLUMN_WALK_EDITS, edits, &[(
+            "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+            "WHERE (id, organization_id) IN (SELECT * FROM authz.containers_with('reader')) $$;",
+        )]]
+        .concat()
+    };
+    for edits in [
+        vec![(
+            "SET search_path = pg_catalog, pg_temp AS $$\n       WITH RECURSIVE",
+            "SET search_path = pg_catalog, pg_temp SET work_mem = '64kB' AS $$\n       WITH RECURSIVE",
+        )],
+        vec![
+            (
+                "WITH RECURSIVE reached (id) AS (",
+                "WITH RECURSIVE reached AS (",
+            ),
+            (
+                "SELECT reached.id FROM reached $$;",
+                "SELECT * FROM reached $$;",
+            ),
+        ],
+        vec![
+            UNCHECKED_BODIES,
+            (
+                "SELECT child.id FROM reached JOIN public.resources child",
+                "SELECT child.* FROM reached JOIN (SELECT id, parent_id FROM public.resources) child",
+            ),
+        ],
+        vec![
+            (
+                "UNION\n         SELECT child.id",
+                "UNION\n         (SELECT child.id",
+            ),
+            (
+                "ON child.parent_id = reached.id\n       )",
+                "ON child.parent_id = reached.id)\n       )",
+            ),
+        ],
+        vec![
+            UNCHECKED_BODIES,
+            (
+                "SELECT granted.id FROM authz.granted_resources(min_role) granted",
+                "SELECT granted.id, granted.id FROM authz.granted_resources(min_role) granted",
+            ),
+        ],
+        vec![(
+            "SELECT child.id FROM reached JOIN public.resources child",
+            "SELECT child.id FROM reached LEFT JOIN public.resources child",
+        )],
+        vec![(
+            "SELECT child.id FROM reached",
+            "SELECT COALESCE(child.id, reached.id) FROM reached",
+        )],
+        vec![
+            (
+                "     CREATE FUNCTION authz.containers_with",
+                "     CREATE FUNCTION authz.either() RETURNS SETOF UUID LANGUAGE sql STABLE
+       SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.resources UNION SELECT id FROM public.organizations $$;
+     CREATE FUNCTION authz.containers_with",
+            ),
+            (
+                "SELECT child.id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id",
+                "SELECT child.child FROM reached JOIN authz.either() child
+           ON child.child = reached.id",
+            ),
+        ],
+        two_columns(&[(
+            "SELECT child.id, child.organization_id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id",
+            "SELECT child.id, parent.organization_id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id JOIN public.resources parent ON parent.id = reached.id",
+        )]),
+        two_columns(&[
+            UNCHECKED_BODIES,
+            (
+                "SELECT child.id, child.organization_id FROM reached",
+                "SELECT child.id FROM reached",
+            ),
+        ]),
+    ] {
+        assert!(reports_walked_tags_key(&edits), "{edits:?}");
+    }
+}
+
+/// [`TAGS`] with `granted_resources` reading every grant and `resources_with`
+/// also drawing from `authz.fan24()`, at the end of a chain of 24 helpers
+/// each running `fan` over the one below it, named in it by `{below}`, down
+/// to `authz.fan0()`, which runs `bottom`.
+fn fanned_tags(fan: &str, bottom: &str) -> String {
+    let mut fans = helper("fan0", bottom);
+    for level in 1..=24 {
+        let below = (level - 1).to_string();
+        fans.push_str(&helper(
+            &format!("fan{level}"),
+            &fan.replace("{below}", &below),
+        ));
+    }
+    TAGS.replacen(
+        "WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+        "$$;",
+        1,
+    )
+    .replacen(
+        "     CREATE FUNCTION authz.resources_with()",
+        &format!("{fans}     CREATE FUNCTION authz.resources_with()"),
+        1,
+    )
+    .replacen(
+        "WHERE id IN (SELECT * FROM authz.granted_resources())",
+        &format!(
+            "WHERE {}id IN (SELECT * FROM authz.granted_resources())",
+            "id IN (SELECT * FROM authz.fan24()) AND ".repeat(8)
+        ),
+        1,
+    )
+}
+
+const UNION_FAN: &str =
+    "SELECT f.f FROM authz.fan{below}() f UNION SELECT g.g FROM authz.fan{below}() g";
+const JOIN_FAN: &str =
+    "SELECT f.f FROM authz.fan{below}() f JOIN authz.fan{below}() g ON f.f = g.g";
+const CROSS_FAN: &str =
+    "SELECT f.f FROM authz.fan{below}() f, authz.fan{below}() g WHERE f.f = g.g";
+const DRAWN_FAN: &str = "SELECT id FROM public.resources
+     WHERE id IN (SELECT g.g FROM authz.fan{below}() f JOIN authz.fan{below}() g ON f.f = g.g)";
+
+#[test]
+fn a_restrictive_read_a_widely_fanned_helper_leaves_open_is_reported() {
+    for fan in [UNION_FAN, JOIN_FAN, CROSS_FAN, DRAWN_FAN] {
+        let sql = fanned_tags(fan, "SELECT id FROM public.resources");
+        assert!(reports_tags_key_on(&sql), "{fan}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_deeply_joined_helper_excludes_is_clean() {
+    for fan in [JOIN_FAN, CROSS_FAN, DRAWN_FAN] {
+        let sql = fanned_tags(
+            fan,
+            "SELECT id FROM public.resources
+             WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())",
+        );
+        assert!(!reports_tags_key_on(&sql), "{fan}");
+    }
+}
+
+/// `guards` conjoined disjunctions on the status of a resource, each telling
+/// nothing of its organization, each followed by `AND`.
+fn status_guards(guards: usize) -> String {
+    let mut guarded = String::new();
+    for guard in 0..guards {
+        write!(
+            guarded,
+            "(id IN (SELECT r.id FROM public.resources r WHERE r.status = 's{guard}')
+               OR status = 's{guard}') AND "
+        )
+        .expect("writing to a String succeeds");
+    }
+    guarded
+}
+
+/// [`TAGS`] with suspended organizations excluded beside blocked ones, and
+/// `resources_with` keeping each resource that passes `guards` disjunctions
+/// telling nothing of its organization, and whose organization is
+/// unblocked, or is drawn from `authz.both_excluded()`, and is unsuspended,
+/// or is drawn from `authz.{suspended_or}()`.
+fn paired_tags(guards: usize, suspended_or: &str) -> String {
+    let guarded = status_guards(guards);
+    let excluded = "organization_id NOT IN (SELECT * FROM authz.blocking_organizations())
+         AND organization_id NOT IN (SELECT * FROM authz.suspended_organizations())";
+    let helpers = [
+        helper("suspended_organizations", "SELECT id FROM public.suspended"),
+        helper(
+            "both_excluded",
+            &format!("SELECT resource_id FROM public.allowed WHERE {excluded}"),
+        ),
+        helper("every_resource", "SELECT id FROM public.resources"),
+    ]
+    .concat();
+    edited(
+        TAGS,
+        &[
+            (
+                "REFERENCES organizations, UNIQUE",
+                "REFERENCES organizations, status TEXT, UNIQUE",
+            ),
+            (
+                "GRANT SELECT ON organizations, resources, blocked, allowed TO app;",
+                "CREATE TABLE suspended (id UUID PRIMARY KEY REFERENCES organizations);
+                 GRANT SELECT ON organizations, resources, blocked, allowed, suspended TO app;",
+            ),
+            (
+                "     CREATE FUNCTION authz.resources_with()",
+                &format!("{helpers}     CREATE FUNCTION authz.resources_with()"),
+            ),
+            (
+                "WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+                &format!(
+                    "WHERE {guarded}
+                       (organization_id NOT IN (SELECT * FROM authz.blocking_organizations())
+                         OR id IN (SELECT * FROM authz.both_excluded()))
+                       AND (organization_id NOT IN (SELECT * FROM authz.suspended_organizations())
+                         OR id IN (SELECT * FROM authz.{suspended_or}())) $$;"
+                ),
+            ),
+            (
+                "USING (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()))",
+                &format!("USING ({excluded})"),
+            ),
+            (
+                "WITH CHECK (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()));",
+                &format!("WITH CHECK ({excluded});"),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_restrictive_read_two_disjunctions_beside_many_others_settle_is_clean() {
+    assert!(!reports_tags_key_on(&paired_tags(24, "both_excluded")));
+}
+
+#[test]
+fn a_restrictive_read_one_of_two_disjunctions_beside_many_others_leaves_open_is_reported() {
+    assert!(reports_tags_key_on(&paired_tags(24, "every_resource")));
+}
+
+/// [`TAGS`] with `resources_with` keeping each resource that passes the
+/// `guarded` conjuncts and `kept`, and the restrictive policy admitting a
+/// tag that meets `admitted`. Granted resources are `authz.xs()`, and shared
+/// ones `authz.ys()`.
+fn guarded_disjunctions_tags(guarded: &str, kept: &str, admitted: &str) -> String {
+    let helpers = [
+        helper("xs", "SELECT resource_id FROM public.allowed"),
+        helper(
+            "ys",
+            "SELECT id FROM public.resources WHERE status = 'shared'",
+        ),
+    ]
+    .concat();
+    edited(
+        TAGS,
+        &[
+            (
+                "REFERENCES organizations, UNIQUE",
+                "REFERENCES organizations, status TEXT, UNIQUE",
+            ),
+            (
+                "     CREATE FUNCTION authz.resources_with()",
+                &format!("{helpers}     CREATE FUNCTION authz.resources_with()"),
+            ),
+            (
+                "WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+                &format!("WHERE {guarded}{kept} $$;"),
+            ),
+            (
+                "USING (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()))",
+                &format!("USING ({admitted})"),
+            ),
+            (
+                "WITH CHECK (organization_id NOT IN (SELECT * FROM authz.blocking_organizations()));",
+                &format!("WITH CHECK ({admitted});"),
+            ),
+        ],
+    )
+}
+
+const UNBLOCKED: &str = "organization_id NOT IN (SELECT * FROM authz.blocking_organizations())";
+const UNBLOCKED_OR_GRANTED: &str =
+    "(organization_id NOT IN (SELECT * FROM authz.blocking_organizations())
+     OR id IN (SELECT * FROM authz.xs()))";
+const UNBLOCKED_OR_SHARED: &str =
+    "(organization_id NOT IN (SELECT * FROM authz.blocking_organizations())
+     OR id IN (SELECT * FROM authz.ys()))";
+const GRANTED_AND_SHARED: &str =
+    "(resource_id IN (SELECT * FROM authz.xs()) AND resource_id IN (SELECT * FROM authz.ys()))";
+
+#[test]
+fn a_restrictive_read_two_disjunctions_behind_others_settle_jointly_is_clean() {
+    for guarded in [String::new(), status_guards(8)] {
+        let sql = guarded_disjunctions_tags(
+            &guarded,
+            &format!("{UNBLOCKED_OR_GRANTED} AND {UNBLOCKED_OR_SHARED}"),
+            &format!("{UNBLOCKED} OR {GRANTED_AND_SHARED}"),
+        );
+        assert!(!reports_tags_key_on(&sql), "{guarded}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_two_disjunctions_behind_others_leave_open_is_reported() {
+    for guarded in [String::new(), status_guards(8)] {
+        let sql = guarded_disjunctions_tags(
+            &guarded,
+            &format!("{UNBLOCKED_OR_GRANTED} AND {UNBLOCKED_OR_GRANTED}"),
+            &format!("{UNBLOCKED} OR {GRANTED_AND_SHARED}"),
+        );
+        assert!(reports_tags_key_on(&sql), "{guarded}");
+    }
+}
+
+/// Notes keyed by the ids `readable()` draws from rows of `refs`, which the
+/// client reads only when `a0 = 1 AND a1 = 1`. The helper keeps rows
+/// meeting `guards` disjunctions on other columns, a disjunction each arm of
+/// which holds `a0 = 1`, and `last`.
+fn refs_notes(guards: usize, last: &str) -> String {
+    let mut columns = String::new();
+    let mut guarded = String::new();
+    for guard in 2..guards + 2 {
+        write!(columns, ", c{guard} INT").expect("writing to a String succeeds");
+        write!(guarded, "(c{guard} = 1 OR c{guard} IN (SELECT one())) AND ")
+            .expect("writing to a String succeeds");
+    }
+    format!(
+        "CREATE FUNCTION one() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 1 $$;
+         CREATE TABLE refs (id INT PRIMARY KEY, a0 INT, c0 INT, a1 INT, c1 INT{columns});
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY refs_read ON refs FOR SELECT TO app USING (true);
+         CREATE POLICY refs_restrict ON refs AS RESTRICTIVE FOR SELECT TO app
+           USING (a0 = 1 AND a1 = 1);
+         GRANT SELECT ON refs TO app;
+         CREATE TABLE notes (id INT CONSTRAINT notes_pkey PRIMARY KEY);
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE FUNCTION readable() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT id FROM refs WHERE {guarded}
+             ((a0 = 1 AND c0 = 1) OR (a0 = 1 AND c0 IN (SELECT one()))) AND {last} $$;
+         CREATE POLICY notes_read ON notes FOR SELECT TO app USING (id IN (SELECT r.id FROM refs r));
+         CREATE POLICY notes_write ON notes FOR INSERT TO app
+           WITH CHECK (id IN (SELECT readable()));
+         GRANT INSERT, SELECT ON notes TO app;"
+    )
+}
+
+#[test]
+fn a_row_two_disjunctions_behind_others_settle_jointly_is_readable() {
+    for guards in [0, 4] {
+        let sql = refs_notes(
+            guards,
+            "((a1 = 1 AND c1 = 1) OR (a1 = 1 AND c1 IN (SELECT one())))",
+        );
+        assert!(
+            !objects(&sql).contains(&"notes.notes_pkey".to_owned()),
+            "{guards}"
+        );
+    }
+}
+
+#[test]
+fn a_row_two_disjunctions_behind_others_leave_unreadable_is_reported() {
+    for guards in [0, 4] {
+        let sql = refs_notes(guards, "((a1 = 1 AND c1 = 1) OR c1 IN (SELECT one()))");
+        assert!(
+            objects(&sql).contains(&"notes.notes_pkey".to_owned()),
+            "{guards}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_one_disjunction_behind_very_many_others_settles_is_clean() {
+    let sql = guarded_disjunctions_tags(
+        &status_guards(160),
+        UNBLOCKED_OR_GRANTED,
+        &format!("{UNBLOCKED} OR resource_id IN (SELECT * FROM authz.xs())"),
+    );
+    assert!(!reports_tags_key_on(&sql));
+}
+
+#[test]
+fn a_restrictive_read_one_disjunction_behind_very_many_others_leaves_open_is_reported() {
+    let sql = guarded_disjunctions_tags(
+        &status_guards(160),
+        UNBLOCKED_OR_SHARED,
+        &format!("{UNBLOCKED} OR resource_id IN (SELECT * FROM authz.xs())"),
+    );
+    assert!(reports_tags_key_on(&sql));
+}
+
+/// [`TAGS`] with `resources_with` a `UNION` of `arms` selects of the
+/// resources of unblocked organizations, the last of which selects every
+/// resource unless `last_excludes`.
+fn united_tags(arms: usize, last_excludes: bool) -> String {
+    let excluding = "SELECT id FROM public.resources
+         WHERE organization_id NOT IN (SELECT * FROM authz.blocking_organizations())";
+    let mut united = vec![excluding; arms - 1].join(" UNION ");
+    united.push_str(" UNION ");
+    united.push_str(if last_excludes {
+        excluding
+    } else {
+        "SELECT id FROM public.resources"
+    });
+    edited(
+        TAGS,
+        &[(
+            "SELECT id FROM public.resources
+       WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+            &format!("{united} $$;"),
+        )],
+    )
+}
+
+#[test]
+fn a_restrictive_read_a_helper_of_many_arms_each_excluding_is_clean() {
+    assert!(!reports_tags_key_on(&united_tags(200, true)));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_of_many_arms_one_leaving_open_is_reported() {
+    assert!(reports_tags_key_on(&united_tags(200, false)));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_drawing_from_one_of_many_disjunctions_is_reported() {
+    let mut disjunctions = String::new();
+    for index in 0..12 {
+        write!(
+            disjunctions,
+            "(organization_id <> '00000000-0000-0000-0000-0000000000{index:02}'
+               OR id <> '00000000-0000-0000-0000-0000000000{index:02}') AND "
+        )
+        .expect("writing to a String succeeds");
+    }
+    let heavy = helper(
+        "heavy",
+        &format!("SELECT id FROM public.resources WHERE {disjunctions}true"),
+    );
+    let sql = edited(
+        TAGS,
+        &[
+            (
+                "     CREATE FUNCTION authz.resources_with()",
+                &format!("{heavy}     CREATE FUNCTION authz.resources_with()"),
+            ),
+            (
+                "WHERE id IN (SELECT * FROM authz.granted_resources())
+         OR organization_id IN (SELECT * FROM authz.granted_organizations()) $$;",
+                "WHERE id IN (SELECT * FROM authz.heavy()) $$;",
+            ),
+        ],
+    );
+    assert!(reports_tags_key_on(&sql));
+}
+
+/// Whether `tags_pkey` is reported on [`WALKED_TAGS`] with its helpers on
+/// the `public` search path, the seed reading `allowed` unqualified, the
+/// walk's item named `allowed` too, and `edits` after.
+fn reports_walk_named_allowed_key(edits: &[(&str, &str)]) -> bool {
+    let renamed = edited(
+        WALKED_TAGS,
+        &[
+            (
+                "SET search_path = pg_catalog, pg_temp AS $$
+       SELECT resource_id FROM public.allowed",
+                "SET search_path = public, pg_temp AS $$
+       SELECT resource_id FROM allowed",
+            ),
+            (
+                "SET search_path = pg_catalog, pg_temp AS $$
+       WITH RECURSIVE reached (id) AS (",
+                "SET search_path = public, pg_temp AS $$
+       WITH RECURSIVE allowed (id) AS (",
+            ),
+            (
+                "SELECT child.id FROM reached JOIN public.resources child
+           ON child.parent_id = reached.id",
+                "SELECT child.id FROM allowed JOIN public.resources child
+           ON child.parent_id = allowed.id",
+            ),
+            (
+                "SELECT reached.id FROM reached $$;",
+                "SELECT allowed.id FROM allowed $$;",
+            ),
+        ],
+    );
+    reports_tags_key_on(&edited(&renamed, edits))
+}
+
+#[test]
+fn a_restrictive_read_a_walk_named_like_a_table_its_seed_reads_is_clean() {
+    assert!(!reports_walk_named_allowed_key(&[]));
+}
+
+#[test]
+fn a_restrictive_read_a_walk_named_like_a_table_its_seed_reads_leaves_open_is_reported() {
+    assert!(reports_walk_named_allowed_key(&[(
+        "AND organization_id NOT IN (SELECT * FROM authz.blocking_organizations()) $$;",
+        "$$;",
+    )]));
 }

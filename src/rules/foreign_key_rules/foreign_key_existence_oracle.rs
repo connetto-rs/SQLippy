@@ -105,7 +105,14 @@ use crate::{
 /// validated and not deferrable foreign key that checks the row holding its
 /// host columns, pairing columns compared by identity, or two rows of one
 /// table holding the same values in a unique key, which are one row. A
-/// helper called in the body is read as its own arms. Inside a helper that
+/// helper called in the body is read as its own arms. A row an arm reads
+/// also meets, along the same chains, what the rows its filters draw its
+/// columns from meet, as `column IN (SELECT ...)` draws them from each arm
+/// of the subquery or of the helper it calls, in each arm of a disjunction
+/// of such filters. A helper returning the `WITH RECURSIVE` walk of its
+/// body over one table carries a condition that every row its seed arms
+/// yield meets and that each step keeps, the stepped row meeting it once the
+/// row it joins to by a foreign key does. Inside a helper that
 /// runs as its owner, a filter counts only when it reads no table and calls
 /// only definers and built-ins that read neither the acting role nor its
 /// privileges, and a helper setting a parameter other than its search path
