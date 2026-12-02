@@ -725,6 +725,11 @@ a.finding-rule:focus-visible {
     padding: 12px 16px;
 }
 
+.rule-overview > *,
+.rule-page > * {
+    flex-shrink: 0;
+}
+
 .rule-back {
     display: none;
     width: fit-content;
@@ -874,20 +879,115 @@ a.finding-rule:focus-visible {
     margin: 0;
 }
 
+.overview-heading {
+    margin: 4px 0 0;
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--sqy-muted);
+}
+
+/* Pill, meaning and count line up in three columns. */
 .rule-overview-groups {
     display: grid;
-    gap: 8px;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    align-items: center;
+    gap: 6px 12px;
     margin: 0;
     padding: 0;
     list-style: none;
+    font-size: 0.9rem;
 }
 
 .rule-overview-groups li {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    display: contents;
+}
+
+.group-count {
     color: var(--sqy-muted);
-    font-size: 0.9rem;
+    font-size: 0.85rem;
+}
+
+.facet-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 12px 24px;
+}
+
+.facet-block {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.facet {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 3px 8px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--sqy-ink);
+    font: inherit;
+    font-size: 0.88rem;
+    text-align: left;
+    cursor: pointer;
+}
+
+.facet:hover,
+.facet:focus-visible {
+    background: var(--sqy-hover);
+}
+
+.facet.active {
+    background: var(--sqy-hover);
+    color: var(--sqy-accent);
+    font-weight: 600;
+}
+
+.facet-count {
+    color: var(--sqy-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+/* The facet narrowing the index, cleared by a click. */
+.facet-active {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 2px 8px;
+    border: 1px solid var(--sqy-accent);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--sqy-accent);
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.dependencies,
+.readme-example pre {
+    margin: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--sqy-line);
+    border-radius: 8px;
+    font-family: var(--sqy-mono);
+    font-size: 0.8rem;
+    line-height: 1.5;
+    overflow-x: auto;
+}
+
+@media (max-width: 700px) {
+    .rule-overview-groups {
+        grid-template-columns: max-content minmax(0, 1fr);
+    }
+
+    .group-count {
+        display: none;
+    }
 }
 
 .rule-title {
