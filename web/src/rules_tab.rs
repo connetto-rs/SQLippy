@@ -8,7 +8,7 @@ use dioxus_code_editor::{CodeEditor, Language};
 use dioxus_free_icons::Icon;
 use dioxus_free_icons::icons::fa_solid_icons::{
     FaBan, FaBook, FaBug, FaCircleCheck, FaDiagramProject, FaEye, FaGaugeHigh, FaGlasses,
-    FaLayerGroup, FaPaintbrush, FaTriangleExclamation, FaWrench,
+    FaLayerGroup, FaMagnifyingGlass, FaPaintbrush, FaTriangleExclamation, FaWrench,
 };
 use sqlippy::prelude::{Basis, DefaultConstrainer, Engine, LintGroup, ParserDB};
 
@@ -43,8 +43,8 @@ pub fn RulesTab(selected: Option<String>) -> Element {
 
     rsx! {
         div { class: if opened.is_some() { "rules-layout has-rule" } else { "rules-layout" },
-            aside { class: "panel rule-index",
-                div { class: "panel-header",
+            aside { class: "rule-index",
+                div { class: "rule-index-head",
                     h2 {
                         Icon { width: 16, height: 16, icon: FaBook, class: "section-icon".to_string() }
                         "Rules"
@@ -52,13 +52,15 @@ pub fn RulesTab(selected: Option<String>) -> Element {
                     }
                     ProposeLint { label: "Propose", href: proposal_url(None) }
                 }
-                input {
-                    class: "rule-search",
-                    r#type: "search",
-                    placeholder: "Search by name or rationale",
-                    aria_label: "Search the rules",
-                    value: query(),
-                    oninput: move |evt| query.set(evt.value()),
+                label { class: "rule-search",
+                    Icon { width: 13, height: 13, icon: FaMagnifyingGlass }
+                    input {
+                        r#type: "search",
+                        placeholder: "Search by name or rationale",
+                        aria_label: "Search the rules",
+                        value: query(),
+                        oninput: move |evt| query.set(evt.value()),
+                    }
                 }
                 div { class: "pills",
                     button {
@@ -108,7 +110,7 @@ pub fn RulesTab(selected: Option<String>) -> Element {
             match opened {
                 Some(rule) => rsx! { RulePage { key: "{rule.name}", rule: rule.clone() } },
                 None => rsx! {
-                    section { class: "panel rule-overview",
+                    section { class: "rule-overview",
                         p {
                             "SQLippy has {rules.len()} rules in {LintGroup::ALL.len()} groups. Each page explains what its rule reports and why, and shows a reported example beside the same SQL corrected."
                         }
@@ -181,7 +183,7 @@ fn RulePage(rule: CatalogEntry) -> Element {
         .join(" and ");
 
     rsx! {
-        section { class: "panel rule-page {tone}",
+        section { class: "rule-page {tone}",
             a { class: "rule-back", href: Route::Rules(None).href(), "← All rules" }
             div { class: "finding-head",
                 h2 { class: "rule-title",

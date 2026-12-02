@@ -281,29 +281,14 @@ main.app {
     min-height: 0;
 }
 
-/* Frosted-glass floating panels. */
-.panel {
-    background: var(--sqy-panel);
-    border: 1px solid var(--sqy-line);
-    border-radius: 12px;
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    min-width: 0;
-}
-
-.panel-header {
+.rule-index-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    flex-wrap: wrap;
 }
 
-.panel-header h2 {
+.rule-index-head h2 {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -712,26 +697,32 @@ a.finding-rule:focus-visible {
     border-bottom-color: var(--sqy-accent);
 }
 
-/* Each column scrolls on its own so the opened rule and the index stay in view. */
+/* The index and the rule page run to the window's edges, split by one vertical rule. */
 .rules-layout {
     flex: 1;
     min-height: 0;
-    padding: 12px 16px;
     display: grid;
     grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
-    gap: 18px;
-    align-items: start;
-}
-
-.rules-layout > * {
-    max-height: 100%;
-    overflow: auto;
 }
 
 .rule-index {
     display: flex;
     flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    padding: 8px 12px 0;
+    border-right: 1px solid var(--sqy-line);
+}
+
+.rule-overview,
+.rule-page {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+    overflow: auto;
+    padding: 12px 16px;
 }
 
 .rule-back {
@@ -745,10 +736,13 @@ a.finding-rule:focus-visible {
 @media (max-width: 960px) {
     .rules-layout {
         grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: none;
     }
 
-    .rules-layout > * {
-        max-height: none;
+    .rule-index {
+        border-right: 0;
+        border-bottom: 1px solid var(--sqy-line);
+        padding-bottom: 8px;
     }
 
     .has-rule .rule-index {
@@ -760,21 +754,41 @@ a.finding-rule:focus-visible {
     }
 }
 
+/* The magnifier sits inside the field, which carries the border. */
 .rule-search {
-    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    padding: 0 10px;
     border: 1px solid var(--sqy-line);
     border-radius: 8px;
-    background: var(--sqy-glass);
+    color: var(--sqy-muted);
+}
+
+.rule-search:focus-within {
+    border-color: var(--sqy-accent);
+}
+
+.rule-search input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
     color: var(--sqy-ink);
     font: inherit;
 }
 
 .rule-links {
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 2px;
     overflow-y: auto;
     min-height: 0;
+    padding-bottom: 8px;
 }
 
 .rule-group-name {
@@ -857,7 +871,7 @@ a.finding-rule:focus-visible {
 }
 
 .rule-overview p {
-    margin: 0 0 12px;
+    margin: 0;
 }
 
 .rule-overview-groups {
@@ -874,10 +888,6 @@ a.finding-rule:focus-visible {
     gap: 10px;
     color: var(--sqy-muted);
     font-size: 0.9rem;
-}
-
-.rule-page {
-    border-left: 4px solid var(--lvl, var(--sqy-line));
 }
 
 .rule-title {
