@@ -2680,6 +2680,16 @@ struct Reads<'c, 'q, 'a, DB: DatabaseLike> {
 /// conditions.
 type WitnessRow<DB> = (*const <DB as DatabaseLike>::Table, Vec<Expr>);
 
+/// A relation reading a `WITH` item [`Reads::item_members`] places rows by,
+/// with the call of the set holding the item, its number of columns and the
+/// columns of the read row bound to the item's column at each position.
+type BoundItem<'f> = (
+    *const TableFactor,
+    &'f Function,
+    usize,
+    Vec<(usize, String)>,
+);
+
 /// How a body writes the rows of the relation it reads them from.
 enum Write {
     /// A `DELETE`.
@@ -3495,7 +3505,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         if self.lineage.items.is_empty() {
             return Vec::new();
         }
-        let mut rows: Vec<(*const TableFactor, &Function, Vec<Option<String>>)> = Vec::new();
+        let mut rows: Vec<BoundItem<'_>> = Vec::new();
         let pairs = dropping
             .iter()
             .flat_map(|(_, conjunct)| equated(conjunct))
@@ -3518,20 +3528,20 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             let Some(Term::Column(column)) = term(resolver, tested, relation, equalities) else {
                 continue;
             };
-            let index = rows
-                .iter()
-                .position(|(read, ..)| ptr::eq(*read, factor))
-                .unwrap_or_else(|| {
-                    rows.push((factor, call, vec![None; width]));
-                    rows.len() - 1
-                });
-            if let Some(slot) = rows[index].2.get_mut(entry.ordinal()) {
-                *slot = Some(column);
+            match rows.iter_mut().find(|(read, ..)| ptr::eq(*read, factor)) {
+                Some((.., bound)) => bound.push((entry.ordinal(), column)),
+                None => rows.push((factor, call, width, vec![(entry.ordinal(), column)])),
             }
         }
         rows.into_iter()
-            .filter_map(|(_, call, columns)| {
-                let columns = columns.into_iter().collect::<Option<Vec<_>>>()?;
+            .filter_map(|(_, call, width, bound)| {
+                let columns = (0..width)
+                    .map(|ordinal| {
+                        bound
+                            .iter()
+                            .find_map(|(at, column)| (*at == ordinal).then_some(column))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
                 Some(in_set(&columns, call))
             })
             .collect()

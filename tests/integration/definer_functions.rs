@@ -9019,6 +9019,13 @@ fn a_read_joined_to_rows_outside_its_own_set_is_reported() {
         enclosing_walk("enclosing.id = move.container_id", "true", ""),
         enclosing_walk("enclosing.id <> move.item_id", "true", ""),
         enclosing_walk("true", "enclosing.id = move.item_id OR move.hidden", ""),
+        enclosing_walk("enclosing.id = 7", "true", ""),
+        enclosing_walk(
+            "enclosing.id = move.container_id
+             JOIN (SELECT 1 AS id) listed ON listed.id = move.item_id",
+            "true",
+            "",
+        ),
     ] {
         assert_eq!(
             enclosing_exposed(MOVES, &walk, ""),
