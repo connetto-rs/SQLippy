@@ -1,5 +1,6 @@
-//! Allowances naming a table, a foreign key, a unique index, a view or a
-//! materialized view, observed through the public constrainer API.
+//! Allowances naming a table, a foreign key, a referential action, a unique
+//! index, a view or a materialized view, observed through the public
+//! constrainer API.
 
 use sqlippy::prelude::*;
 
@@ -25,13 +26,17 @@ const SCHEMA: &str = "
       PRIMARY KEY (team_id, user_id),
       FOREIGN KEY (organization_id, user_id, membership_state)
         REFERENCES memberships (organization_id, user_id, state) ON UPDATE CASCADE ON DELETE CASCADE,
-      CONSTRAINT team_members_team_fkey FOREIGN KEY (team_id) REFERENCES grantees (id) ON DELETE CASCADE
+      CONSTRAINT \"TeamMembersTeamFkey\" FOREIGN KEY (team_id) REFERENCES grantees (id) ON DELETE CASCADE
     );
     ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
     CREATE POLICY team_members_update ON team_members FOR UPDATE TO app USING (TRUE) WITH CHECK (TRUE);
     CREATE POLICY team_members_delete ON team_members FOR DELETE TO app USING (TRUE);";
 
 const MEMBERSHIP_KEY: &str = "team_members_organization_id_user_id_membership_state_fkey";
+const TEAM_KEY: &str = "TeamMembersTeamFkey";
+const CASCADE: &str = "cascade_into_row_level_security_table";
+const MIXED_CASE: &str = "mixed_case_foreign_key_name";
+const NO_POLICIES: &str = "row_level_security_without_policies";
 
 fn table(name: &str) -> TargetName<'_> {
     TargetName::new(name, false)
@@ -41,6 +46,7 @@ fn constrainer() -> GenericConstrainer<ParserDB> {
     let mut constrainer: GenericConstrainer<ParserDB> =
         RowLevelSecurityWithoutPolicies::default().into();
     constrainer.register_foreign_key_rule(Box::new(CascadeIntoRowLevelSecurityTable::default()));
+    constrainer.register_foreign_key_rule(Box::new(MixedCaseForeignKeyName::default()));
     constrainer.set_deployment(Deployment::default().with_app_role("app"));
     constrainer
 }
@@ -64,69 +70,54 @@ fn outcome(
     (violations, unused)
 }
 
+/// Every violation `SCHEMA` raises with no allowance.
+fn schema_findings() -> Vec<(&'static str, String)> {
+    vec![
+        (CASCADE, format!("team_members.{MEMBERSHIP_KEY} ON DELETE")),
+        (CASCADE, format!("team_members.{MEMBERSHIP_KEY} ON UPDATE")),
+        (CASCADE, format!("team_members.{TEAM_KEY} ON DELETE")),
+        (MIXED_CASE, format!("team_members.{TEAM_KEY}")),
+        (NO_POLICIES, "grantees".to_owned()),
+    ]
+}
+
+/// `schema_findings` without the violations whose object is in `excused`.
+fn findings_except(excused: &[String]) -> Vec<(&'static str, String)> {
+    schema_findings()
+        .into_iter()
+        .filter(|(_, object)| !excused.contains(object))
+        .collect()
+}
+
 #[test]
 fn every_foreign_key_finding_names_the_constraint_an_allowance_takes() {
-    assert_eq!(
-        outcome(&constrainer(), SCHEMA),
-        (
-            vec![
-                (
-                    "cascade_into_row_level_security_table",
-                    format!("team_members.{MEMBERSHIP_KEY}")
-                ),
-                (
-                    "cascade_into_row_level_security_table",
-                    "team_members.team_members_team_fkey".to_owned()
-                ),
-                ("row_level_security_without_policies", "grantees".to_owned()),
-            ],
-            vec![]
-        )
-    );
+    assert_eq!(outcome(&constrainer(), SCHEMA), (schema_findings(), vec![]));
 }
 
 #[test]
 fn a_table_allowance_excuses_its_rule_on_that_table_alone() {
     let mut constrainer = constrainer();
-    constrainer.allow_table("row_level_security_without_policies", table("grantees"));
-    constrainer.allow_table(
-        "cascade_into_row_level_security_table",
-        table("team_members"),
-    );
-    let (violations, unused) = outcome(&constrainer, SCHEMA);
+    constrainer.allow_table(NO_POLICIES, table("grantees"));
+    constrainer.allow_table(CASCADE, table("team_members"));
     assert_eq!(
-        violations.iter().map(|(rule, _)| *rule).collect::<Vec<_>>(),
-        [
-            "cascade_into_row_level_security_table",
-            "cascade_into_row_level_security_table"
-        ]
-    );
-    assert_eq!(
-        unused,
-        [
-            "the allowance for cascade_into_row_level_security_table on table 'team_members' excuses no violation"
-        ]
+        outcome(&constrainer, SCHEMA),
+        (
+            findings_except(&["grantees".to_owned()]),
+            vec![format!(
+                "the allowance for {CASCADE} on table 'team_members' excuses no violation"
+            )]
+        )
     );
 }
 
 #[test]
 fn a_foreign_key_allowance_excuses_its_rule_on_that_key_alone() {
     let mut constrainer = constrainer();
-    constrainer.allow_foreign_key(
-        "cascade_into_row_level_security_table",
-        table("team_members"),
-        MEMBERSHIP_KEY,
-    );
+    constrainer.allow_foreign_key(MIXED_CASE, table("team_members"), TEAM_KEY);
     assert_eq!(
         outcome(&constrainer, SCHEMA),
         (
-            vec![
-                (
-                    "cascade_into_row_level_security_table",
-                    "team_members.team_members_team_fkey".to_owned()
-                ),
-                ("row_level_security_without_policies", "grantees".to_owned()),
-            ],
+            findings_except(&[format!("team_members.{TEAM_KEY}")]),
             vec![]
         )
     );
@@ -135,31 +126,80 @@ fn a_foreign_key_allowance_excuses_its_rule_on_that_key_alone() {
 #[test]
 fn a_foreign_key_allowance_that_excuses_nothing_is_reported_unused() {
     for (rule, host, key) in [
-        (
-            "cascade_into_row_level_security_table",
-            "memberships",
-            MEMBERSHIP_KEY,
-        ),
-        (
-            "cascade_into_row_level_security_table",
-            "team_members",
-            "team_members_user_fkey",
-        ),
-        (
-            "row_level_security_without_policies",
-            "team_members",
-            MEMBERSHIP_KEY,
-        ),
+        (MIXED_CASE, "memberships", TEAM_KEY),
+        (MIXED_CASE, "team_members", MEMBERSHIP_KEY),
+        (NO_POLICIES, "team_members", TEAM_KEY),
+        (CASCADE, "team_members", MEMBERSHIP_KEY),
     ] {
         let mut constrainer = constrainer();
         constrainer.allow_foreign_key(rule, table(host), key);
-        let (violations, unused) = outcome(&constrainer, SCHEMA);
-        assert_eq!(violations.len(), 3, "{rule} {host} {key}");
         assert_eq!(
-            unused,
-            [format!(
-                "the allowance for {rule} on foreign key '{key}' of table '{host}' excuses no violation"
-            )]
+            outcome(&constrainer, SCHEMA),
+            (
+                schema_findings(),
+                vec![format!(
+                    "the allowance for {rule} on foreign key '{key}' of table '{host}' excuses no violation"
+                )]
+            ),
+            "{rule} {host} {key}"
+        );
+    }
+}
+
+#[test]
+fn a_referential_action_allowance_excuses_that_action_of_that_key_alone() {
+    for (key, event, excused) in [
+        (MEMBERSHIP_KEY, ReferentialEvent::Update, "ON UPDATE"),
+        (MEMBERSHIP_KEY, ReferentialEvent::Delete, "ON DELETE"),
+        (TEAM_KEY, ReferentialEvent::Delete, "ON DELETE"),
+    ] {
+        let mut constrainer = constrainer();
+        constrainer.allow_referential_action(CASCADE, table("team_members"), key, event);
+        assert_eq!(
+            outcome(&constrainer, SCHEMA),
+            (
+                findings_except(&[format!("team_members.{key} {excused}")]),
+                vec![]
+            ),
+            "{key} {excused}"
+        );
+    }
+}
+
+#[test]
+fn a_referential_action_allowance_that_excuses_nothing_is_reported_unused() {
+    for (rule, host, key, event) in [
+        (CASCADE, "team_members", TEAM_KEY, ReferentialEvent::Update),
+        (
+            CASCADE,
+            "memberships",
+            MEMBERSHIP_KEY,
+            ReferentialEvent::Delete,
+        ),
+        (
+            CASCADE,
+            "team_members",
+            "team_members_user_fkey",
+            ReferentialEvent::Delete,
+        ),
+        (
+            MIXED_CASE,
+            "team_members",
+            TEAM_KEY,
+            ReferentialEvent::Delete,
+        ),
+    ] {
+        let mut constrainer = constrainer();
+        constrainer.allow_referential_action(rule, table(host), key, event);
+        assert_eq!(
+            outcome(&constrainer, SCHEMA),
+            (
+                schema_findings(),
+                vec![format!(
+                    "the allowance for {rule} on the {event} action of foreign key '{key}' of table '{host}' excuses no violation"
+                )]
+            ),
+            "{rule} {host} {key} {event}"
         );
     }
 }
@@ -167,20 +207,18 @@ fn a_foreign_key_allowance_that_excuses_nothing_is_reported_unused() {
 #[test]
 fn an_allowance_left_after_the_finding_is_fixed_fails_validation() {
     let mut constrainer = constrainer();
-    constrainer.allow_table("row_level_security_without_policies", table("grantees"));
-    constrainer.allow_foreign_key(
-        "cascade_into_row_level_security_table",
-        table("team_members"),
-        MEMBERSHIP_KEY,
-    );
-    constrainer.allow_foreign_key(
-        "cascade_into_row_level_security_table",
-        table("team_members"),
-        "team_members_team_fkey",
-    );
+    constrainer.allow_table(NO_POLICIES, table("grantees"));
+    constrainer.allow_foreign_key(MIXED_CASE, table("team_members"), TEAM_KEY);
+    for (key, event) in [
+        (MEMBERSHIP_KEY, ReferentialEvent::Delete),
+        (MEMBERSHIP_KEY, ReferentialEvent::Update),
+        (TEAM_KEY, ReferentialEvent::Delete),
+    ] {
+        constrainer.allow_referential_action(CASCADE, table("team_members"), key, event);
+    }
     assert!(constrainer.validate_schema(&parse(SCHEMA)).is_ok());
     let fixed = SCHEMA
-        .replace("ON UPDATE CASCADE ON DELETE CASCADE", "")
+        .replace("ON UPDATE CASCADE ON DELETE CASCADE", "ON DELETE CASCADE")
         .replace(
             "CREATE TABLE memberships",
             "CREATE POLICY grantees_read ON grantees FOR SELECT TO app USING (TRUE);
@@ -191,9 +229,9 @@ fn an_allowance_left_after_the_finding_is_fixed_fails_validation() {
     assert_eq!(
         unused,
         [
-            "the allowance for row_level_security_without_policies on table 'grantees' excuses no violation".to_owned(),
+            format!("the allowance for {NO_POLICIES} on table 'grantees' excuses no violation"),
             format!(
-                "the allowance for cascade_into_row_level_security_table on foreign key '{MEMBERSHIP_KEY}' of table 'team_members' excuses no violation"
+                "the allowance for {CASCADE} on the ON UPDATE action of foreign key '{MEMBERSHIP_KEY}' of table 'team_members' excuses no violation"
             ),
         ]
     );

@@ -1,6 +1,6 @@
 //! Submodule defining the `Reporter` through which rules raise violations.
 
-use std::{borrow::Cow, ops::ControlFlow};
+use std::{borrow::Cow, fmt::Write, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
@@ -17,7 +17,7 @@ use crate::{
     deployment::Deployment,
     error::{
         AllowedObject, Error, FunctionAllowance, Interruption, Location, PolicySite,
-        SchemaAllowance, StatementAllowance, StatementSite, Violation,
+        ReferentialEvent, SchemaAllowance, StatementAllowance, StatementSite, Violation,
     },
     lint::{Level, RuleMetadata},
 };
@@ -52,6 +52,7 @@ impl<'db, DB: DatabaseLike> ResolvedAllowance<'db, DB> {
                 .map(Relation::MaterializedView),
             AllowedObject::Table
             | AllowedObject::ForeignKey(_)
+            | AllowedObject::ReferentialAction { .. }
             | AllowedObject::Index(_)
             | AllowedObject::Policy(_) => database
                 .table_by_target(target, case)
@@ -284,19 +285,65 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         message: String,
         resolution: String,
     ) -> Result<(), Interruption> {
+        self.foreign_key_or_action(foreign_key, None, message, resolution)
+    }
+
+    /// Reports a violation on the referential action a foreign key takes on
+    /// `event`, unless an allowance for this rule names that action of that
+    /// constraint. An allowance naming the whole foreign key does not excuse
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interruption::Lookup`] when the key's table is not in the
+    /// schema, and [`Interruption::Halted`] when the caller needs no further
+    /// violations.
+    pub fn referential_action(
+        &mut self,
+        foreign_key: &DB::ForeignKey,
+        event: ReferentialEvent,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
+        self.foreign_key_or_action(foreign_key, Some(event), message, resolution)
+    }
+
+    /// Reports a violation on `foreign_key`, or on the referential action it
+    /// takes on `event` when there is one, unless an allowance for this rule
+    /// names exactly that.
+    fn foreign_key_or_action(
+        &mut self,
+        foreign_key: &DB::ForeignKey,
+        event: Option<ReferentialEvent>,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
         let host = foreign_key.host_table(self.database);
         let name = foreign_key.constraint_name(self.database)?;
         if self.excused(|allowance| {
-            allowance.names_table(host)
-                && matches!(allowance.object, AllowedObject::ForeignKey(allowed) if Some(allowed.as_str()) == name.as_deref())
+            let allowed = match (allowance.object, event) {
+                (AllowedObject::ForeignKey(allowed), None) => allowed,
+                (
+                    AllowedObject::ReferentialAction {
+                        foreign_key: allowed,
+                        event: allowed_event,
+                    },
+                    Some(event),
+                ) if *allowed_event == event => allowed,
+                _ => return false,
+            };
+            allowance.names_table(host) && Some(allowed.as_str()) == name.as_deref()
         }) {
             return Ok(());
         }
         let host = host.table_name();
-        let object = match name {
+        let mut object = match name {
             Some(name) => format!("{host}.{name}"),
             None => format!("{host} (unnamed foreign key)"),
         };
+        if let Some(event) = event {
+            write!(object, " {event}").expect("writing to a String does not fail");
+        }
         self.emit(
             Location::ForeignKey(Box::new(foreign_key.clone())),
             object,

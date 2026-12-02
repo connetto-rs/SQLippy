@@ -9,7 +9,7 @@ use sqlparser::ast::Statement;
 use crate::{
     deployment::Deployment,
     engine::Engine,
-    error::{AllowedObject, Error, InactiveRule},
+    error::{AllowedObject, Error, InactiveRule, ReferentialEvent},
     lint::{Level, LintGroup, RegisteredRule},
     traits::{
         ColumnRule, ForeignKeyRule, FunctionRule, QueryRule, SchemaRule, ScriptRule, TableRule,
@@ -157,7 +157,44 @@ pub trait Constrainer: Default {
     /// Excuses the violations of a rule reported on one foreign key of a
     /// table, named by its constraint name as PostgreSQL stores it. A key
     /// declared without a name goes by the one PostgreSQL generates, such as
-    /// `posts_author_id_fkey`, which the violation's object shows.
+    /// `posts_author_id_fkey`, which the violation's object shows. A violation
+    /// on one referential action of the key takes
+    /// [`Constrainer::allow_referential_action`] instead.
+    ///
+    /// An allowance that excuses nothing is reported as
+    /// [`Error::UnusedAllowance`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use sqlippy::prelude::*;
+    /// use sqlparser::dialect::PostgreSqlDialect;
+    ///
+    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    ///     "CREATE TABLE users (id INT PRIMARY KEY);
+    ///      CREATE TABLE posts (author_id INT, CONSTRAINT \"PostsAuthor\" FOREIGN KEY (author_id) REFERENCES users (id));",
+    /// )
+    /// .unwrap();
+    /// let mut constrainer: GenericConstrainer<ParserDB> = MixedCaseForeignKeyName::default().into();
+    /// constrainer.allow_foreign_key(
+    ///     "mixed_case_foreign_key_name",
+    ///     TargetName::new("posts", false),
+    ///     "PostsAuthor",
+    /// );
+    /// assert!(constrainer.validate_schema(&database).is_ok());
+    /// ```
+    fn allow_foreign_key(&mut self, rule: &str, table: TargetName<'_>, foreign_key: &str) {
+        self.constrainer_mut().allow(
+            rule,
+            table,
+            AllowedObject::ForeignKey(foreign_key.to_owned()),
+        );
+    }
+
+    /// Excuses the violations of a rule reported on the referential action
+    /// one foreign key of a table takes on `event`, with the key named as in
+    /// [`Constrainer::allow_foreign_key`]. The other action of the key stays
+    /// reported until an allowance of its own excuses it.
     ///
     /// An allowance that excuses nothing is reported as
     /// [`Error::UnusedAllowance`].
@@ -180,18 +217,28 @@ pub trait Constrainer: Default {
     /// let mut constrainer: GenericConstrainer<ParserDB> =
     ///     CascadeIntoRowLevelSecurityTable::default().into();
     /// constrainer.set_deployment(Deployment::default().with_app_role("app"));
-    /// constrainer.allow_foreign_key(
+    /// constrainer.allow_referential_action(
     ///     "cascade_into_row_level_security_table",
     ///     TargetName::new("posts", false),
     ///     "posts_author_id_fkey",
+    ///     ReferentialEvent::Delete,
     /// );
     /// assert!(constrainer.validate_schema(&database).is_ok());
     /// ```
-    fn allow_foreign_key(&mut self, rule: &str, table: TargetName<'_>, foreign_key: &str) {
+    fn allow_referential_action(
+        &mut self,
+        rule: &str,
+        table: TargetName<'_>,
+        foreign_key: &str,
+        event: ReferentialEvent,
+    ) {
         self.constrainer_mut().allow(
             rule,
             table,
-            AllowedObject::ForeignKey(foreign_key.to_owned()),
+            AllowedObject::ReferentialAction {
+                foreign_key: foreign_key.to_owned(),
+                event,
+            },
         );
     }
 

@@ -6,18 +6,18 @@ use sqlparser::ast::{CreatePolicyCommand, ReferentialAction};
 use crate::{
     deployment::Declaration,
     engine::Engine,
-    error::Interruption,
+    error::{Interruption, ReferentialEvent},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::policy_support::{acting, client_roles},
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
 
-/// Struct defining a rule that reports a foreign key whose referential
-/// action lets a client role change rows of a row-level-security table
-/// behind its policies. `ON DELETE CASCADE` is reported where a policy
-/// governs `DELETE`, and `SET NULL`, `SET DEFAULT` or `ON UPDATE CASCADE`
-/// where a policy governs `UPDATE`, each when a declared app or anonymous
-/// role, or `PUBLIC`, holds the privilege that sets the action off.
+/// Struct defining a rule that reports a referential action of a foreign key
+/// that lets a client role change rows of a row-level-security table behind
+/// its policies. `ON DELETE CASCADE` is reported where a policy governs
+/// `DELETE`, and `SET NULL`, `SET DEFAULT` or `ON UPDATE CASCADE` where a
+/// policy governs `UPDATE`, each when a declared app or anonymous role, or
+/// `PUBLIC`, holds the privilege that sets the action off.
 ///
 /// Referential actions bypass row-level security, so a client deleting a
 /// parent row, or updating its referenced columns, removes or rewrites child
@@ -27,6 +27,9 @@ use crate::{
 /// referenced columns for an `ON UPDATE` action, granted to the role or to a
 /// role it inherits. A `SECURITY DEFINER` function or trigger that changes
 /// the referenced table on a client's behalf is not followed.
+///
+/// The `ON DELETE` and `ON UPDATE` actions of a key are separate findings,
+/// each excused by its own [`Constrainer::allow_referential_action`].
 ///
 /// The rule does not run on SQLite, which has no row-level security
 /// policies, and is inactive until the deployment declares a client role.
@@ -108,11 +111,17 @@ CREATE POLICY children_delete ON children FOR DELETE USING (false);",
     }
 }
 
-/// The command whose policies a referential action bypasses on the
-/// referencing rows, or `None` when the action rewrites no row.
-fn bypassed_command(action: ReferentialAction, on_delete: bool) -> Option<CreatePolicyCommand> {
+/// The command whose policies the referential action taken on `event`
+/// bypasses on the referencing rows, or `None` when the action rewrites no
+/// row.
+fn bypassed_command(
+    action: ReferentialAction,
+    event: ReferentialEvent,
+) -> Option<CreatePolicyCommand> {
     match action {
-        ReferentialAction::Cascade if on_delete => Some(CreatePolicyCommand::Delete),
+        ReferentialAction::Cascade if event == ReferentialEvent::Delete => {
+            Some(CreatePolicyCommand::Delete)
+        }
         ReferentialAction::Cascade | ReferentialAction::SetNull | ReferentialAction::SetDefault => {
             Some(CreatePolicyCommand::Update)
         }
@@ -135,13 +144,13 @@ impl<DB: DatabaseLike> ForeignKeyRule for CascadeIntoRowLevelSecurityTable<DB> {
         }
         let parent = foreign_key.referenced_table(database)?;
         let parent_name = parent.table_name();
+        let name = host.table_name();
         let clients = client_roles(database, reporter.deployment());
-        let mut bypassed = Vec::new();
-        for (event, action, on_delete) in [
-            ("ON DELETE", foreign_key.on_delete(database), true),
-            ("ON UPDATE", foreign_key.on_update(database), false),
+        for (event, action) in [
+            (ReferentialEvent::Delete, foreign_key.on_delete(database)),
+            (ReferentialEvent::Update, foreign_key.on_update(database)),
         ] {
-            let Some(command) = bypassed_command(action, on_delete) else {
+            let Some(command) = bypassed_command(action, event) else {
                 continue;
             };
             let governed = host.policies(database)?.any(|policy| {
@@ -151,40 +160,35 @@ impl<DB: DatabaseLike> ForeignKeyRule for CascadeIntoRowLevelSecurityTable<DB> {
                 continue;
             }
             let mut triggering = Vec::new();
-            for (name, role) in &clients {
+            for (role_name, role) in &clients {
                 let held = parent.privileges(acting(*role), database)?;
-                let sets_off = if on_delete {
-                    held.delete
-                } else {
-                    foreign_key
+                let sets_off = match event {
+                    ReferentialEvent::Delete => held.delete,
+                    ReferentialEvent::Update => foreign_key
                         .referenced_columns(database)?
-                        .any(|column| held.update.on_column(column))
+                        .any(|column| held.update.on_column(column)),
                 };
                 if sets_off {
-                    triggering.push(name.as_str());
+                    triggering.push(role_name.as_str());
                 }
             }
             if triggering.is_empty() {
                 continue;
             }
-            let verb = if on_delete { "delete from" } else { "update" };
-            bypassed.push(format!(
-                "{event} {action} bypasses its {command} policies when {} may {verb} '{parent_name}'",
-                triggering.join(" or ")
-            ));
+            let verb = match event {
+                ReferentialEvent::Delete => "delete from",
+                ReferentialEvent::Update => "update",
+            };
+            reporter.referential_action(
+                foreign_key,
+                event,
+                format!(
+                    "{event} {action} of a foreign key of '{name}' rewrites its rows without row-level security, bypassing its {command} policies when {} may {verb} '{parent_name}'.",
+                    triggering.join(" or ")
+                ),
+                format!("Declare {event} RESTRICT or NO ACTION and change rows of '{name}' through its policies, keep the privilege on '{parent_name}' from client roles, or allow it with `allow_referential_action` if the action is intended."),
+            )?;
         }
-        if bypassed.is_empty() {
-            return Ok(());
-        }
-        let name = host.table_name();
-        reporter.foreign_key(
-            foreign_key,
-            format!(
-                "A foreign key of '{name}' rewrites its rows without row-level security: {}.",
-                bypassed.join(", ")
-            ),
-            format!("Use RESTRICT or NO ACTION and change rows of '{name}' through its policies, keep the privilege on '{parent_name}' from client roles, or allow it with `allow_foreign_key` if the action is intended."),
-        )?;
         Ok(())
     }
 }

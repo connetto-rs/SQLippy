@@ -146,6 +146,26 @@ impl StatementSite {
     }
 }
 
+/// The change to a referenced row that sets off a foreign key's referential
+/// action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferentialEvent {
+    /// Deleting the referenced row, which sets off the `ON DELETE` action.
+    Delete,
+    /// Updating the referenced columns, which sets off the `ON UPDATE`
+    /// action.
+    Update,
+}
+
+impl Display for ReferentialEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Delete => "ON DELETE",
+            Self::Update => "ON UPDATE",
+        })
+    }
+}
+
 /// The schema object a [`SchemaAllowance`] names on its relation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AllowedObject {
@@ -157,6 +177,14 @@ pub enum AllowedObject {
     MaterializedView,
     /// A foreign key of the table, by its constraint name.
     ForeignKey(String),
+    /// The referential action a foreign key of the table, by its constraint
+    /// name, takes on `event`.
+    ReferentialAction {
+        /// The constraint name of the foreign key.
+        foreign_key: String,
+        /// The change to a referenced row that sets the action off.
+        event: ReferentialEvent,
+    },
     /// An index of the table, or the unique constraint that owns one, by its
     /// name.
     Index(String),
@@ -171,6 +199,12 @@ impl Display for AllowedObject {
             Self::View => formatter.write_str("view"),
             Self::MaterializedView => formatter.write_str("materialized view"),
             Self::ForeignKey(name) => write!(formatter, "foreign key '{name}'"),
+            Self::ReferentialAction { foreign_key, event } => {
+                write!(
+                    formatter,
+                    "the {event} action of foreign key '{foreign_key}'"
+                )
+            }
             Self::Index(name) => write!(formatter, "index '{name}'"),
             Self::Policy(name) => write!(formatter, "policy '{name}'"),
         }
@@ -214,7 +248,10 @@ impl Display for SchemaAllowance {
             AllowedObject::Table | AllowedObject::View | AllowedObject::MaterializedView => {
                 write!(formatter, " '{relation}'")?;
             }
-            AllowedObject::ForeignKey(_) | AllowedObject::Index(_) | AllowedObject::Policy(_) => {
+            AllowedObject::ForeignKey(_)
+            | AllowedObject::ReferentialAction { .. }
+            | AllowedObject::Index(_)
+            | AllowedObject::Policy(_) => {
                 write!(formatter, " of table '{relation}'")?;
             }
         }
