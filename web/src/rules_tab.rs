@@ -5,7 +5,6 @@ use std::cmp::Reverse;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use dioxus_code::{Code, SourceCode};
 use dioxus_code_editor::{CodeEditor, Language};
 use dioxus_free_icons::Icon;
 use dioxus_free_icons::icons::fa_solid_icons::{
@@ -125,27 +124,10 @@ pub fn RulesTab(selected: Option<String>) -> Element {
             }
             match opened {
                 Some(rule) => rsx! { RulePage { key: "{rule.name}", rule: rule.clone() } },
-                None => rsx! { RulesOverview { rules: rules.clone(), group, facet } },
+                None => rsx! { RulesOverview { rules: rules.clone(), facet } },
             }
         }
     }
-}
-
-/// The crate's README example, which runs as a doctest.
-const README: &str = include_str!("../../README.md");
-
-/// The dependencies the README example needs.
-const DEPENDENCIES: &str = r#"[dependencies]
-sqlippy = { git = "https://github.com/connetto-rs/SQLippy" }
-sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs" }"#;
-
-/// The first Rust block of the README.
-fn readme_example() -> &'static str {
-    let start = README
-        .find("```rust\n")
-        .map_or(0, |fence| fence + "```rust\n".len());
-    let length = README[start..].find("\n```").unwrap_or(0);
-    &README[start..start + length]
 }
 
 /// A property the index can be narrowed to, besides the group and the search.
@@ -227,48 +209,13 @@ fn facet_sections(rules: &[CatalogEntry]) -> [(&'static str, Vec<(Facet, usize)>
     sections
 }
 
-/// What a group holds.
-const fn group_meaning(group: LintGroup) -> &'static str {
-    match group {
-        LintGroup::Correctness => "Schemas that are outright wrong or useless.",
-        LintGroup::Suspicious => "Schemas that are most likely wrong.",
-        LintGroup::Perf => "Schemas that can be written to run faster.",
-        LintGroup::Complexity => "Schemas that can be written more simply.",
-        LintGroup::Style => "Conventions a schema should follow.",
-        LintGroup::Pedantic => "Strict checks with occasional false positives.",
-        LintGroup::Restriction => "Checks that only some projects want.",
-    }
-}
-
-/// The rules page before any rule is opened. Every group and facet narrows
-/// the index.
+/// The rules page before any rule is opened. Every facet narrows the index.
 #[component]
-fn RulesOverview(
-    rules: Rc<Vec<CatalogEntry>>,
-    group: Signal<Option<LintGroup>>,
-    facet: Signal<Option<Facet>>,
-) -> Element {
-    let (mut group, mut facet) = (group, facet);
+fn RulesOverview(rules: Rc<Vec<CatalogEntry>>, facet: Signal<Option<Facet>>) -> Element {
+    let mut facet = facet;
     let sections = facet_sections(&rules);
     rsx! {
         section { class: "rule-overview",
-            h3 { class: "overview-heading", "Groups" }
-            ul { class: "rule-overview-groups",
-                for heading in LintGroup::ALL {
-                    li { key: "{heading}",
-                        button {
-                            class: if group() == Some(heading) { "pill group-pill active {group_tone(heading)}" } else { "pill group-pill {group_tone(heading)}" },
-                            onclick: move |_| group.set(Some(heading)),
-                            GroupIcon { group: heading }
-                            "{heading}"
-                        }
-                        span { class: "group-meaning", "{group_meaning(heading)}" }
-                        span { class: "group-count",
-                            "{rules.iter().filter(|rule| rule.group == heading).count()} rules, {heading.default_level()} by default"
-                        }
-                    }
-                }
-            }
             div { class: "facet-grid",
                 for (heading, counts) in sections {
                     div { key: "{heading}", class: "facet-block",
@@ -283,16 +230,6 @@ fn RulesOverview(
                         }
                     }
                 }
-            }
-            h3 { class: "overview-heading", "Get started" }
-            p {
-                "Add SQLippy and the parser it reads, then check a parsed schema. Levels change per group or per rule, and the "
-                code { "allow_*" }
-                " methods excuse one reviewed finding."
-            }
-            pre { class: "dependencies", code { "{DEPENDENCIES}" } }
-            div { class: "readme-example",
-                Code { src: SourceCode::new(Language::Rust, readme_example()), theme: code_theme() }
             }
             p { class: "propose-row",
                 "Missing a check? "
@@ -489,7 +426,7 @@ fn ExamplePanel(
 
 #[cfg(test)]
 mod tests {
-    use super::{facet_sections, readme_example};
+    use super::facet_sections;
     use crate::catalog::catalog;
 
     #[test]
@@ -502,13 +439,5 @@ mod tests {
                 assert_eq!(count, kept, "{heading}: {}", facet.label());
             }
         }
-    }
-
-    #[test]
-    fn the_readme_example_is_the_whole_first_rust_block() {
-        let example = readme_example();
-        assert!(example.starts_with("use sqlippy::prelude::*;"));
-        assert!(example.trim_end().ends_with('}'));
-        assert!(!example.contains("```"));
     }
 }

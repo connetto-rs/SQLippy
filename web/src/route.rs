@@ -10,6 +10,8 @@ pub enum Route {
     Playground,
     /// The rule list, with one rule opened when named.
     Rules(Option<String>),
+    /// How to run SQLippy from Rust.
+    GetStarted,
 }
 
 impl Route {
@@ -19,6 +21,7 @@ impl Route {
         match path.split_once('/') {
             Some(("rules", name)) if !name.is_empty() => Self::Rules(Some(name.to_owned())),
             _ if path == "rules" || path.starts_with("rules/") => Self::Rules(None),
+            _ if path == "start" => Self::GetStarted,
             _ => Self::Playground,
         }
     }
@@ -29,6 +32,7 @@ impl Route {
             Self::Playground => "#/".to_owned(),
             Self::Rules(None) => "#/rules".to_owned(),
             Self::Rules(Some(name)) => format!("#/rules/{name}"),
+            Self::GetStarted => "#/start".to_owned(),
         }
     }
 }
@@ -47,4 +51,21 @@ pub fn use_route() -> Signal<Route> {
         }
     });
     route
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Route;
+
+    #[test]
+    fn every_route_reads_back_from_its_href() {
+        for route in [
+            Route::Playground,
+            Route::Rules(None),
+            Route::Rules(Some("tautological_check".to_owned())),
+            Route::GetStarted,
+        ] {
+            assert_eq!(Route::parse(&route.href()), route);
+        }
+    }
 }
