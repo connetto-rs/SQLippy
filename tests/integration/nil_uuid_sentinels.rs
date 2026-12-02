@@ -54,6 +54,7 @@ fn every_test_against_the_nil_uuid_is_reported() {
         format!("installation_id = ({NIL})"),
         format!("installation_id IS DISTINCT FROM {NIL}"),
         format!("installation_id IS NOT DISTINCT FROM {NIL}"),
+        format!("(installation_id, id) = ({NIL}, id)"),
         format!("installation_id IN (id, {NIL})"),
         format!("installation_id NOT IN ({NIL})"),
         format!("{NIL} IN (SELECT installation_id FROM docs)"),

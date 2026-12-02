@@ -16,7 +16,7 @@ use crate::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         function_reach_support::{calls_builtin, split},
         literal_support::string_value,
-        policy_support::conjuncts,
+        policy_support::{compared_fields, conjuncts},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -234,7 +234,8 @@ fn is_nullif_of_nil(function: &Function, engine: Engine) -> bool {
         )
 }
 
-/// Whether `expression` tests a value against the nil UUID on `engine`.
+/// Whether `expression` tests a value against the nil UUID on `engine`, a
+/// row value field by field.
 fn tests_nil(expression: &Expr, engine: Engine) -> bool {
     match expression {
         Expr::BinaryOp {
@@ -243,7 +244,9 @@ fn tests_nil(expression: &Expr, engine: Engine) -> bool {
             right,
         }
         | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => is_nil(left) || is_nil(right),
+        | Expr::IsNotDistinctFrom(left, right) => compared_fields(left, right)
+            .into_iter()
+            .any(|(left, right)| is_nil(left) || is_nil(right)),
         Expr::In { expr, target, .. } => {
             is_nil(expr) || matches!(target, InTarget::List(list) if list.iter().any(is_nil))
         }

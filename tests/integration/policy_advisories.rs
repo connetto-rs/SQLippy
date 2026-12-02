@@ -202,6 +202,10 @@ fn unindexed_columns_filtered_by_the_caller_are_reported() {
             "owner = current_setting('app.user_id', true)",
         ),
         (
+            "CREATE POLICY p ON docs USING ((owner, id) = (current_setting('app.user_id', true), 1));",
+            "(owner, id) = (current_setting('app.user_id', true), 1)",
+        ),
+        (
             "CREATE POLICY p ON docs USING (current_user >= docs.owner AND owner = current_user);",
             "current_user >= docs.owner",
         ),
@@ -278,6 +282,8 @@ fn an_index_behind_columns_the_conjunction_pins_serves_the_filter() {
     for sql in [
         "CREATE INDEX docs_team_owner ON docs (team, owner);
          CREATE POLICY p ON docs USING (team = 7 AND owner = current_user);",
+        "CREATE INDEX docs_team_owner ON docs (team, owner);
+         CREATE POLICY p ON docs USING ((team, id) = (7, 1) AND owner = current_user);",
         "CREATE INDEX docs_team_owner ON docs (team, owner);
          CREATE POLICY p ON docs USING (owner = current_user AND (docs.team = '7'::INT));",
         "CREATE INDEX docs_team_owner ON docs (team, owner);

@@ -9,7 +9,7 @@ use sql_traits::{
     },
     utils::walk::walk,
 };
-use sqlparser::ast::{BinaryOperator, Expr, Value, Visitor};
+use sqlparser::ast::{Expr, Value, Visitor};
 
 use crate::{
     error::Interruption,
@@ -20,7 +20,7 @@ use crate::{
         key_support::checked_whenever_set,
         literal_support::literal,
         null_support::may_hold_null,
-        policy_support::conjuncts,
+        policy_support::{conjuncts, equated},
     },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };
@@ -32,10 +32,10 @@ rule_definition!(
     /// A column is homogeneous in three spellings.
     ///
     /// - Its default is a literal other than `NULL` and a top-level conjunct
-    ///   `column = literal` of a validated check of its table holds it there,
-    ///   in either operand order, compared through parentheses and casts. A
-    ///   check added `NOT VALID` fixes nothing, since rows stored before it
-    ///   may hold any value.
+    ///   `column = literal` of a validated check of its table, or a field of a
+    ///   row-value equality there, holds it there, in either operand order,
+    ///   compared through parentheses and casts. A check added `NOT VALID`
+    ///   fixes nothing, since rows stored before it may hold any value.
     /// - It is generated, stored or virtual, as a literal other than `NULL`
     ///   under parentheses, casts and a sign.
     /// - An enforced and validated foreign key pairs it with a homogeneous
@@ -152,19 +152,14 @@ struct Homogeneous<'db, C> {
     nullable: bool,
 }
 
-/// Whether `conjunct` is `column = fixed` in either operand order, the
-/// literal compared through parentheses and casts.
+/// Whether `conjunct` equates `column` with `fixed` in either operand order,
+/// alone or as a field of a row value, the literal compared through
+/// parentheses and casts.
 fn fixes(conjunct: &Expr, column: &str, fixed: &Value) -> bool {
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = conjunct
-    else {
-        return false;
-    };
-    (names_cast_column(left, column) && literal(right) == Some(fixed))
-        || (names_cast_column(right, column) && literal(left) == Some(fixed))
+    equated(conjunct).into_iter().any(|(left, right)| {
+        (names_cast_column(left, column) && literal(right) == Some(fixed))
+            || (names_cast_column(right, column) && literal(left) == Some(fixed))
+    })
 }
 
 /// Whether a validated check of the table of `column` holds it to `fixed`.

@@ -90,6 +90,13 @@ fn a_definer_taking_the_acting_user_is_reported() {
             ),
             "member = who",
         ),
+        (
+            definer(
+                "team_docs(who TEXT, wanted INT) RETURNS SETOF TEXT",
+                "SELECT body FROM public.docs WHERE (owner, team) = (who, wanted)",
+            ),
+            "(owner, team) = (who, wanted)",
+        ),
     ] {
         let found = reported(&function);
         assert_eq!(found.len(), 1, "{function}");

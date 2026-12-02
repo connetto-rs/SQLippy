@@ -21,7 +21,7 @@ use crate::rules::{
     closed_set_support::stored_name,
     ladder_support::{listed_arguments, plain},
     literal_support::{literal, string_value},
-    policy_support::{conjuncts, disjuncts, is_column_reference, unnested, unwrapped},
+    policy_support::{conjuncts, disjuncts, equated, is_column_reference, unnested, unwrapped},
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -587,19 +587,25 @@ fn rejects_unset(condition: &Expr) -> bool {
 }
 
 /// Whether a conjunct of `condition` compares the setting `setting` reads
-/// with a strict comparison or tests it with `IN`, so that the conjunct is
-/// not true while the setting is `NULL`.
+/// with a strict comparison, alone or as a field of a row-value equality, or
+/// tests it with `IN`, so that the conjunct is not true while the setting
+/// is `NULL`.
 fn rejected(condition: &Expr, setting: &Expr) -> bool {
     let reads =
         |operand: &Expr| setting_read(unwrapped(operand)).is_some_and(|(read, _)| read == setting);
     conjuncts(condition)
         .into_iter()
         .any(|conjunct| match unnested(conjunct) {
+            equality @ Expr::BinaryOp {
+                op: BinaryOperator::Eq,
+                ..
+            } => equated(equality)
+                .into_iter()
+                .any(|(left, right)| reads(left) || reads(right)),
             Expr::BinaryOp {
                 left,
                 op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
+                    BinaryOperator::NotEq
                     | BinaryOperator::Lt
                     | BinaryOperator::LtEq
                     | BinaryOperator::Gt
@@ -1586,23 +1592,15 @@ fn row_meets<C: Columns>(
 }
 
 /// Whether a conjunct of `context` fixes a column `tested` accepts to the
-/// literal `fixed` with `=`, written on either side.
+/// literal `fixed` with `=`, written on either side, alone or as a field of
+/// a row value.
 fn pinned(context: &[&Expr], tested: impl Fn(&Expr) -> bool, fixed: &Value) -> bool {
-    context.iter().any(|conjunct| {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = unnested(conjunct)
-        else {
-            return false;
-        };
-        [(left, right), (right, left)]
-            .into_iter()
-            .any(|(column, value)| {
-                is_column(column) && tested(column) && literal(value) == Some(fixed)
-            })
-    })
+    context
+        .iter()
+        .copied()
+        .flat_map(equated)
+        .flat_map(|(left, right)| [(left, right), (right, left)])
+        .any(|(column, value)| is_column(column) && tested(column) && literal(value) == Some(fixed))
 }
 
 /// Whether every value `narrower` yields is one `wider` yields, whatever

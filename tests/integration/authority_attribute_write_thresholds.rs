@@ -152,6 +152,24 @@ fn reversed_threshold_comparisons_are_reported() {
 }
 
 #[test]
+fn a_credential_compared_as_a_row_value_field_is_read() {
+    let rowed = schema("writer").replace(
+        "g.user_id = current_setting('app.user_id', true)::uuid",
+        "(g.user_id, g.doc_id) = (current_setting('app.user_id', true)::uuid, g.doc_id)",
+    );
+    assert_eq!(findings(&rowed), 1);
+}
+
+#[test]
+fn an_attribute_tested_as_a_row_value_field_is_read() {
+    let rowed = schema("writer").replace(
+        "WHERE d.writers_can_share AND",
+        "WHERE (d.writers_can_share, d.id) = (true, d.id) AND",
+    );
+    assert_eq!(findings(&rowed), 1);
+}
+
+#[test]
 fn parameter_names_use_postgresql_identifier_folding() {
     for reference in ["\"min_role\"", "DOCS_WITH.\"min_role\""] {
         let sql = schema("writer")

@@ -22,7 +22,7 @@ use crate::{
         literal_support::text_literal,
         not_in_support::{factors, null_extended},
         null_support::may_hold_null,
-        policy_support::{conjuncts, unnested},
+        policy_support::{compared_fields, conjuncts, unnested},
         type_support::user_type_named,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },
@@ -40,8 +40,8 @@ schema_rule!(
     /// set, since rows stored before it may hold other labels. An operand is
     /// a column or a function parameter, and a text parameter takes the set
     /// of the operand it is compared with. The disjunction is built from
-    /// `=`, `<>`, `[NOT] IN` over literals of the set, `AND`, `OR` and
-    /// `NOT`, and holds an `OR`.
+    /// `=` and `<>`, row values compared field by field, `[NOT] IN` over
+    /// literals of the set, `AND`, `OR` and `NOT`, and holds an `OR`.
     /// It is evaluated for every pair of labels and must answer as the
     /// comparison does for each, a disjunction answering as `=` or `<>` not
     /// counting. The rule then evaluates the operands' `NULL` values, which a
@@ -398,16 +398,27 @@ impl<DB: DatabaseLike> Builder<'_, '_, '_, DB> {
                 .map(|inner| Formula::Not(Box::new(inner))),
             Expr::BinaryOp {
                 left,
-                op: BinaryOperator::Eq,
+                op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq),
                 right,
-            } => self.equality(left, right)?,
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::NotEq,
-                right,
-            } => self
-                .equality(left, right)?
-                .map(|inner| Formula::Not(Box::new(inner))),
+            } => {
+                let mut equalities = Vec::new();
+                for (left, right) in compared_fields(left, right) {
+                    let Some(equality) = self.equality(left, right)? else {
+                        return Ok(None);
+                    };
+                    equalities.push(equality);
+                }
+                let equal = if equalities.len() == 1 {
+                    equalities.remove(0)
+                } else {
+                    Formula::All(equalities)
+                };
+                Some(if *op == BinaryOperator::NotEq {
+                    Formula::Not(Box::new(equal))
+                } else {
+                    equal
+                })
+            }
             Expr::In {
                 expr,
                 target: InTarget::List(list),

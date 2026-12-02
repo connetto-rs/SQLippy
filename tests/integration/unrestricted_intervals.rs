@@ -88,6 +88,7 @@ fn columns_restricted_to_one_class_pass() {
         "INTERVAL CHECK (period = date_trunc('day', period) AND '0'::INTERVAL = date_trunc('month', period))",
         "INTERVAL CHECK (extract(day FROM period) = 0 AND extract(hour FROM period) = 0 AND extract(minute FROM period) = 0 AND extract(second FROM period) = 0)",
         "INTERVAL CHECK (date_part('year', period) = 0 AND date_part('month', period) = 0 AND date_part('day', period) = 0)",
+        "INTERVAL CHECK ((date_part('year', period), date_part('month', period), date_part('day', period)) = (0, 0, 0))",
         "INTERVAL CHECK (extract(year FROM period) = 0 AND extract(month FROM period) = 0 AND date_trunc('day', period) = period)",
         "INTERVAL CHECK (extract(day FROM period) = 0 AND extract(hour FROM period) = 0 AND extract(minute FROM period) = 0 AND extract(milliseconds FROM period) = 0)",
         "INTERVAL CHECK (extract(day FROM period) = 0 AND extract(hour FROM period) = 0 AND extract(minute FROM period) = 0 AND extract(microseconds FROM period) = 0)",

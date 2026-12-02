@@ -17,6 +17,7 @@ use crate::{
         closed_set_support::names_column,
         key_support::holds_through_references,
         literal_support::{literal, string_value},
+        policy_support::compared_fields,
     },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };
@@ -194,9 +195,23 @@ fn holds(expression: &Expr, column: &str, value: Rank) -> Option<bool> {
             op: UnaryOperator::Not,
             expr,
         } => holds(expr, column, value).map(|holds| !holds),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        }
+        | Expr::IsNotDistinctFrom(left, right) => all(compared_fields(left, right)
+            .into_iter()
+            .map(|(left, right)| compared(left, &BinaryOperator::Eq, right))),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::NotEq,
+            right,
+        }
+        | Expr::IsDistinctFrom(left, right) => any(compared_fields(left, right)
+            .into_iter()
+            .map(|(left, right)| compared(left, &BinaryOperator::NotEq, right))),
         Expr::BinaryOp { left, op, right } => compared(left, op, right),
-        Expr::IsNotDistinctFrom(left, right) => compared(left, &BinaryOperator::Eq, right),
-        Expr::IsDistinctFrom(left, right) => compared(left, &BinaryOperator::NotEq, right),
         Expr::IsNotNull { expr: inner, .. } if names_column(inner, column) => Some(true),
         Expr::IsNull { expr: inner, .. } if names_column(inner, column) => Some(false),
         Expr::Between {

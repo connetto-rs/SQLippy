@@ -18,7 +18,7 @@ use sqlparser::ast::{
 };
 
 use crate::rules::{
-    policy_support::{is_column_reference, unnested},
+    policy_support::{equated, is_column_reference, unnested},
     statement_support::OwnLevel,
 };
 
@@ -61,20 +61,26 @@ pub(crate) fn read_columns<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 }
 
 /// Calls `visit` with each column side and other side a comparison an index
-/// can serve may have.
+/// can serve may have, a row-value equality as one equality per field.
 pub(crate) fn comparison_sides(
     expression: &Expr,
     mut visit: impl FnMut(&Expr, Side<'_>) -> Result<(), LookupError>,
 ) -> Result<(), LookupError> {
     match expression {
         Expr::BinaryOp {
+            op: BinaryOperator::Eq,
+            ..
+        } => {
+            for (left, right) in equated(expression) {
+                visit(left, Side::Expr(right))?;
+                visit(right, Side::Expr(left))?;
+            }
+            Ok(())
+        }
+        Expr::BinaryOp {
             left,
             op:
-                BinaryOperator::Eq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq,
+                BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq,
             right,
         } => {
             visit(left, Side::Expr(right))?;

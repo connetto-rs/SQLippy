@@ -34,7 +34,7 @@ use crate::{
         key_check_guard_support::{KeyCheck, key_check},
         literal_support::{literal, string_value},
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
-        policy_support::{acting, client_roles},
+        policy_support::{acting, client_roles, compared_fields},
         trigger_support::{
             WritesTable, Written, evaluated, fires_for_clients, fires_on_insert, names_new_field,
             names_record, new_field_write, row_trigger, shadows_new, stored, stored_parts,
@@ -868,7 +868,8 @@ fn evaluate(expression: &Expr, known: &[(&str, Known)]) -> Option<Known> {
 }
 
 /// Whether `condition` holds over a row whose columns hold `known`, when
-/// equalities between settled values decide it.
+/// equalities between settled values decide it, a row-value equality field
+/// by field.
 fn truth(condition: &Expr, known: &[(&str, Known)]) -> Option<bool> {
     match condition {
         Expr::Nested(inner) => truth(inner, known),
@@ -879,9 +880,14 @@ fn truth(condition: &Expr, known: &[(&str, Known)]) -> Option<bool> {
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => Some(truth(left, known)? && truth(right, known)?),
             BinaryOperator::Or => Some(truth(left, known)? || truth(right, known)?),
-            BinaryOperator::Eq => equal(&evaluate(left, known)?, &evaluate(right, known)?),
-            BinaryOperator::NotEq => {
-                equal(&evaluate(left, known)?, &evaluate(right, known)?).map(|equal| !equal)
+            BinaryOperator::Eq | BinaryOperator::NotEq => {
+                let equality = *op == BinaryOperator::Eq;
+                for (left, right) in compared_fields(left, right) {
+                    if !equal(&evaluate(left, known)?, &evaluate(right, known)?)? {
+                        return Some(!equality);
+                    }
+                }
+                Some(equality)
             }
             _ => None,
         },

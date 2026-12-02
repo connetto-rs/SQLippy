@@ -401,17 +401,18 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                 op: BinaryOperator::Or,
                 right,
             } => self.holds(left) || self.holds(right),
-            Expr::BinaryOp {
-                left,
+            equality @ Expr::BinaryOp {
                 op: BinaryOperator::Eq,
-                right,
-            } => [(left, right), (right, left)]
-                .into_iter()
-                .any(|(field, value)| {
-                    self.pinned_value(field).is_some_and(|pin| {
-                        kept_literal(value, pin.enumeration) == Some(pin.text.as_str())
+                ..
+            } => equated(equality).into_iter().all(|(left, right)| {
+                [(left, right), (right, left)]
+                    .into_iter()
+                    .any(|(field, value)| {
+                        self.pinned_value(field).is_some_and(|pin| {
+                            kept_literal(value, pin.enumeration) == Some(pin.text.as_str())
+                        })
                     })
-                }),
+            }),
             Expr::In {
                 expr,
                 target: InTarget::List(list),

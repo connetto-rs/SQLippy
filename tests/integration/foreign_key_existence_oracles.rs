@@ -312,6 +312,15 @@ fn a_composite_key_needs_every_column_confined() {
             "a IN (SELECT a FROM pairs) AND b IN (SELECT b FROM pairs)",
             vec![],
         ),
+        ("(a, b) = (SELECT a, b FROM pairs LIMIT 1)", vec![]),
+        (
+            "a = (SELECT a FROM pairs LIMIT 1) AND b = (SELECT b FROM pairs LIMIT 1)",
+            vec![],
+        ),
+        (
+            "(a, b) = ((SELECT a FROM pairs LIMIT 1), (SELECT b FROM pairs LIMIT 1))",
+            vec![],
+        ),
         (
             "EXISTS (SELECT 1 FROM pairs p WHERE p.a = links.a AND p.b = links.b)",
             vec![],
@@ -2386,6 +2395,21 @@ fn a_key_whose_every_matchable_row_its_primary_key_already_holds_is_clean_on_ins
     .collect();
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(messages[0].contains("INSERT and UPDATE"), "{}", messages[0]);
+}
+
+#[test]
+fn a_reverse_key_column_generated_under_a_row_value_equality_covers_its_kind() {
+    let sql = covered_schema(
+        "",
+        "'folder', 'project'",
+        "GRANT INSERT ON ownables, resource_parents TO app;",
+    )
+    .replace(
+        "CASE WHEN kind = 'ownable' THEN id END",
+        "CASE WHEN (kind, organization_id) = ('ownable', organization_id) THEN id END",
+    );
+    let found = objects_under(Deployment::default().with_app_role("app"), &sql);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]

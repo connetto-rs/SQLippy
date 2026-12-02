@@ -29,7 +29,7 @@ use crate::{
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         policy_read_support::reads_every_row,
         policy_support::{
-            acting, client_roles, conjuncts, is_column_reference, is_contradiction,
+            acting, client_roles, conjuncts, equated, is_column_reference, is_contradiction,
             sets_only_search_path, unwrapped,
         },
         trigger_support::{
@@ -424,15 +424,28 @@ fn consuming_statement<'db, DB: DatabaseLike>(
     }
     let mut keys = Vec::new();
     let mut guards = Vec::new();
+    let mut fields = Vec::new();
     for part in conjuncts(selection) {
-        match key_equality(part, new_rows) {
-            Some((referenced, column)) => keys.push((column.into_owned(), referenced)),
+        match key_equalities(part, new_rows) {
+            Some((equalities, others)) => {
+                keys.extend(
+                    equalities
+                        .into_iter()
+                        .map(|(referenced, column)| (column.into_owned(), referenced)),
+                );
+                fields.extend(others.into_iter().map(|(left, right)| Expr::BinaryOp {
+                    left: Box::new(left.clone()),
+                    op: BinaryOperator::Eq,
+                    right: Box::new(right.clone()),
+                }));
+            }
             None => guards.push(part),
         }
     }
     if keys.is_empty() {
         return None;
     }
+    guards.extend(&fields);
     let effect = match assignments {
         Some(assignments) => updated(assignments, &guards, new_rows.is_none())?,
         None if guards.is_empty() => Effect::Delete,
@@ -508,11 +521,16 @@ fn updated(assignments: &[Assignment], guards: &[&Expr], reads_new: bool) -> Opt
     })
 }
 
-/// The column of the updated table and the field of the stored row that
-/// `conjunct` holds equal, as `column = NEW.key` in a row trigger or
-/// `column IN (SELECT key FROM new_rows)` in a statement trigger whose new
-/// transition table is `new_rows`.
-fn key_equality<'e>(conjunct: &'e Expr, new_rows: Option<&str>) -> Option<(String, Cow<'e, str>)> {
+/// The key equalities of one conjunct, each a column of the updated table
+/// with the field of the stored row it is held equal to, and the other
+/// field pairs of a row-value equality holding one.
+type KeyEqualities<'e> = (Vec<(String, Cow<'e, str>)>, Vec<(&'e Expr, &'e Expr)>);
+
+/// The key equalities `conjunct` states, as `column = NEW.key`, alone or as
+/// fields of a row value, in a row trigger or `column IN (SELECT key FROM
+/// new_rows)` in a statement trigger whose new transition table is
+/// `new_rows`, or `None` when it states none.
+fn key_equalities<'e>(conjunct: &'e Expr, new_rows: Option<&str>) -> Option<KeyEqualities<'e>> {
     if let Some(new_rows) = new_rows {
         let Expr::In {
             expr,
@@ -524,21 +542,25 @@ fn key_equality<'e>(conjunct: &'e Expr, new_rows: Option<&str>) -> Option<(Strin
             return None;
         };
         return Some((
-            updated_column(expr)?,
-            Cow::Owned(stored_field(query, new_rows)?),
+            vec![(
+                updated_column(expr)?,
+                Cow::Owned(stored_field(query, new_rows)?),
+            )],
+            Vec::new(),
         ));
     }
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = unwrapped(conjunct)
-    else {
-        return None;
-    };
-    [(left, right), (right, left)]
-        .into_iter()
-        .find_map(|(referenced, key)| Some((updated_column(referenced)?, new_field(key)?)))
+    let mut keys = Vec::new();
+    let mut others = Vec::new();
+    for (left, right) in equated(unwrapped(conjunct)) {
+        match [(left, right), (right, left)]
+            .into_iter()
+            .find_map(|(referenced, key)| Some((updated_column(referenced)?, new_field(key)?)))
+        {
+            Some(key) => keys.push(key),
+            None => others.push((left, right)),
+        }
+    }
+    (!keys.is_empty()).then_some((keys, others))
 }
 
 /// The stored name of the column `query`, as `SELECT key FROM new_rows`,
