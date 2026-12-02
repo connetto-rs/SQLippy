@@ -3,6 +3,7 @@
 
 use sql_traits::{
     errors::LookupError,
+    structs::{RowStatement, RowVersion},
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike, UniqueIndexLike},
 };
 
@@ -11,7 +12,13 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{authority_support::read_authority_columns, index_support::read_columns},
+    rules::{
+        authority_support::read_authority_columns,
+        consumed_key_support::consumptions,
+        existence_oracle_support::{Confinement, principal_columns, row_security, writes_free_key},
+        index_support::read_columns,
+        policy_support::acting,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::index_name},
 };
 
@@ -28,15 +35,21 @@ fn scoped<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 }
 
 /// Whether a declared client role may put a row under `index` of `table`, by
-/// inserting into `table` or updating a column the index reads.
+/// inserting into `table` or updating a column the index reads, under checks
+/// that leave the row it collides with free to be one the role cannot read.
 ///
 /// A role the schema never creates may hold the privileges from outside it,
-/// and a deployment declaring no client role proves nothing.
-fn client_writable<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
-    database: &DB,
-    deployment: &Deployment,
-    table: &DB::Table,
-    index: &I,
+/// and a deployment declaring no client role proves nothing. A write over
+/// plain key columns is confined as
+/// [`UniqueKeyExistenceOracle`](crate::prelude::UniqueKeyExistenceOracle)
+/// confines it, such as by a check pinning a key column to a set a `SELECT`
+/// policy of the role admits, so that the colliding row holds the pinned
+/// value too.
+fn writes_unconfined<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
+    database: &'db DB,
+    deployment: &'db Deployment,
+    table: &'db DB::Table,
+    index: &'db I,
 ) -> Result<bool, LookupError> {
     let mut roles = deployment
         .app_roles()
@@ -48,14 +61,65 @@ fn client_writable<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     let Some(read) = read_columns(database, index)? else {
         return Ok(true);
     };
+    let mut writes = Vec::new();
     for name in roles {
         let Some(role) = database.role(name) else {
             return Ok(true);
         };
         let possible = table.possible_privileges(role, database)?;
-        if possible.insert.on_any_column()
-            || read.iter().any(|column| possible.update.on_column(column))
-        {
+        if possible.insert.on_any_column() {
+            writes.push((
+                role,
+                RowStatement::Insert { returning: false },
+                RowVersion::Inserted,
+            ));
+        }
+        if read.iter().any(|column| possible.update.on_column(column)) {
+            writes.push((
+                role,
+                RowStatement::Update { reads: false },
+                RowVersion::Updated,
+            ));
+        }
+    }
+    if writes.is_empty() {
+        return Ok(false);
+    }
+    if !index.is_simple(database)? {
+        return Ok(true);
+    }
+    let columns: Vec<&DB::Column> = index.columns(database)?.collect();
+    let names: Vec<_> = columns
+        .iter()
+        .map(|column| column.stored_column_name())
+        .collect();
+    let confinement = Confinement::new(
+        database,
+        deployment,
+        table,
+        names.clone(),
+        table,
+        names,
+        index.nulls_distinct(),
+    )?
+    .with_consumptions(consumptions(database, deployment, table)?)
+    .with_principal_columns(principal_columns(database, deployment, table, &columns)?);
+    for (role, statement, written) in writes {
+        let held = table.privileges(acting(Some(role)), database)?;
+        let readable = if columns.iter().all(|column| held.select.on_column(column)) {
+            row_security(database, table, RowStatement::Select, Some(role))?
+        } else {
+            None
+        };
+        if writes_free_key(
+            &confinement,
+            table,
+            statement,
+            written,
+            Some(role),
+            readable.as_ref(),
+            &[],
+        )? {
             return Ok(true);
         }
     }
@@ -89,8 +153,12 @@ fn label<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 /// from reads and makes no subject. The primary key is not reported, and
 /// neither is an index no declared client role can write under, by an
 /// `INSERT` into the table or an `UPDATE` of a column the index reads, since
-/// a duplicate-key error needs one of them. Writes a `SECURITY DEFINER`
-/// function makes for a caller are not considered. The rule needs declared
+/// a duplicate-key error needs one of them. Nor is an index over plain
+/// columns whose every such write is confined to rows the role reads, as
+/// [`UniqueKeyExistenceOracle`](crate::prelude::UniqueKeyExistenceOracle)
+/// confines it, such as by a `WITH CHECK` pinning a key column to a set a
+/// `SELECT` policy of the role admits. Writes a `SECURITY DEFINER` function
+/// makes for a caller are not considered. The rule needs declared
 /// credentials.
 ///
 /// The rule does not run on SQLite, which has no row-level security.
@@ -202,7 +270,7 @@ impl<DB: DatabaseLike> SchemaRule for UnscopedUniqueConstraintOnRowLevelSecurity
             for index in table.unique_indices(database)? {
                 if !index.is_primary_key(database)?
                     && !scoped(database, index, &own)?
-                    && client_writable(database, deployment, table, index)?
+                    && writes_unconfined(database, deployment, table, index)?
                 {
                     let label = label(database, index)?;
                     reporter.unique_index(index, message(&label), resolution(&label))?;
@@ -212,7 +280,7 @@ impl<DB: DatabaseLike> SchemaRule for UnscopedUniqueConstraintOnRowLevelSecurity
                 if index.is_unique()
                     && index.name().is_some()
                     && !scoped(database, index, &own)?
-                    && client_writable(database, deployment, table, index)?
+                    && writes_unconfined(database, deployment, table, index)?
                 {
                     let label = label(database, index)?;
                     reporter.index(index, message(&label), resolution(&label))?;
