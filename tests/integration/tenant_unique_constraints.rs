@@ -5,7 +5,11 @@
 //! index, and stored it under one scoped to the tenant. A role holding no
 //! `INSERT` got `permission denied` before any duplicate-key check, and one
 //! holding only `UPDATE` of the predicate column of a partial unique index got
-//! the duplicate-key error by moving its own row under the index.
+//! the duplicate-key error by moving its own row under the index. On 17.11 and
+//! 18.7, a role inserting every column but `handle` stored a thousand rows
+//! under `UNIQUE (handle, email)` sharing the email of a hidden row while
+//! `gen_random_uuid()` filled `handle`, and got the duplicate-key error once
+//! it could update `email` of a visible row sharing the hidden row's `handle`.
 
 use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -168,6 +172,169 @@ fn each_subject_column_is_named_once() {
         [
             "Unique constraint 'users_handle_key' on 'users' leaves out 'tenant_id', so a duplicate-key error reveals values in rows the caller's policies hide."
         ]
+    );
+}
+
+/// Messages of the rule's findings on `accounts`, whose `handle` takes
+/// `default`, with `app` declared as the app role and stripped of every
+/// privilege on `accounts` before `sql` runs.
+fn account_findings(default: &str, sql: &str) -> Vec<String> {
+    let mut constrainer: GenericConstrainer<ParserDB> =
+        UnscopedUniqueConstraintOnRowLevelSecurityTable::default().into();
+    constrainer.set_deployment(deployment().with_app_role("app"));
+    findings(
+        &constrainer,
+        &format!(
+            "CREATE ROLE app;
+             CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT, tenant_id INT NOT NULL,
+               handle UUID NOT NULL UNIQUE DEFAULT {default});
+             ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY accounts_rls ON accounts
+               USING (tenant_id = current_setting('app.tenant', true)::int);
+             REVOKE ALL ON accounts FROM app;
+             {sql}"
+        ),
+    )
+    .into_iter()
+    .map(|(_, message)| message)
+    .filter(|message| message.contains("on 'accounts'"))
+    .collect()
+}
+
+const ACCOUNTS_HANDLE: &str = "Unique constraint 'accounts_handle_key' on 'accounts' leaves out 'tenant_id', so a duplicate-key error reveals values in rows the caller's policies hide.";
+
+#[test]
+fn a_key_column_clients_leave_to_a_random_default_is_not_reported() {
+    for default in [
+        "gen_random_uuid()",
+        "(pg_catalog.gen_random_uuid())",
+        "uuidv4()",
+        "uuidv7()",
+        "uuidv7('-1 hour'::interval)",
+    ] {
+        assert_eq!(
+            account_findings(
+                default,
+                "GRANT SELECT, INSERT (id, email, tenant_id), UPDATE (email) ON accounts TO app;"
+            ),
+            Vec::<String>::new(),
+            "{default}"
+        );
+    }
+}
+
+#[test]
+fn a_key_column_a_client_writes_or_a_repeatable_default_fills_keeps_the_finding() {
+    for (default, sql) in [
+        (
+            "'00000000-0000-0000-0000-000000000000'",
+            "GRANT INSERT (id) ON accounts TO app;",
+        ),
+        (
+            "md5(random()::text)::uuid",
+            "GRANT INSERT (id) ON accounts TO app;",
+        ),
+        (
+            "extensions.uuidv4()",
+            "GRANT INSERT (id) ON accounts TO app;",
+        ),
+        (
+            "uuid_in('00000000-0000-0000-0000-000000000000')",
+            "GRANT INSERT (id) ON accounts TO app;",
+        ),
+        (
+            "gen_random_uuid()",
+            "GRANT INSERT (id, handle) ON accounts TO app;",
+        ),
+        ("gen_random_uuid()", "GRANT INSERT ON accounts TO app;"),
+        (
+            "gen_random_uuid()",
+            "GRANT INSERT (id) ON accounts TO app; GRANT UPDATE (handle) ON accounts TO app;",
+        ),
+    ] {
+        assert_eq!(
+            account_findings(default, sql),
+            [ACCOUNTS_HANDLE],
+            "{default} {sql}"
+        );
+    }
+}
+
+#[test]
+fn a_random_key_column_shields_a_wider_key_from_inserts_but_not_from_updates() {
+    let index = "CREATE UNIQUE INDEX accounts_handle_email ON accounts (handle, email);";
+    assert_eq!(
+        account_findings(
+            "gen_random_uuid()",
+            &format!("{index} GRANT INSERT (id, email) ON accounts TO app;")
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        account_findings(
+            "gen_random_uuid()",
+            &format!("{index} GRANT INSERT (id), UPDATE (email) ON accounts TO app;")
+        ),
+        [
+            "Unique constraint 'accounts_handle_email' on 'accounts' leaves out 'tenant_id', so a duplicate-key error reveals values in rows the caller's policies hide."
+        ]
+    );
+}
+
+#[test]
+fn a_random_column_under_an_expression_keeps_the_finding() {
+    assert_eq!(
+        account_findings(
+            "gen_random_uuid()",
+            "CREATE UNIQUE INDEX accounts_handle_prefix ON accounts (left(handle::text, 1));
+             GRANT INSERT (id) ON accounts TO app;"
+        ),
+        [
+            "Unique constraint 'accounts_handle_prefix' on 'accounts' leaves out 'tenant_id', so a duplicate-key error reveals values in rows the caller's policies hide."
+        ]
+    );
+}
+
+#[test]
+fn a_before_trigger_writing_a_key_column_keeps_the_finding() {
+    let trigger = |event: &str, body: &str| {
+        format!(
+            "CREATE FUNCTION accounts_before() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN {body} RETURN NEW; END $$;
+             CREATE TRIGGER accounts_before BEFORE {event} ON accounts
+               FOR EACH ROW EXECUTE FUNCTION accounts_before();"
+        )
+    };
+    let rehandle = "NEW.handle := md5(NEW.email)::uuid;";
+    let lower = "NEW.email := lower(NEW.email);";
+    let unread = "CREATE FUNCTION accounts_before() RETURNS trigger LANGUAGE c
+                    AS 'accounts', 'accounts_before';
+                  CREATE TRIGGER accounts_before BEFORE INSERT ON accounts
+                    FOR EACH ROW EXECUTE FUNCTION accounts_before();";
+    for (sql, expected) in [
+        (trigger("INSERT", rehandle), vec![ACCOUNTS_HANDLE]),
+        (trigger("INSERT OR UPDATE", lower), vec![]),
+        (trigger("UPDATE", rehandle), vec![ACCOUNTS_HANDLE]),
+        (unread.to_owned(), vec![ACCOUNTS_HANDLE]),
+    ] {
+        assert_eq!(
+            account_findings(
+                "gen_random_uuid()",
+                &format!("{sql} GRANT INSERT (id, email), UPDATE (email) ON accounts TO app;")
+            ),
+            expected,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        account_findings(
+            "gen_random_uuid()",
+            &format!(
+                "{} GRANT INSERT (id, email) ON accounts TO app;",
+                trigger("UPDATE", rehandle)
+            )
+        ),
+        Vec::<String>::new()
     );
 }
 
