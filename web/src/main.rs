@@ -4,6 +4,7 @@
 mod analysis;
 mod catalog;
 mod examples;
+mod get_started;
 mod mascot;
 mod proposal;
 mod route;
@@ -19,13 +20,14 @@ use dioxus_free_icons::Icon;
 use dioxus_free_icons::icons::fa_brands_icons::FaGithub;
 use dioxus_free_icons::icons::fa_solid_icons::{
     FaBook, FaCircleCheck, FaCode, FaDatabase, FaDownload, FaFeather, FaFolderOpen, FaGripVertical,
-    FaHeart, FaMagnifyingGlass, FaShieldHalved, FaSliders, FaTable, FaTriangleExclamation,
-    FaUpload, FaWrench, FaXmark,
+    FaHeart, FaMagnifyingGlass, FaRocket, FaShieldHalved, FaSliders, FaTable,
+    FaTriangleExclamation, FaUpload, FaWrench, FaXmark,
 };
 use sqlippy::prelude::{Basis, Level, LintGroup};
 
 use crate::analysis::{DialectChoice, Finding, Report, analyze};
 use crate::examples::{EXAMPLES, ExampleIcon};
+use crate::get_started::GetStarted;
 use crate::mascot::Mascot;
 use crate::proposal::{ProposeLint, proposal_url};
 use crate::route::{Route, use_route};
@@ -326,9 +328,17 @@ fn App() -> Element {
                     Icon { width: 14, height: 14, icon: FaBook }
                     "Rules"
                 }
+                a {
+                    class: if *route.read() == Route::GetStarted { "tab active" } else { "tab" },
+                    href: Route::GetStarted.href(),
+                    Icon { width: 14, height: 14, icon: FaRocket }
+                    "Get started"
+                }
             }
             if let Route::Rules(selected) = &*route.read() {
                 RulesTab { selected: selected.clone() }
+            } else if *route.read() == Route::GetStarted {
+                GetStarted {}
             } else {
             div { class: "layout",
                 InputPane {

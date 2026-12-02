@@ -875,7 +875,8 @@ a.finding-rule:focus-visible {
     font-size: 0.85rem;
 }
 
-.rule-overview p {
+.rule-overview p,
+.get-started p {
     margin: 0;
 }
 
@@ -886,27 +887,6 @@ a.finding-rule:focus-visible {
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--sqy-muted);
-}
-
-/* Pill, meaning and count line up in three columns. */
-.rule-overview-groups {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr) max-content;
-    align-items: center;
-    gap: 6px 12px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    font-size: 0.9rem;
-}
-
-.rule-overview-groups li {
-    display: contents;
-}
-
-.group-count {
-    color: var(--sqy-muted);
-    font-size: 0.85rem;
 }
 
 .facet-grid {
@@ -968,6 +948,21 @@ a.finding-rule:focus-visible {
     cursor: pointer;
 }
 
+/* The Get started tab scrolls on its own below the tabs. */
+.get-started {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 16px;
+}
+
+.get-started > * {
+    flex-shrink: 0;
+}
+
 .dependencies,
 .readme-example pre {
     margin: 0;
@@ -978,16 +973,6 @@ a.finding-rule:focus-visible {
     font-size: 0.8rem;
     line-height: 1.5;
     overflow-x: auto;
-}
-
-@media (max-width: 700px) {
-    .rule-overview-groups {
-        grid-template-columns: max-content minmax(0, 1fr);
-    }
-
-    .group-count {
-        display: none;
-    }
 }
 
 .rule-title {
