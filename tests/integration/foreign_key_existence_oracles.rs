@@ -330,6 +330,10 @@ fn a_composite_key_needs_every_column_confined() {
             vec![],
         ),
         (
+            "EXISTS (SELECT 1 FROM pairs p WHERE (p.a, p.b, 1) = (links.a, links.b, 1))",
+            vec![],
+        ),
+        (
             "(a, b) IN (SELECT a, b FROM pairs) OR a IN (SELECT a FROM pairs)",
             vec!["links.links_pair"],
         ),
@@ -2407,6 +2411,10 @@ fn a_reverse_key_column_generated_under_a_row_value_equality_covers_its_kind() {
     .replace(
         "CASE WHEN kind = 'ownable' THEN id END",
         "CASE WHEN (kind, organization_id) = ('ownable', organization_id) THEN id END",
+    )
+    .replace(
+        "CASE WHEN kind IN ('folder', 'project') THEN id END",
+        "CASE WHEN (kind, organization_id) <> ('ownable', organization_id) THEN id END",
     );
     let found = objects_under(Deployment::default().with_app_role("app"), &sql);
     assert!(found.is_empty(), "{found:?}");
