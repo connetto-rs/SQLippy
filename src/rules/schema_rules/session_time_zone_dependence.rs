@@ -279,8 +279,8 @@ fn crossing<DB: DatabaseLike>(
 ) -> Option<(Temporal, Temporal)> {
     steps.iter().find_map(|step| match step {
         CoercionStep::Function(cast) | CoercionStep::InOut(cast) => {
-            let source = temporal_type(database, cast.source_type(database).as_ref());
-            let target = temporal_type(database, cast.target_type(database).as_ref());
+            let source = temporal_type(cast.source_type(database).as_ref());
+            let target = temporal_type(cast.target_type(database).as_ref());
             crosses(source, target).then_some((source, target))
         }
         CoercionStep::Array { element } => crossing(database, &element.steps),
@@ -288,12 +288,12 @@ fn crossing<DB: DatabaseLike>(
     })
 }
 
-fn temporal_type<DB: DatabaseLike>(database: &DB, value: &Type<CatalogType>) -> Temporal {
+/// The family of `value`, where a type the schema declares is never a date
+/// or time type, whatever its name.
+fn temporal_type(value: &Type<CatalogType>) -> Temporal {
     match value {
         Type::Builtin(value) => Temporal::named(value.catalog_name()),
-        Type::Catalog(value) => value
-            .type_name(database)
-            .map_or(Temporal::Other, |name| Temporal::named(name.name())),
+        Type::Catalog(_) => Temporal::Other,
     }
 }
 
