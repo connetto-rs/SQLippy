@@ -8880,6 +8880,193 @@ fn every_union_arm_and_recursive_step_carries_the_key() {
     );
 }
 
+const MOVES: &str = "
+    CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+    CREATE TABLE public.grants (item_id INT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (item_id, user_id));
+    CREATE TABLE public.moves (
+      id INT PRIMARY KEY, item_id INT NOT NULL, container_id INT NOT NULL, hidden BOOLEAN NOT NULL
+    );
+    ALTER TABLE public.grants ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.moves ENABLE ROW LEVEL SECURITY;
+    GRANT SELECT ON public.grants, public.moves TO PUBLIC;
+    CREATE POLICY grants_select ON public.grants FOR SELECT
+      USING (user_id = current_setting('app.user_id', true));
+    CREATE FUNCTION public.enclosing() RETURNS TABLE (id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ {walk} $$;
+    ALTER FUNCTION public.enclosing() OWNER TO helper_owner;
+    CREATE POLICY moves_select ON public.moves FOR SELECT
+      USING (item_id IN (SELECT * FROM public.enclosing()));";
+
+const COMPOSITE_MOVES: &str = "
+    CREATE ROLE helper_owner NOLOGIN BYPASSRLS;
+    CREATE TABLE public.grants (
+      namespace_id INT NOT NULL, item_id INT NOT NULL, user_id TEXT NOT NULL,
+      PRIMARY KEY (namespace_id, item_id, user_id)
+    );
+    CREATE TABLE public.moves (
+      id INT PRIMARY KEY, item_namespace_id INT NOT NULL, item_id INT NOT NULL,
+      container_namespace_id INT NOT NULL, container_id INT NOT NULL
+    );
+    ALTER TABLE public.grants ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.moves ENABLE ROW LEVEL SECURITY;
+    GRANT SELECT ON public.grants, public.moves TO PUBLIC;
+    CREATE POLICY grants_select ON public.grants FOR SELECT
+      USING (user_id = current_setting('app.user_id', true));
+    CREATE FUNCTION public.enclosing() RETURNS TABLE (namespace_id INT, id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ {walk} $$;
+    ALTER FUNCTION public.enclosing() OWNER TO helper_owner;
+    CREATE POLICY moves_select ON public.moves FOR SELECT
+      USING ((item_namespace_id, item_id) IN (SELECT * FROM public.enclosing()));";
+
+/// The functions `exposed` reports where `public.enclosing()` of `schema`
+/// runs `walk`, with the `extra` statements after it.
+fn enclosing_exposed(schema: &str, walk: &str, extra: &str) -> Vec<String> {
+    exposed(
+        Deployment::default(),
+        &format!("{}{extra}", schema.replace("{walk}", walk)),
+    )
+}
+
+/// The walk from the items the caller is granted up the containers `moves`
+/// places them in, its step joined `on` the walked rows and filtered by
+/// `step_filter`, returning the rows `outer_filter` keeps.
+fn enclosing_walk(on: &str, step_filter: &str, outer_filter: &str) -> String {
+    format!(
+        "WITH RECURSIVE enclosing (id) AS (
+           SELECT granted.item_id FROM public.grants granted
+           WHERE granted.user_id = current_setting('app.user_id', true)
+           UNION
+           SELECT move.container_id FROM public.moves move
+           JOIN enclosing ON {on}
+           WHERE {step_filter}
+         )
+         SELECT enclosing.id FROM enclosing {outer_filter}"
+    )
+}
+
+/// [`enclosing_walk`] over the items keyed by `(namespace_id, id)`.
+fn composite_enclosing_walk(on: &str) -> String {
+    format!(
+        "WITH RECURSIVE enclosing (namespace_id, id) AS (
+           SELECT granted.namespace_id, granted.item_id FROM public.grants granted
+           WHERE granted.user_id = current_setting('app.user_id', true)
+           UNION
+           SELECT move.container_namespace_id, move.container_id FROM public.moves move
+           JOIN enclosing ON {on}
+         )
+         SELECT enclosing.namespace_id, enclosing.id FROM enclosing"
+    )
+}
+
+const HIDDEN_MOVES: &str = "CREATE POLICY moves_shown ON public.moves AS RESTRICTIVE FOR SELECT
+    USING (NOT hidden);";
+
+#[test]
+fn a_read_joined_to_rows_of_its_own_set_meets_a_policy_testing_that_set() {
+    let walked = enclosing_walk("enclosing.id = move.item_id", "true", "");
+    assert_eq!(enclosing_exposed(MOVES, &walked, ""), Vec::<String>::new());
+    assert_eq!(
+        enclosing_exposed(
+            MOVES,
+            &enclosing_walk("move.item_id = enclosing.id", "NOT move.hidden", ""),
+            HIDDEN_MOVES
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        enclosing_exposed(MOVES, &walked, HIDDEN_MOVES),
+        ["enclosing()"]
+    );
+    let granted = "WITH granted (id) AS (
+        SELECT granted.item_id FROM public.grants granted
+        WHERE granted.user_id = current_setting('app.user_id', true)
+      )";
+    assert_eq!(
+        enclosing_exposed(
+            MOVES,
+            &format!(
+                "{granted} SELECT granted.id FROM granted
+                 UNION SELECT move.container_id FROM public.moves move
+                 JOIN granted ON granted.id = move.item_id"
+            ),
+            ""
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        enclosing_exposed(
+            MOVES,
+            &format!(
+                "{granted} SELECT granted.id FROM granted WHERE granted.id > 0
+                 UNION SELECT move.container_id FROM public.moves move
+                 JOIN granted ON granted.id = move.item_id"
+            ),
+            ""
+        ),
+        ["enclosing()"]
+    );
+}
+
+#[test]
+fn a_read_joined_to_rows_outside_its_own_set_is_reported() {
+    for walk in [
+        enclosing_walk(
+            "enclosing.id = move.item_id",
+            "true",
+            "WHERE enclosing.id > 0",
+        ),
+        enclosing_walk("enclosing.id = move.item_id", "true", "LIMIT 1"),
+        enclosing_walk("enclosing.id = move.container_id", "true", ""),
+        enclosing_walk("enclosing.id <> move.item_id", "true", ""),
+        enclosing_walk("true", "enclosing.id = move.item_id OR move.hidden", ""),
+        enclosing_walk("enclosing.id = 7", "true", ""),
+        enclosing_walk(
+            "enclosing.id = move.container_id
+             JOIN (SELECT 1 AS id) listed ON listed.id = move.item_id",
+            "true",
+            "",
+        ),
+    ] {
+        assert_eq!(
+            enclosing_exposed(MOVES, &walk, ""),
+            ["enclosing()"],
+            "{walk}"
+        );
+    }
+    assert_eq!(
+        enclosing_exposed(
+            &MOVES.replace("STABLE", "VOLATILE"),
+            &enclosing_walk("enclosing.id = move.item_id", "true", ""),
+            ""
+        ),
+        ["enclosing()"]
+    );
+}
+
+#[test]
+fn a_walk_keyed_by_a_composite_key_reads_its_own_set_only_through_the_whole_key() {
+    for on in [
+        "(enclosing.namespace_id, enclosing.id) = (move.item_namespace_id, move.item_id)",
+        "enclosing.namespace_id = move.item_namespace_id AND enclosing.id = move.item_id",
+    ] {
+        assert_eq!(
+            enclosing_exposed(COMPOSITE_MOVES, &composite_enclosing_walk(on), ""),
+            Vec::<String>::new(),
+            "{on}"
+        );
+    }
+    for on in [
+        "enclosing.id = move.item_id",
+        "(enclosing.id, enclosing.namespace_id) = (move.item_namespace_id, move.item_id)",
+    ] {
+        assert_eq!(
+            enclosing_exposed(COMPOSITE_MOVES, &composite_enclosing_walk(on), ""),
+            ["enclosing()"],
+            "{on}"
+        );
+    }
+}
+
 #[test]
 fn a_set_declared_within_the_policys_set_carries_the_key() {
     let helpers = format!(
