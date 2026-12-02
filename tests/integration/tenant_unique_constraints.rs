@@ -195,3 +195,122 @@ fn a_credential_only_write_policies_compare_scopes_no_key() {
         "{found:?}"
     );
 }
+
+const INVITATIONS: &str = "
+    CREATE ROLE app;
+    CREATE TABLE organizations (id INT PRIMARY KEY);
+    CREATE TABLE admins (organization_id INT NOT NULL REFERENCES organizations (id),
+      user_id INT NOT NULL, PRIMARY KEY (organization_id, user_id));
+    CREATE TABLE blocks (organization_id INT NOT NULL REFERENCES organizations (id),
+      user_id INT NOT NULL, PRIMARY KEY (organization_id, user_id));
+    CREATE FUNCTION administered() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT admin.organization_id FROM admins admin
+      WHERE admin.user_id = current_setting('app.tenant', true)::int $$;
+    CREATE FUNCTION blocking() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT block.organization_id FROM blocks block
+      WHERE block.user_id = current_setting('app.tenant', true)::int $$;
+    CREATE TABLE invitations (id INT PRIMARY KEY,
+      organization_id INT NOT NULL REFERENCES organizations (id),
+      invitee_id INT NOT NULL, code TEXT NOT NULL,
+      UNIQUE (organization_id, code));
+    ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY invitations_read ON invitations FOR SELECT TO app
+      USING (organization_id IN (SELECT administered())
+        OR invitee_id = current_setting('app.tenant', true)::int);";
+
+/// Messages of the rule's findings on `invitations` with `app` declared as
+/// the app role, after `sql` runs on [`INVITATIONS`].
+fn invitation_findings(sql: &str) -> Vec<String> {
+    let mut constrainer: GenericConstrainer<ParserDB> =
+        UnscopedUniqueConstraintOnRowLevelSecurityTable::default().into();
+    constrainer.set_deployment(deployment().with_app_role("app"));
+    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{INVITATIONS}{sql}"))
+        .expect("schema parses");
+    constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .filter_map(|error| match error {
+            Error::Violation(violation) => Some(violation.message().to_owned()),
+            Error::Inactive(_) => None,
+            other => panic!("unexpected failure: {other}"),
+        })
+        .collect()
+}
+
+const ORGANIZATION_CODE: &str = "Unique constraint 'invitations_organization_id_code_key' on 'invitations' leaves out 'invitee_id', so a duplicate-key error reveals values in rows the caller's policies hide.";
+
+const BLOCKED: &str =
+    "CREATE POLICY invitations_blocked ON invitations AS RESTRICTIVE FOR ALL TO app
+      USING (NOT (organization_id IN (SELECT blocking())))
+      WITH CHECK (NOT (organization_id IN (SELECT blocking())));";
+
+#[test]
+fn a_key_column_every_write_pins_to_a_readable_set_scopes_the_key() {
+    assert_eq!(
+        invitation_findings(&format!(
+            "GRANT SELECT, INSERT ON invitations TO app;
+             CREATE POLICY invitations_write ON invitations FOR INSERT TO app
+               WITH CHECK (organization_id IN (SELECT administered()));
+             {BLOCKED}"
+        )),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        invitation_findings(&format!(
+            "GRANT SELECT, UPDATE (code) ON invitations TO app;
+             CREATE POLICY invitations_edit ON invitations FOR UPDATE TO app
+               USING (true) WITH CHECK (organization_id IN (SELECT administered()));
+             {BLOCKED}"
+        )),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_superkey_of_the_primary_key_pinned_to_a_readable_set_is_not_reported() {
+    assert_eq!(
+        invitation_findings(
+            "CREATE UNIQUE INDEX invitations_scoped_id ON invitations (organization_id, id);
+             GRANT SELECT, INSERT ON invitations TO app;
+             CREATE POLICY invitations_write ON invitations FOR INSERT TO app
+               WITH CHECK (organization_id IN (SELECT administered()));"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_write_free_to_choose_the_key_keeps_the_finding() {
+    assert_eq!(
+        invitation_findings(&format!(
+            "GRANT SELECT, INSERT ON invitations TO app;
+             CREATE POLICY invitations_write ON invitations FOR INSERT TO app WITH CHECK (true);
+             {BLOCKED}"
+        )),
+        [ORGANIZATION_CODE]
+    );
+    assert_eq!(
+        invitation_findings(
+            "GRANT SELECT, INSERT, UPDATE (code) ON invitations TO app;
+             CREATE POLICY invitations_write ON invitations FOR INSERT TO app
+               WITH CHECK (organization_id IN (SELECT administered()));
+             CREATE POLICY invitations_edit ON invitations FOR UPDATE TO app
+               USING (true) WITH CHECK (true);"
+        ),
+        [ORGANIZATION_CODE]
+    );
+}
+
+#[test]
+fn a_restrictive_read_policy_hiding_pinned_rows_keeps_the_finding() {
+    assert_eq!(
+        invitation_findings(
+            "GRANT SELECT, INSERT ON invitations TO app;
+             CREATE POLICY invitations_write ON invitations FOR INSERT TO app
+               WITH CHECK (organization_id IN (SELECT administered()));
+             CREATE POLICY invitations_mine ON invitations AS RESTRICTIVE FOR SELECT TO app
+               USING (invitee_id = current_setting('app.tenant', true)::int);"
+        ),
+        [ORGANIZATION_CODE]
+    );
+}
