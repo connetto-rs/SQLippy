@@ -12,7 +12,7 @@ use dioxus_free_icons::icons::fa_solid_icons::{
 };
 use sqlippy::prelude::{Basis, DefaultConstrainer, Engine, LintGroup, ParserDB};
 
-use crate::analysis::analyze;
+use crate::analysis::{Dialect, DialectChoice, analyze};
 use crate::catalog::{CatalogEntry, catalog, kind_phrase};
 use crate::proposal::{ProposeLint, proposal_url};
 use crate::route::Route;
@@ -256,15 +256,19 @@ fn ExamplePanel(
     let constrainer: Rc<DefaultConstrainer<ParserDB>> = use_hook(|| Rc::new(settings::examples()));
     let mut sql = use_signal(|| initial.to_owned());
     let outcome = use_memo(move || {
-        analyze(&sql.read(), &constrainer)
-            .map(|report| {
-                report
-                    .findings
-                    .into_iter()
-                    .filter(|finding| finding.rule == rule)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|failure| failure.to_string())
+        analyze(
+            &sql.read(),
+            DialectChoice::Only(Dialect::PostgreSql),
+            &constrainer,
+        )
+        .map(|report| {
+            report
+                .findings
+                .into_iter()
+                .filter(|finding| finding.rule == rule)
+                .collect::<Vec<_>>()
+        })
+        .map_err(|failure| failure.to_string())
     });
     let class = if expects_findings {
         "example bad"

@@ -1,24 +1,20 @@
 //! Curated schemas shown as pills, each showing one family of rules, so a
 //! visitor can see SQLippy's findings in one click.
 
+use crate::analysis::{Dialect, DialectChoice};
+
 /// Which Font Awesome glyph a pill shows. The concrete `Icon` is resolved in
 /// `main.rs`, which owns the `dioxus-free-icons` dependency.
 #[derive(Clone, Copy)]
 pub enum ExampleIcon {
-    /// Naming conventions.
-    Naming,
-    /// Column types.
-    Types,
-    /// Keys and constraints.
-    Keys,
+    /// Tables, columns and keys.
+    Schema,
     /// Row-level security.
     Security,
-    /// Functions.
-    Functions,
     /// Application queries.
     Queries,
-    /// A schema with nothing to report.
-    Clean,
+    /// SQLite.
+    Sqlite,
 }
 
 /// A named example schema.
@@ -29,12 +25,14 @@ pub struct Example {
     pub description: &'static str,
     /// Pill glyph.
     pub icon: ExampleIcon,
+    /// The dialects the SQL is read in.
+    pub dialect: DialectChoice,
     /// The SQL loaded into the editor.
     pub sql: &'static str,
 }
 
-const NAMING: &str = r#"-- Mixed-case quoted names must be quoted forever,
--- and plural or misnamed keys hide what a column holds.
+const SCHEMA: &str = r#"-- Mixed-case names, money as a float, a zone-less timestamp,
+-- a check that tests nothing and an unindexed foreign key.
 CREATE TABLE "UserAccounts" (
     "ID" INT PRIMARY KEY,
     "EmailAddress" TEXT NOT NULL
@@ -43,38 +41,11 @@ CREATE TABLE "UserAccounts" (
 CREATE TABLE orders (
     id INT PRIMARY KEY,
     buyer INT NOT NULL REFERENCES "UserAccounts" ("ID"),
-    items TEXT NOT NULL
+    total_price DOUBLE PRECISION NOT NULL CHECK (1 = 1),
+    placed_at TIMESTAMP NOT NULL,
+    is_paid INTEGER NOT NULL
 );
 "#;
-
-const TYPES: &str = r"-- Each column stores something other than what it means.
-CREATE TABLE invoices (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    total_price DOUBLE PRECISION NOT NULL,
-    issued_at TIMESTAMP NOT NULL,
-    due_time TIMETZ,
-    reference CHAR(12) NOT NULL,
-    customer_uuid TEXT NOT NULL,
-    is_paid INTEGER NOT NULL,
-    line_count NUMERIC(10, 2) NOT NULL,
-    metadata JSON
-);
-";
-
-const KEYS: &str = r"-- Checks that test nothing or reject every row, a table without
--- a primary key, and a foreign key no index serves.
-CREATE TABLE products (
-    id INT PRIMARY KEY,
-    name VARCHAR(200) NOT NULL,
-    price NUMERIC(10, 2) NOT NULL CHECK (1 = 1),
-    discontinued_on DATE CHECK (false)
-);
-
-CREATE TABLE reviews (
-    product_id INT NOT NULL REFERENCES products (id),
-    rating INT NOT NULL CHECK (rating BETWEEN 1 AND 5)
-);
-";
 
 const SECURITY: &str = r"-- Row-level security for an API that connects as anon or authenticated
 -- and names the caller with current_setting('app.user_id', true).
@@ -108,26 +79,11 @@ CREATE POLICY notes_update ON notes
     WITH CHECK (true);
 
 GRANT SELECT, TRUNCATE ON notes TO anon;
-";
 
-const FUNCTIONS: &str = r"-- A SECURITY DEFINER function runs with its owner's rights, so its
--- search_path decides which objects a caller can swap in.
-CREATE ROLE authenticated;
-
-CREATE TABLE accounts (
-    id UUID PRIMARY KEY,
-    balance NUMERIC(12, 2) NOT NULL
-);
-
-ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
-
-CREATE POLICY accounts_owner ON accounts
-    FOR SELECT TO authenticated
-    USING (id::text = current_setting('app.user_id', true));
-
-CREATE FUNCTION credit(account UUID, amount NUMERIC(12, 2)) RETURNS void
+-- A SECURITY DEFINER function without a pinned search_path.
+CREATE FUNCTION wipe_note(note UUID) RETURNS void
     LANGUAGE sql SECURITY DEFINER
-    AS $$ UPDATE accounts SET balance = balance + amount WHERE id = account $$;
+    AS $$ DELETE FROM notes WHERE id = note $$;
 ";
 
 const QUERIES: &str = r"-- Application statements are checked against the schema above them.
@@ -157,64 +113,49 @@ SELECT name FROM teams WHERE id NOT IN (SELECT team_id FROM members);
 DELETE FROM teams WHERE id IN (SELECT id FROM banned_teams);
 ";
 
-const CLEAN: &str = r"-- Nothing to report, even with the pedantic rules on.
-CREATE TABLE authors (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name VARCHAR(200) NOT NULL CHECK (name <> '')
+const SQLITE: &str = r#"-- Checked as SQLite: money as a float, unbounded text
+-- and a foreign key no index serves.
+CREATE TABLE "UserAccounts" (
+    "ID" INTEGER PRIMARY KEY,
+    "EmailAddress" TEXT NOT NULL
 );
 
-CREATE TABLE books (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    author_id BIGINT NOT NULL REFERENCES authors (id),
-    title VARCHAR(300) NOT NULL CHECK (title <> ''),
-    published_on DATE NOT NULL
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    buyer INTEGER NOT NULL REFERENCES "UserAccounts" ("ID"),
+    total_price REAL NOT NULL,
+    placed_at TEXT NOT NULL
 );
-
-CREATE INDEX books_author_id ON books (author_id);
-";
+"#;
 
 /// All examples, in pill order.
 pub const EXAMPLES: &[Example] = &[
     Example {
-        label: "Naming",
-        description: "Quoted mixed-case names and misnamed keys",
-        icon: ExampleIcon::Naming,
-        sql: NAMING,
-    },
-    Example {
-        label: "Column types",
-        description: "Money in floating point, times without zones, flags and uuids as numbers or text",
-        icon: ExampleIcon::Types,
-        sql: TYPES,
-    },
-    Example {
-        label: "Keys & checks",
-        description: "Checks that test nothing or reject every row, a table without a primary key, an unindexed foreign key",
-        icon: ExampleIcon::Keys,
-        sql: KEYS,
+        label: "Schema",
+        description: "Naming, column types, checks and keys",
+        icon: ExampleIcon::Schema,
+        dialect: DialectChoice::Automatic,
+        sql: SCHEMA,
     },
     Example {
         label: "Row-level security",
-        description: "A policy on a table without row-level security, an always-true WITH CHECK, TRUNCATE for anonymous callers",
+        description: "Policies, grants and a SECURITY DEFINER function",
         icon: ExampleIcon::Security,
+        dialect: DialectChoice::Automatic,
         sql: SECURITY,
-    },
-    Example {
-        label: "Definer functions",
-        description: "A SECURITY DEFINER function without a pinned search_path",
-        icon: ExampleIcon::Functions,
-        sql: FUNCTIONS,
     },
     Example {
         label: "Queries",
         description: "Application statements checked against the schema",
         icon: ExampleIcon::Queries,
+        dialect: DialectChoice::Automatic,
         sql: QUERIES,
     },
     Example {
-        label: "Clean",
-        description: "A schema with nothing to report",
-        icon: ExampleIcon::Clean,
-        sql: CLEAN,
+        label: "SQLite",
+        description: "A schema checked as SQLite",
+        icon: ExampleIcon::Sqlite,
+        dialect: DialectChoice::Only(Dialect::Sqlite),
+        sql: SQLITE,
     },
 ];
