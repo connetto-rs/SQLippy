@@ -347,9 +347,14 @@ use super::plpgsql_ambiguous_name::collision;
 /// A row a `SELECT` of the body yields unchanged into the result of a
 /// `SECURITY DEFINER` function that is not `VOLATILE` lies in the set of its
 /// own call, with its own parameters, and so meets what that set tells too.
-/// The rows the recursive step of a walk the function returns reads then
-/// meet what the walk tells of them, so a step reading only rows a policy's
-/// walk reaches is confined by that policy.
+/// Each row of a `WITH` item whose columns reach that result unchanged and
+/// in order, such as the walk's own item read in its recursive step, lies
+/// in that set too, and so does a row the filters hold equal to it with `=`,
+/// column by column in the item's order. The rows the recursive step of a
+/// walk the function returns reads then meet what the walk tells of them,
+/// so a step reading only rows a policy's walk reaches is confined by that
+/// policy, as is one reading only rows of a table whose policy tests them
+/// against the function's own set.
 /// When the function draws the values from the tested columns themselves,
 /// in their order and holding a unique key of their table, the row drawn is
 /// the tested row and every condition holds of it. Otherwise a condition on
@@ -2813,14 +2818,20 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     equalities,
                     mut conditions,
                     caller_bound,
+                    members,
                     ..
                 } = self.stated(&filters, from, position)?;
-                let membership = self.lineage.membership(select, |column| {
-                    match term(&resolver, column, relation, &equalities)? {
-                        Term::Column(column) => Some(column),
-                        Term::Parameter(_) => None,
-                    }
-                });
+                let membership: Vec<Expr> = self
+                    .lineage
+                    .membership(select, |column| {
+                        match term(&resolver, column, relation, &equalities)? {
+                            Term::Column(column) => Some(column),
+                            Term::Parameter(_) => None,
+                        }
+                    })
+                    .into_iter()
+                    .chain(members)
+                    .collect();
                 let mut drawn = Vec::new();
                 for condition in conditions.iter().chain(&membership) {
                     drawn.extend(self.drawn_condition(
@@ -3239,11 +3250,13 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 caller_bound.push(found);
             }
         }
+        let members = self.item_members(&resolver, &equalities, relation, &dropping, filters);
         Ok(Stated {
             resolver,
             equalities,
             conditions,
             caller_bound,
+            members,
             whole,
         })
     }
@@ -3462,6 +3475,85 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     })
             })
             .collect()
+    }
+
+    /// `(column, …) IN (SELECT * FROM f($1, …))`, as [`in_set`] writes it,
+    /// for each relation reading a `WITH` item whose every row is a row of
+    /// the function's own set, such as the walk's own item in its recursive
+    /// step, when the conjuncts `dropping` hold each column of the item, with
+    /// `=`, alone or as a field of a row value, equal to a column of
+    /// `relation`, in the order of the item's columns. `IN` compares by `=`
+    /// too, so the row of the item is a row of the set holding those values.
+    fn item_members<'r>(
+        &self,
+        resolver: &Resolver<'r, '_, 'a, DB>,
+        equalities: &Equalities<'r>,
+        relation: &TableFactor,
+        dropping: &[(Clause, &Expr)],
+        filters: &Filters<'_>,
+    ) -> Vec<Expr> {
+        if self.lineage.items.is_empty() {
+            return Vec::new();
+        }
+        let mut rows: Vec<(*const TableFactor, &Function, Vec<Option<String>>)> = Vec::new();
+        let pairs = dropping
+            .iter()
+            .flat_map(|(_, conjunct)| equated(conjunct))
+            .flat_map(|(left, right)| [(left, right), (right, left)]);
+        for (tested, item_column) in pairs {
+            let Some(entry) = self
+                .context
+                .reference(unnested(item_column))
+                .ok()
+                .flatten()
+                .filter(|(_, binding)| binding.merge().is_none())
+                .and_then(|(_, binding)| binding.entry())
+            else {
+                continue;
+            };
+            let factor = entry.factor();
+            let Some((call, width)) = self.held_item(factor, &filters.owners) else {
+                continue;
+            };
+            let Some(Term::Column(column)) = term(resolver, tested, relation, equalities) else {
+                continue;
+            };
+            let index = rows
+                .iter()
+                .position(|(read, ..)| ptr::eq(*read, factor))
+                .unwrap_or_else(|| {
+                    rows.push((factor, call, vec![None; width]));
+                    rows.len() - 1
+                });
+            if let Some(slot) = rows[index].2.get_mut(entry.ordinal()) {
+                *slot = Some(column);
+            }
+        }
+        rows.into_iter()
+            .filter_map(|(_, call, columns)| {
+                let columns = columns.into_iter().collect::<Option<Vec<_>>>()?;
+                Some(in_set(&columns, call))
+            })
+            .collect()
+    }
+
+    /// `f($1, …)`, with the number of columns of the item, when `factor`
+    /// reads a `WITH` item among those of `owners` whose every row is a row
+    /// of the set the call returns.
+    fn held_item(&self, factor: &TableFactor, owners: &[&Query]) -> Option<(&Function, usize)> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return None;
+        };
+        let binding = self.item_bindings.get(&ptr::from_ref(name))?;
+        let owner = owners
+            .iter()
+            .find(|owner| ptr::eq(**owner, binding.owner))?;
+        let item = owner.with.as_ref()?.cte_tables.get(binding.item)?;
+        let call = self.lineage.holding(&item.query)?;
+        Some((call, output_names(&item.query)?.len()))
     }
 
     /// What `condition`, stated of the columns of `table` besides its
@@ -5808,6 +5900,9 @@ struct Stated<'r, 'q, 'a, DB: DatabaseLike> {
     /// set of a function still meets the conditions the function draws the
     /// set under.
     caller_bound: Vec<Expr>,
+    /// The rows of the function's own set the relation's row lies in, as
+    /// [`Reads::item_members`] finds them, which hold whatever role reads.
+    members: Vec<Expr>,
     /// Whether `conditions` states every conjunct of the `WHERE`.
     whole: bool,
 }
@@ -6026,13 +6121,16 @@ impl<'r, 'q, 'a, DB: DatabaseLike> Resolver<'r, 'q, 'a, DB> {
 }
 
 /// The `SELECT`s of a function body each of whose rows reaches the
-/// function's result holding the columns it projects, unchanged.
+/// function's result holding the columns it projects, unchanged, and the
+/// `WITH` items each of whose rows reaches it whole.
 #[derive(Default)]
 struct Lineage {
     /// `f($1, …)` calling the function with its own arguments, `None` when
     /// calls need not agree on the set it returns.
     member: Option<Function>,
     selects: Vec<*const Select>,
+    /// The bodies of the items whose columns reach the result in order.
+    items: Vec<*const Query>,
 }
 
 impl Lineage {
@@ -6052,7 +6150,16 @@ impl Lineage {
         Self {
             member,
             selects: carried.selects,
+            items: carried.followed,
         }
+    }
+
+    /// `f($1, …)` when every row of the `WITH` item whose body is `body`
+    /// is a row of the set it returns.
+    fn holding(&self, body: &Query) -> Option<&Function> {
+        self.member
+            .as_ref()
+            .filter(|_| self.items.iter().any(|item| ptr::eq(*item, body)))
     }
 
     /// The columns of the projection, as [`in_set`] tests them against the
