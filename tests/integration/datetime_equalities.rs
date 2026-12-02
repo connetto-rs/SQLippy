@@ -454,6 +454,51 @@ fn user_functions_do_not_cancel_session_zone_conversions() {
     );
 }
 
+/// A type the schema declares is never one of PostgreSQL's date and time
+/// types, even when its name is spelled like one, so a cast the schema
+/// declares from it converts nothing in the session's `TimeZone`.
+#[test]
+fn stored_values_of_declared_types_are_not_reported() {
+    use pg_diesel::PgDieselDatabase;
+
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        "CREATE TYPE mood AS ENUM ('calm', 'tense');
+         CREATE TYPE public.\"timestamp\" AS (year INT, second_of_year INT);
+         CREATE FUNCTION mood_instant(mood) RETURNS TIMESTAMPTZ LANGUAGE sql IMMUTABLE
+             AS 'SELECT TIMESTAMPTZ ''2026-01-01 00:00+00''';
+         CREATE FUNCTION stamp_instant(public.\"timestamp\") RETURNS TIMESTAMPTZ LANGUAGE sql IMMUTABLE
+             AS 'SELECT TIMESTAMPTZ ''2026-01-01 00:00+00''';
+         CREATE CAST (mood AS TIMESTAMPTZ) WITH FUNCTION mood_instant(mood) AS ASSIGNMENT;
+         CREATE CAST (public.\"timestamp\" AS TIMESTAMPTZ)
+             WITH FUNCTION stamp_instant(public.\"timestamp\") AS ASSIGNMENT;
+         CREATE TABLE plans (
+             id INT PRIMARY KEY,
+             mood mood,
+             stamp public.\"timestamp\",
+             local_at TIMESTAMP,
+             at TIMESTAMPTZ
+         );
+         CREATE FUNCTION settle_mood() RETURNS VOID LANGUAGE sql
+             BEGIN ATOMIC UPDATE plans SET at = mood; END;
+         CREATE FUNCTION settle_stamp() RETURNS VOID LANGUAGE sql
+             BEGIN ATOMIC UPDATE plans SET at = stamp; END;
+         CREATE FUNCTION settle_local() RETURNS VOID LANGUAGE sql
+             BEGIN ATOMIC UPDATE plans SET at = local_at; END;",
+    );
+    let constrainer: GenericConstrainer<PgDieselDatabase> =
+        SessionTimeZoneDependence::default().into();
+    let functions: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected diagnostic {other}"),
+        })
+        .collect();
+    assert_eq!(functions, ["settle_local()"]);
+}
+
 #[test]
 fn sqlite_values_compared_with_the_current_time_are_reported() {
     let check = |sql: &str| sqlite_objects(CurrentTimeEquality::default(), SQLITE_EVENTS, sql);
