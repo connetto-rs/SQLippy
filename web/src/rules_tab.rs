@@ -1,18 +1,22 @@
 //! The Rules tab, a searchable list of every rule and one page per rule with
 //! its reported and corrected example, both checked live.
 
+use std::cmp::Reverse;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use dioxus_code::{Code, SourceCode};
 use dioxus_code_editor::{CodeEditor, Language};
 use dioxus_free_icons::Icon;
 use dioxus_free_icons::icons::fa_solid_icons::{
     FaBan, FaBook, FaBug, FaCircleCheck, FaDiagramProject, FaEye, FaGaugeHigh, FaGlasses,
-    FaLayerGroup, FaPaintbrush, FaTriangleExclamation, FaWrench,
+    FaLayerGroup, FaMagnifyingGlass, FaPaintbrush, FaTriangleExclamation, FaWrench, FaXmark,
 };
-use sqlippy::prelude::{Basis, DefaultConstrainer, Engine, LintGroup, ParserDB};
+use sqlippy::prelude::{
+    Basis, Declaration, DefaultConstrainer, Engine, LintGroup, ParserDB, RuleKind,
+};
 
-use crate::analysis::analyze;
+use crate::analysis::{Dialect, DialectChoice, analyze};
 use crate::catalog::{CatalogEntry, catalog, kind_phrase};
 use crate::proposal::{ProposeLint, proposal_url};
 use crate::route::Route;
@@ -25,12 +29,15 @@ pub fn RulesTab(selected: Option<String>) -> Element {
     let rules = use_hook(|| Rc::new(catalog()));
     let mut query = use_signal(String::new);
     let mut group = use_signal::<Option<LintGroup>>(|| None);
+    let mut facet = use_signal::<Option<Facet>>(|| None);
     let needle = query.read().trim().to_lowercase();
     let snake_needle = needle.replace(' ', "_");
     let chosen = group();
+    let narrowed = facet();
     let shown: Vec<&CatalogEntry> = rules
         .iter()
         .filter(|rule| chosen.is_none_or(|group| group == rule.group))
+        .filter(|rule| narrowed.is_none_or(|facet| facet.matches(rule)))
         .filter(|rule| {
             needle.is_empty()
                 || rule.name.contains(&snake_needle)
@@ -43,8 +50,8 @@ pub fn RulesTab(selected: Option<String>) -> Element {
 
     rsx! {
         div { class: if opened.is_some() { "rules-layout has-rule" } else { "rules-layout" },
-            aside { class: "panel rule-index",
-                div { class: "panel-header",
+            aside { class: "rule-index",
+                div { class: "rule-index-head",
                     h2 {
                         Icon { width: 16, height: 16, icon: FaBook, class: "section-icon".to_string() }
                         "Rules"
@@ -52,13 +59,15 @@ pub fn RulesTab(selected: Option<String>) -> Element {
                     }
                     ProposeLint { label: "Propose", href: proposal_url(None) }
                 }
-                input {
-                    class: "rule-search",
-                    r#type: "search",
-                    placeholder: "Search by name or rationale",
-                    aria_label: "Search the rules",
-                    value: query(),
-                    oninput: move |evt| query.set(evt.value()),
+                label { class: "rule-search",
+                    Icon { width: 13, height: 13, icon: FaMagnifyingGlass }
+                    input {
+                        r#type: "search",
+                        placeholder: "Search by name or rationale",
+                        aria_label: "Search the rules",
+                        value: query(),
+                        oninput: move |evt| query.set(evt.value()),
+                    }
                 }
                 div { class: "pills",
                     button {
@@ -76,6 +85,15 @@ pub fn RulesTab(selected: Option<String>) -> Element {
                             GroupIcon { group: candidate }
                             "{candidate}"
                         }
+                    }
+                }
+                if let Some(active) = narrowed {
+                    button {
+                        class: "facet-active",
+                        title: "Show the rules of every subject, engine, basis and declaration again",
+                        onclick: move |_| facet.set(None),
+                        "{active.label()}"
+                        Icon { width: 11, height: 11, icon: FaXmark }
                     }
                 }
                 nav { class: "rule-links", aria_label: "Rules",
@@ -107,32 +125,178 @@ pub fn RulesTab(selected: Option<String>) -> Element {
             }
             match opened {
                 Some(rule) => rsx! { RulePage { key: "{rule.name}", rule: rule.clone() } },
-                None => rsx! {
-                    section { class: "panel rule-overview",
-                        p {
-                            "SQLippy has {rules.len()} rules in {LintGroup::ALL.len()} groups. Each page explains what its rule reports and why, and shows a reported example beside the same SQL corrected."
+                None => rsx! { RulesOverview { rules: rules.clone(), group, facet } },
+            }
+        }
+    }
+}
+
+/// The crate's README example, which runs as a doctest.
+const README: &str = include_str!("../../README.md");
+
+/// The dependencies the README example needs.
+const DEPENDENCIES: &str = r#"[dependencies]
+sqlippy = { git = "https://github.com/connetto-rs/SQLippy" }
+sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs" }"#;
+
+/// The first Rust block of the README.
+fn readme_example() -> &'static str {
+    let start = README
+        .find("```rust\n")
+        .map_or(0, |fence| fence + "```rust\n".len());
+    let length = README[start..].find("\n```").unwrap_or(0);
+    &README[start..start + length]
+}
+
+/// A property the index can be narrowed to, besides the group and the search.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Facet {
+    /// Rules registered on this kind of object.
+    Kind(RuleKind),
+    /// Rules running on exactly these engines.
+    Engines(&'static [Engine]),
+    /// Rules deciding from this basis.
+    Basis(Basis),
+    /// Rules that need this deployment declaration.
+    Requires(Declaration),
+}
+
+impl Facet {
+    fn matches(self, rule: &CatalogEntry) -> bool {
+        match self {
+            Self::Kind(kind) => rule.kinds.contains(&kind),
+            Self::Engines(engines) => rule.engines == engines,
+            Self::Basis(basis) => rule.basis == basis,
+            Self::Requires(declaration) => rule.requires.contains(&declaration),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Kind(kind) => kind_phrase(kind).to_owned(),
+            Self::Engines([only]) => format!("{only} only"),
+            Self::Engines(engines) => engines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" and "),
+            Self::Basis(Basis::Declared) => "declared structure".to_owned(),
+            Self::Basis(Basis::Names) => "guesses from names".to_owned(),
+            Self::Requires(declaration) => declaration.to_string(),
+        }
+    }
+}
+
+/// Every facet of `rules` under its heading with the number of rules it
+/// keeps, most rules first.
+fn facet_sections(rules: &[CatalogEntry]) -> [(&'static str, Vec<(Facet, usize)>); 4] {
+    let mut sections = [
+        ("Inspects", Vec::new()),
+        ("Runs on", Vec::new()),
+        ("Decides from", Vec::new()),
+        ("Needs the deployment to declare", Vec::new()),
+    ];
+    for rule in rules {
+        let kinds = rule
+            .kinds
+            .iter()
+            .enumerate()
+            .filter(|(position, kind)| !rule.kinds[..*position].contains(kind))
+            .map(|(_, kind)| (0, Facet::Kind(*kind)));
+        let facets = kinds
+            .chain([
+                (1, Facet::Engines(rule.engines)),
+                (2, Facet::Basis(rule.basis)),
+            ])
+            .chain(
+                rule.requires
+                    .iter()
+                    .map(|declaration| (3, Facet::Requires(*declaration))),
+            );
+        for (section, facet) in facets {
+            let counts = &mut sections[section].1;
+            match counts.iter_mut().find(|(seen, _)| *seen == facet) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((facet, 1)),
+            }
+        }
+    }
+    for (_, counts) in &mut sections {
+        counts.sort_by_key(|(_, count)| Reverse(*count));
+    }
+    sections
+}
+
+/// What a group holds.
+const fn group_meaning(group: LintGroup) -> &'static str {
+    match group {
+        LintGroup::Correctness => "Schemas that are outright wrong or useless.",
+        LintGroup::Suspicious => "Schemas that are most likely wrong.",
+        LintGroup::Perf => "Schemas that can be written to run faster.",
+        LintGroup::Complexity => "Schemas that can be written more simply.",
+        LintGroup::Style => "Conventions a schema should follow.",
+        LintGroup::Pedantic => "Strict checks with occasional false positives.",
+        LintGroup::Restriction => "Checks that only some projects want.",
+    }
+}
+
+/// The rules page before any rule is opened. Every group and facet narrows
+/// the index.
+#[component]
+fn RulesOverview(
+    rules: Rc<Vec<CatalogEntry>>,
+    group: Signal<Option<LintGroup>>,
+    facet: Signal<Option<Facet>>,
+) -> Element {
+    let (mut group, mut facet) = (group, facet);
+    let sections = facet_sections(&rules);
+    rsx! {
+        section { class: "rule-overview",
+            h3 { class: "overview-heading", "Groups" }
+            ul { class: "rule-overview-groups",
+                for heading in LintGroup::ALL {
+                    li { key: "{heading}",
+                        button {
+                            class: if group() == Some(heading) { "pill group-pill active {group_tone(heading)}" } else { "pill group-pill {group_tone(heading)}" },
+                            onclick: move |_| group.set(Some(heading)),
+                            GroupIcon { group: heading }
+                            "{heading}"
                         }
-                        ul { class: "rule-overview-groups",
-                            for heading in LintGroup::ALL {
-                                li { key: "{heading}",
-                                    button {
-                                        class: "pill group-pill {group_tone(heading)}",
-                                        onclick: move |_| group.set(Some(heading)),
-                                        GroupIcon { group: heading }
-                                        "{heading}"
-                                    }
-                                    span {
-                                        "{rules.iter().filter(|rule| rule.group == heading).count()} rules, {heading.default_level()} by default"
-                                    }
-                                }
-                            }
-                        }
-                        p { class: "propose-row",
-                            "Missing a check? "
-                            ProposeLint { label: "Propose a new lint", href: proposal_url(None) }
+                        span { class: "group-meaning", "{group_meaning(heading)}" }
+                        span { class: "group-count",
+                            "{rules.iter().filter(|rule| rule.group == heading).count()} rules, {heading.default_level()} by default"
                         }
                     }
-                },
+                }
+            }
+            div { class: "facet-grid",
+                for (heading, counts) in sections {
+                    div { key: "{heading}", class: "facet-block",
+                        h3 { class: "overview-heading", "{heading}" }
+                        for (candidate, count) in counts {
+                            button {
+                                class: if facet() == Some(candidate) { "facet active" } else { "facet" },
+                                onclick: move |_| facet.set(Some(candidate)),
+                                span { "{candidate.label()}" }
+                                span { class: "facet-count", "{count}" }
+                            }
+                        }
+                    }
+                }
+            }
+            h3 { class: "overview-heading", "Get started" }
+            p {
+                "Add SQLippy and the parser it reads, then check a parsed schema. Levels change per group or per rule, and the "
+                code { "allow_*" }
+                " methods excuse one reviewed finding."
+            }
+            pre { class: "dependencies", code { "{DEPENDENCIES}" } }
+            div { class: "readme-example",
+                Code { src: SourceCode::new(Language::Rust, readme_example()), theme: code_theme() }
+            }
+            p { class: "propose-row",
+                "Missing a check? "
+                ProposeLint { label: "Propose a new lint", href: proposal_url(None) }
             }
         }
     }
@@ -181,7 +345,7 @@ fn RulePage(rule: CatalogEntry) -> Element {
         .join(" and ");
 
     rsx! {
-        section { class: "panel rule-page {tone}",
+        section { class: "rule-page {tone}",
             a { class: "rule-back", href: Route::Rules(None).href(), "← All rules" }
             div { class: "finding-head",
                 h2 { class: "rule-title",
@@ -256,15 +420,19 @@ fn ExamplePanel(
     let constrainer: Rc<DefaultConstrainer<ParserDB>> = use_hook(|| Rc::new(settings::examples()));
     let mut sql = use_signal(|| initial.to_owned());
     let outcome = use_memo(move || {
-        analyze(&sql.read(), &constrainer)
-            .map(|report| {
-                report
-                    .findings
-                    .into_iter()
-                    .filter(|finding| finding.rule == rule)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|failure| failure.to_string())
+        analyze(
+            &sql.read(),
+            DialectChoice::Only(Dialect::PostgreSql),
+            &constrainer,
+        )
+        .map(|report| {
+            report
+                .findings
+                .into_iter()
+                .filter(|finding| finding.rule == rule)
+                .collect::<Vec<_>>()
+        })
+        .map_err(|failure| failure.to_string())
     });
     let class = if expects_findings {
         "example bad"
@@ -316,5 +484,31 @@ fn ExamplePanel(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{facet_sections, readme_example};
+    use crate::catalog::catalog;
+
+    #[test]
+    fn every_facet_counts_the_rules_it_keeps() {
+        let rules = catalog();
+        for (heading, counts) in facet_sections(&rules) {
+            assert!(!counts.is_empty(), "{heading} lists no facet");
+            for (facet, count) in counts {
+                let kept = rules.iter().filter(|rule| facet.matches(rule)).count();
+                assert_eq!(count, kept, "{heading}: {}", facet.label());
+            }
+        }
+    }
+
+    #[test]
+    fn the_readme_example_is_the_whole_first_rust_block() {
+        let example = readme_example();
+        assert!(example.starts_with("use sqlippy::prelude::*;"));
+        assert!(example.trim_end().ends_with('}'));
+        assert!(!example.contains("```"));
     }
 }
