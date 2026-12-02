@@ -17,8 +17,8 @@ pub mod prelude {
         engine::Engine,
         error::{
             Allowance, AllowedObject, Error, FunctionAllowance, InactiveRule, Interruption,
-            Location, PolicyClause, PolicySite, SchemaAllowance, StatementAllowance, StatementSite,
-            UnresolvedForeignKey, Violation,
+            Location, PolicyClause, PolicySite, ReferentialEvent, SchemaAllowance,
+            StatementAllowance, StatementSite, UnresolvedForeignKey, Violation,
         },
         lint::{
             Basis, Level, LintGroup, RegisteredRule, Rule, RuleExample, RuleKind, RuleMetadata,

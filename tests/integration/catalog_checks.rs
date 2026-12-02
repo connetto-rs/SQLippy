@@ -95,7 +95,7 @@ fn a_cascading_delete_into_a_table_with_a_delete_policy_is_reported() {
             [finding(
                 "cascade_into_row_level_security_table",
                 Level::Warn,
-                "kids.kids_parent_id_fkey"
+                "kids.kids_parent_id_fkey ON DELETE"
             )],
             "{policy}"
         );
@@ -104,12 +104,24 @@ fn a_cascading_delete_into_a_table_with_a_delete_policy_is_reported() {
 
 #[test]
 fn every_referential_action_that_rewrites_rows_past_their_policies_is_reported() {
-    for (action, policy) in [
-        ("ON DELETE SET NULL", "FOR UPDATE USING (false)"),
-        ("ON DELETE SET DEFAULT", "FOR UPDATE USING (false)"),
-        ("ON UPDATE CASCADE", "FOR UPDATE USING (false)"),
-        ("ON UPDATE SET NULL", "FOR UPDATE USING (false)"),
-        ("ON UPDATE SET DEFAULT", "USING (false)"),
+    for (action, policy, event) in [
+        (
+            "ON DELETE SET NULL",
+            "FOR UPDATE USING (false)",
+            "ON DELETE",
+        ),
+        (
+            "ON DELETE SET DEFAULT",
+            "FOR UPDATE USING (false)",
+            "ON DELETE",
+        ),
+        ("ON UPDATE CASCADE", "FOR UPDATE USING (false)", "ON UPDATE"),
+        (
+            "ON UPDATE SET NULL",
+            "FOR UPDATE USING (false)",
+            "ON UPDATE",
+        ),
+        ("ON UPDATE SET DEFAULT", "USING (false)", "ON UPDATE"),
     ] {
         assert_eq!(
             findings(
@@ -125,7 +137,7 @@ fn every_referential_action_that_rewrites_rows_past_their_policies_is_reported()
             [finding(
                 "cascade_into_row_level_security_table",
                 Level::Warn,
-                "kids.kids_parent_id_fkey"
+                &format!("kids.kids_parent_id_fkey {event}")
             )],
             "{action}"
         );
@@ -204,7 +216,7 @@ fn a_cascade_only_a_client_role_may_set_off_is_reported() {
             [finding(
                 "cascade_into_row_level_security_table",
                 Level::Warn,
-                "kids.kids_parent_id_fkey"
+                "kids.kids_parent_id_fkey ON DELETE"
             )],
             "{grant}"
         );
