@@ -140,6 +140,7 @@ fn a_later_statement_on_any_path_after_the_break_counts() {
         "CASE WHEN OLD.parent > 0 THEN DELETE FROM parents WHERE id = OLD.parent; ELSE RAISE NOTICE 'kept'; END CASE; DELETE FROM children WHERE parent = OLD.parent;",
         "DELETE FROM parents WHERE id = OLD.parent; DELETE FROM children WHERE (parent) = OLD.parent AND payload = 0 AND payload > 0;",
         "DELETE FROM parents WHERE id = OLD.parent; DELETE FROM public.children WHERE public.children.parent = OLD.parent;",
+        "DELETE FROM parents WHERE id = OLD.parent; DELETE FROM children WHERE (parent, payload) = (OLD.parent, 0);",
     ] {
         assert_eq!(findings(&schema("", body, "")).len(), 1, "{body}");
     }

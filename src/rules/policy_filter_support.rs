@@ -18,7 +18,7 @@ use crate::{
         authority_support::is_literal,
         index_support::{Side, comparison_sides},
         policy_support::{
-            conjuncts, derives_from_caller, holds_caller, is_column_reference, unnested,
+            conjuncts, derives_from_caller, equated, holds_caller, is_column_reference, unnested,
         },
     },
 };
@@ -137,19 +137,12 @@ impl<DB: DatabaseLike, T> Judge<'_, '_, '_, DB, T> {
         })
     }
 
-    /// The column sides the operands of one `AND` chain compare by `=` with
-    /// a literal or with a side derived from the caller alone.
+    /// The column sides the operands of one `AND` chain compare by `=`,
+    /// alone or as a field of a row value, with a literal or with a side
+    /// derived from the caller alone.
     fn pinned_sides(&self, operands: &[&Expr], in_sublink: bool) -> Result<Vec<Expr>, LookupError> {
         let mut pins = Vec::new();
-        for operand in operands {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = operand
-            else {
-                continue;
-            };
+        for (left, right) in operands.iter().copied().flat_map(equated) {
             for (column, value) in [(left, right), (right, left)] {
                 let column = unnested(column);
                 if is_column_reference(column)

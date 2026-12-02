@@ -28,7 +28,7 @@ use crate::{
         cte_support::stored_table,
         key_support::{equality_keys, key_pairs},
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
-        policy_support::conjuncts,
+        policy_support::{conjuncts, equated},
         trigger_support::{fires_on_insert, last_name, row_trigger, stored},
         walk_support::canonical,
     },
@@ -330,18 +330,15 @@ impl Target<'_> {
         (spelled != "NULL").then_some(spelled)
     }
 
-    /// The `column = value` conjuncts of `selection`.
+    /// The `column = value` conjuncts of `selection`, a row-value equality
+    /// field by field.
     fn pinned(&self, selection: Option<&Expr>) -> Vec<(String, String)> {
         let mut pinned = Vec::new();
-        for conjunct in selection.map_or_default(conjuncts) {
-            let Expr::BinaryOp {
-                left,
-                op: sqlparser::ast::BinaryOperator::Eq,
-                right,
-            } = conjunct
-            else {
-                continue;
-            };
+        for (left, right) in selection
+            .map_or_default(conjuncts)
+            .into_iter()
+            .flat_map(equated)
+        {
             for (column, value) in [(left, right), (right, left)] {
                 if let Some(column) = self.column(column)
                     && let Some(value) = self.outside(value)

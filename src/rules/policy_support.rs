@@ -589,8 +589,8 @@ fn push_equated<'e>(conjunct: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) -
     true
 }
 
-/// Appends the pairs of fields `left = right` equates, through rows of
-/// rows.
+/// Appends the pairs of fields comparing `left` with `right` compares,
+/// through rows of rows.
 fn fields<'e>(left: &'e Expr, right: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) {
     match (unnested(left), unnested(right)) {
         (Expr::Tuple(lefts), Expr::Tuple(rights)) if lefts.len() == rights.len() => {
@@ -600,6 +600,15 @@ fn fields<'e>(left: &'e Expr, right: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Ex
         }
         _ => pairs.push((left, right)),
     }
+}
+
+/// The pairs of fields comparing `left` with `right` compares, one per field
+/// for rows of equal width, through rows of rows, and the operands
+/// themselves otherwise.
+pub(crate) fn compared_fields<'e>(left: &'e Expr, right: &'e Expr) -> Vec<(&'e Expr, &'e Expr)> {
+    let mut pairs = Vec::new();
+    fields(left, right, &mut pairs);
+    pairs
 }
 
 /// The operand pairs the equalities of the `AND` chain of an expression

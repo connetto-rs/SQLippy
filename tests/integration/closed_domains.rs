@@ -221,14 +221,22 @@ fn a_column_fixed_by_its_default_and_a_validated_check_is_reported() {
                    version INT NOT NULL DEFAULT 2,
                    unvalidated_kind TEXT NOT NULL DEFAULT 'entry',
                    validated_kind TEXT NOT NULL DEFAULT 'entry',
-                   CHECK (id > 0 AND version = 2)
+                   paired_kind TEXT NOT NULL DEFAULT 'entry',
+                   CHECK (id > 0 AND version = 2),
+                   CHECK ((paired_kind, id) = ('entry', id))
                );
                ALTER TABLE t ADD CONSTRAINT unvalidated CHECK (unvalidated_kind = 'entry') NOT VALID;
                ALTER TABLE t ADD CONSTRAINT validated CHECK (validated_kind = 'entry') NOT VALID;
                ALTER TABLE t VALIDATE CONSTRAINT validated;";
     assert_eq!(
         objects(HomogeneousColumn::default(), Deployment::default(), sql),
-        ["t.kind", "t.nullable_kind", "t.version", "t.validated_kind"]
+        [
+            "t.kind",
+            "t.nullable_kind",
+            "t.version",
+            "t.validated_kind",
+            "t.paired_kind"
+        ]
     );
 }
 
@@ -541,11 +549,12 @@ fn text_compared_with_a_relation_name_is_reported_at_its_site() {
          CREATE VIEW categories AS SELECT id FROM grants WHERE kind = 'entry';
          CREATE VIEW identities AS SELECT id FROM grants WHERE relation = 'public.documents'::regclass;
          CREATE VIEW cast_names AS SELECT id FROM grants WHERE relation_name::regclass = 'documents'::regclass;
-         CREATE VIEW other_schema AS SELECT id FROM grants WHERE relation_name = 'audit.documents';"
+         CREATE VIEW other_schema AS SELECT id FROM grants WHERE relation_name = 'audit.documents';
+         CREATE VIEW paired AS SELECT id FROM grants WHERE (relation_name, kind) = ('public.documents', 'entry');"
     );
     assert_eq!(
         objects(CatalogNameAsText::default(), Deployment::default(), &sql),
-        ["listed", "qualified"]
+        ["listed", "paired", "qualified"]
     );
 }
 
@@ -656,7 +665,10 @@ const INVITATIONS: &str = "CREATE TABLE invitations (id INT PRIMARY KEY, email T
 fn email_comparisons_pass_only_when_both_sides_fold_the_same_case() {
     let sql = format!(
         "{INVITATIONS}
+         CREATE TABLE row_lowered (id INT PRIMARY KEY, owner_email TEXT NOT NULL, CHECK ((owner_email, id) = (lower(owner_email), id)));
          CREATE VIEW exact AS SELECT id FROM invitations WHERE email = current_setting('app.verified_email', true);
+         CREATE VIEW exact_row AS SELECT id FROM invitations WHERE (email, id) = (current_setting('app.verified_email', true), 1);
+         CREATE VIEW row_held AS SELECT id FROM row_lowered WHERE owner_email = lower(current_setting('app.verified_email', true));
          CREATE VIEW one_side AS SELECT id FROM invitations WHERE email = lower(current_setting('app.verified_email', true));
          CREATE VIEW both_sides AS SELECT id FROM invitations WHERE lower(email) = lower(NULLIF(current_setting('app.verified_email', true), ''));
          CREATE VIEW mixed_cases AS SELECT id FROM invitations WHERE upper(email) = lower(current_setting('app.verified_email', true));
@@ -673,6 +685,7 @@ fn email_comparisons_pass_only_when_both_sides_fold_the_same_case() {
         objects(CaseSensitiveEmail::default(), Deployment::default(), &sql),
         [
             "exact",
+            "exact_row",
             "held_unfolded",
             "json_claim",
             "mixed_cases",
@@ -692,6 +705,7 @@ fn email_comparisons_pass_only_when_both_sides_fold_the_same_case() {
         ),
         [
             "exact",
+            "exact_row",
             "held",
             "held_unfolded",
             "json_claim",
@@ -713,6 +727,7 @@ fn email_comparisons_pass_only_when_both_sides_fold_the_same_case() {
         ),
         [
             "exact",
+            "exact_row",
             "held",
             "held_unfolded",
             "json_claim",
@@ -730,6 +745,7 @@ fn email_comparisons_pass_only_when_both_sides_fold_the_same_case() {
         ),
         [
             "exact",
+            "exact_row",
             "held_unfolded",
             "json_claim",
             "mixed_cases",
@@ -1189,11 +1205,13 @@ fn negated_and_reversed_equalities_and_every_filter_are_read() {
            AS $$ UPDATE grants SET level = 'admin' WHERE level = required OR (level = 'admin' AND required IN ('read', 'write')) OR (level = 'write' AND required = 'read') $$;
          CREATE VIEW nested_join AS SELECT d.id FROM (documents d JOIN grants g ON g.id = d.id) WHERE {order};
          CREATE VIEW crossed AS SELECT d.id FROM documents d CROSS JOIN grants g WHERE {order};
-         CREATE VIEW derived AS SELECT s.x = 'read' OR s.x = 'write' AS listed FROM (SELECT NULL AS x) s;"
+         CREATE VIEW derived AS SELECT s.x = 'read' OR s.x = 'write' AS listed FROM (SELECT NULL AS x) s;
+         CREATE FUNCTION paired(required TEXT) RETURNS SETOF INT LANGUAGE sql STABLE
+           AS $$ SELECT id FROM grants WHERE level = required OR (level, required) = ('admin', 'read') OR (level, required) = ('admin', 'write') OR (level, required) = ('write', 'read') $$;"
     );
     let found = explained(OrderedSetAsDisjunction::default(), &sql);
-    assert_eq!(found.len(), 5, "{found:#?}");
-    for (comparison, count) in [("level >= required", 3), ("g.level >= d.required_level", 2)] {
+    assert_eq!(found.len(), 6, "{found:#?}");
+    for (comparison, count) in [("level >= required", 4), ("g.level >= d.required_level", 2)] {
         assert_eq!(
             found
                 .iter()

@@ -74,9 +74,9 @@ use crate::{
         null_support::{may_hold_null, rejects_null},
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
-            acting, client_roles, conjuncts, disjuncts, evaluates_every_term, is_column_reference,
-            is_role_read, is_tautology, selects_every_column, sets_only_search_path,
-            sql_query_body, sql_statements_body, unnested, unwrapped,
+            acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
+            is_column_reference, is_role_read, is_tautology, only_equalities, selects_every_column,
+            sets_only_search_path, sql_query_body, sql_statements_body, unnested, unwrapped,
         },
         set_call_support::item_expression,
         table_rules::redundant_term::{assumed, guaranteed_checks},
@@ -1953,8 +1953,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             else {
                 continue;
             };
-            let fixed = held.iter().find_map(|conjunct| {
-                let (fixed, values) = fixed_by(conjunct)?;
+            let fixed = held.iter().flat_map(fixed_by).find_map(|(fixed, values)| {
                 match values.as_slice() {
                     [value] if fixed == name => kept_literal(value, true).map(str::to_owned),
                     _ => None,
@@ -2935,14 +2934,13 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 if !arm.exhaustive || arm.drawn.table != table {
                     continue;
                 }
-                for condition in arm.drawn.conditions.iter().chain(&arm.drawn.bound) {
-                    let Some((name, _)) = fixed_by(condition) else {
-                        continue;
-                    };
+                let fixed = arm.drawn.conditions.iter().chain(&arm.drawn.bound);
+                for (name, _) in fixed.flat_map(fixed_by) {
                     if columns.iter().any(|(held, _)| *held == name)
                         || conditions
                             .iter()
-                            .any(|stated| fixed_by(stated).is_some_and(|(fixed, _)| fixed == name))
+                            .flat_map(fixed_by)
+                            .any(|(stated, _)| stated == name)
                     {
                         continue;
                     }
@@ -3218,7 +3216,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 }
                 None => whole &= !matches!(clause, Clause::Where),
             }
-            if let Some(membership) = self.joined_set(&resolver, &equalities, relation, conjunct) {
+            for membership in self.joined_sets(&resolver, &equalities, relation, conjunct) {
                 if self.reads_alike(&membership)? {
                     conditions.push(membership);
                 } else {
@@ -3413,48 +3411,50 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         }
     }
 
-    /// `column IN (SELECT schema.f(…))` when `conjunct` holds the `column` of
-    /// `relation` equal to the only column a call `f(…)` in a `FROM` item
-    /// returns, passing each argument as a literal or a parameter. A row
-    /// an outer join fills with `NULL`s never holds it equal.
-    fn joined_set<'r>(
+    /// `column IN (SELECT schema.f(…))` for each `column` of `relation` that
+    /// `conjunct` holds equal, alone or as a field of a row value, to the
+    /// only column a call `f(…)` in a `FROM` item returns, passing each
+    /// argument as a literal or a parameter. A row an outer join fills with
+    /// `NULL`s never holds it equal.
+    fn joined_sets<'r>(
         &self,
         resolver: &Resolver<'r, '_, 'a, DB>,
         equalities: &Equalities<'r>,
         relation: &TableFactor,
         conjunct: &Expr,
-    ) -> Option<Expr> {
-        let (left, right) = match unnested(conjunct) {
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } => (left.as_ref(), right.as_ref()),
-            Expr::In { expr, .. } => (
-                expr.as_ref(),
-                semi_join(conjunct).and_then(carried_column)?.0,
-            ),
-            _ => return None,
+    ) -> Vec<Expr> {
+        let pairs = match unnested(conjunct) {
+            Expr::In { expr, .. } => match semi_join(conjunct).and_then(carried_column) {
+                Some((drawn, ..)) => vec![(expr.as_ref(), drawn)],
+                None => return Vec::new(),
+            },
+            equality => equated(equality),
         };
-        [(left, right), (right, left)]
+        pairs
             .into_iter()
-            .find_map(|(tested, drawn)| {
-                let Term::Column(column) = term(resolver, tested, relation, equalities)? else {
-                    return None;
-                };
-                let (
-                    ColumnDefinition::FunctionResult {
-                        function,
-                        data_type: FunctionResultType::Scalar { .. },
-                    },
-                    binding,
-                ) = resolver.reference(unnested(drawn))?
-                else {
-                    return None;
-                };
-                let arguments = self.passed(binding.entry()?.factor(), function)?;
-                Some(in_set(&[column], &call_of(function, arguments)))
+            .filter_map(|(left, right)| {
+                [(left, right), (right, left)]
+                    .into_iter()
+                    .find_map(|(tested, drawn)| {
+                        let Term::Column(column) = term(resolver, tested, relation, equalities)?
+                        else {
+                            return None;
+                        };
+                        let (
+                            ColumnDefinition::FunctionResult {
+                                function,
+                                data_type: FunctionResultType::Scalar { .. },
+                            },
+                            binding,
+                        ) = resolver.reference(unnested(drawn))?
+                        else {
+                            return None;
+                        };
+                        let arguments = self.passed(binding.entry()?.factor(), function)?;
+                        Some(in_set(&[column], &call_of(function, arguments)))
+                    })
             })
+            .collect()
     }
 
     /// What `condition`, stated of the columns of `table` besides its
@@ -3994,10 +3994,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             return Ok(());
         };
         let mut fixed: Vec<(Cow<'_, str>, &Expr)> = Vec::new();
-        for condition in met {
-            let Some((column, values)) = fixed_by(condition) else {
-                continue;
-            };
+        for (column, values) in met.iter().flat_map(fixed_by) {
             if let [value] = values.as_slice()
                 && literal(value).is_some()
                 && let Some(stored) = column_named(database, table, &column)?
@@ -4992,21 +4989,15 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         {
             return Ok(None);
         }
-        let equalities = conjuncts(selection);
+        let Some(equalities) = only_equalities(selection) else {
+            return Ok(None);
+        };
         let mut keys = Vec::with_capacity(equalities.len());
         let mut positions = Vec::with_capacity(equalities.len());
-        for equality in equalities {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = unnested(equality)
-            else {
-                return Ok(None);
-            };
+        for (left, right) in equalities {
             let Some((key, position)) = [(left, right), (right, left)]
                 .into_iter()
-                .find_map(|(value, key)| Some((key.as_ref(), self.call_column(value, relation)?)))
+                .find_map(|(value, key)| Some((key, self.call_column(value, relation)?)))
             else {
                 return Ok(None);
             };
@@ -5538,16 +5529,11 @@ impl<'r> Equalities<'r> {
         let mut equalities = Self::default();
         for &(_, filter) in filters {
             let pairs = match unnested(filter) {
-                Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Eq,
-                    right,
-                } => vec![(left.as_ref(), right.as_ref())],
                 Expr::In { .. } => match found(filter) {
                     Some(select) => carried_pairs(filter, select),
                     None => continue,
                 },
-                _ => continue,
+                equality => equated(equality),
             };
             for (left, right) in pairs {
                 if let (Some((left, kind)), Some((right, other))) =
@@ -7037,7 +7023,7 @@ fn discriminators<'a, DB: DatabaseLike>(
     conditions: &[Expr],
 ) -> Result<Vec<Pinned<'a, DB>>, LookupError> {
     let mut fixed = Vec::new();
-    for (name, values) in conditions.iter().filter_map(fixed_by) {
+    for (name, values) in conditions.iter().flat_map(fixed_by) {
         if let Some(column) = column_named(database, table, &name)?
             && let Some(pinned) = pin(database, column, &values)?
         {

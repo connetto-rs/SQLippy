@@ -26,7 +26,7 @@ use crate::rules::{
     closed_set_support::names_column,
     function_reach_support::{calls_builtin, names_catalog},
     literal_support::{number_literal, string_value, text_literal},
-    policy_support::{conjuncts, unnested},
+    policy_support::{conjuncts, equated, unnested},
 };
 
 /// The unit classes an interval's values may hold a non-zero amount of.
@@ -1087,18 +1087,11 @@ fn zeroed<'e>(
 ) -> Classes {
     let mut total = Pinned::default();
     for check in checks {
-        for conjunct in conjuncts(check) {
-            if let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = unnested(conjunct)
-            {
-                let found = pinned(left, right, subject);
-                total.zeroed = total.zeroed.union(found.zeroed);
-                total.extracted.extend(found.extracted);
-                total.linked.extend(found.linked);
-            }
+        for (left, right) in conjuncts(check).into_iter().flat_map(equated) {
+            let found = pinned(left, right, subject);
+            total.zeroed = total.zeroed.union(found.zeroed);
+            total.extracted.extend(found.extracted);
+            total.linked.extend(found.linked);
         }
     }
     let pinned = |units: &[Unit]| units.iter().all(|unit| total.extracted.contains(unit));

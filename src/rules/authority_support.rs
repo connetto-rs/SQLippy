@@ -18,7 +18,8 @@ use crate::{
     deployment::Deployment,
     error::PolicyClause,
     rules::policy_support::{
-        Command, conjuncts, is_column_reference, sql_query_body, walked_clauses,
+        Command, compared_fields, conjuncts, equated, is_column_reference, sql_query_body,
+        walked_clauses,
     },
 };
 
@@ -92,10 +93,11 @@ fn tested_operands(filter: &Expr) -> Vec<&Expr> {
                 | BinaryOperator::Gt
                 | BinaryOperator::GtEq,
             right,
-        } => [(left, right), (right, left)]
+        } => compared_fields(left, right)
             .into_iter()
+            .flat_map(|(left, right)| [(left, right), (right, left)])
             .filter(|(operand, other)| !is_literal(operand) && is_literal(other))
-            .map(|(operand, _)| operand.as_ref())
+            .map(|(operand, _)| operand)
             .collect(),
         Expr::In {
             expr,
@@ -221,12 +223,7 @@ impl Uses {
         if let Some(query) = compared_set(expression) {
             self.queries.push((std::ptr::from_ref(query), Reading::Fed));
         }
-        if let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = expression
-        {
+        for (left, right) in equated(expression) {
             for (column, other) in [(left, right), (right, left)] {
                 if is_column_reference(column) {
                     self.note(other, Reading::Fed);
@@ -447,16 +444,11 @@ pub(crate) fn credential_compared<DB: DatabaseLike>(
     scope: &ColumnScope<'_, '_, DB>,
     expression: &Expr,
 ) -> Result<Vec<TableColumn>, LookupError> {
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = expression
-    else {
-        return Ok(Vec::new());
-    };
     let mut compared = Vec::new();
-    for (column, other) in [(left, right), (right, left)] {
+    for (column, other) in equated(expression)
+        .into_iter()
+        .flat_map(|(left, right)| [(left, right), (right, left)])
+    {
         if is_credential_value(deployment, other)
             && is_column_reference(column)
             && let Some(ColumnDefinition::Base { table, column, .. }) =
@@ -583,18 +575,12 @@ impl<DB: DatabaseLike> QueryWalk<'_, '_, '_, '_, '_, DB> {
         reading: Reading,
     ) -> Result<(), LookupError> {
         let mut subjects: Vec<TableColumn> = Vec::new();
-        let mut pairs = Vec::new();
-        for filter in filters {
-            if let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = filter
-            {
-                pairs.push((left.as_ref(), right.as_ref()));
-                pairs.push((right.as_ref(), left.as_ref()));
-            }
-        }
+        let pairs: Vec<(&Expr, &Expr)> = filters
+            .iter()
+            .copied()
+            .flat_map(equated)
+            .flat_map(|(left, right)| [(left, right), (right, left)])
+            .collect();
         for (column, other) in &pairs {
             if is_credential_value(self.authority.deployment, other)
                 && let Some(subject) = self.base(scope, column)?

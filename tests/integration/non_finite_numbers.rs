@@ -161,6 +161,7 @@ fn is_not_distinct_from_is_not_null_and_all_are_read() {
     let raised = admitted(
         "CREATE TABLE t (
              exact DOUBLE PRECISION CHECK (exact IS NOT DISTINCT FROM 1.5),
+             paired DOUBLE PRECISION CHECK ((paired, 1) = (1.5, 1)),
              present DOUBLE PRECISION CHECK (present IS NOT NULL AND present < 'Infinity'),
              below DOUBLE PRECISION CHECK (below < ALL (ARRAY[1.0, 2.0]))
          );",

@@ -3074,6 +3074,10 @@ fn a_setting_read_with_or_without_missing_ok_admits_alike_where_null_rejects_the
             format!("resource.owner = {missing}"),
         ),
         (
+            format!("(owner, id) = ({erroring}, 1)"),
+            format!("(resource.owner, resource.id) = ({missing}, 1)"),
+        ),
+        (
             format!("owner = {missing}"),
             format!("resource.owner = {erroring}"),
         ),
@@ -8169,6 +8173,13 @@ fn a_private_walk_keyed_by_a_composite_key_confines_a_test_of_the_whole_key() {
                              WHERE resource.id = walked.id AND (walked.namespace_id = resource.namespace_id))",
             ).as_str(),
         ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "EXISTS (SELECT 1 FROM authz.walk() walked
+                         WHERE (walked.namespace_id, walked.id) = (resource.namespace_id, resource.id))",
+            ).as_str(),
+        ),
     ] {
         assert_eq!(
             reported_over_composite_walk(walk, body),
@@ -8237,6 +8248,13 @@ fn a_test_of_part_of_a_composite_key_or_its_columns_out_of_place_is_reported() {
             readable_where(
                 "EXISTS (SELECT 1 FROM authz.walk() walked
                          WHERE walked.namespace_id = resource.id AND walked.id = resource.namespace_id)",
+            ).as_str(),
+        ),
+        (
+            EVERY_PAIR,
+            readable_where(
+                "EXISTS (SELECT 1 FROM authz.walk() walked
+                         WHERE (walked.namespace_id, walked.id) = (resource.id, resource.namespace_id))",
             ).as_str(),
         ),
         (
@@ -9548,6 +9566,8 @@ fn a_row_held_equal_to_a_helper_value_keeps_the_conditions_it_is_drawn_under() {
     for read in [
         "JOIN authz.listed() listed (id) ON listed.id = resource.id",
         "CROSS JOIN authz.listed() listed (id) WHERE resource.id = listed.id",
+        "JOIN authz.listed() listed (id) ON (listed.id, 1) = (resource.id, 1)",
+        "CROSS JOIN authz.listed() listed (id) WHERE (resource.id, 1) = (listed.id, 1)",
         "WHERE resource.id IN (SELECT listed.id FROM authz.listed() listed (id))",
         "WHERE EXISTS (SELECT 1 FROM authz.listed() listed (id) WHERE listed.id = resource.id)",
         "LEFT JOIN authz.listed() listed (id) ON TRUE WHERE listed.id = resource.id",
@@ -9829,6 +9849,10 @@ fn a_column_fixed_to_a_literal_stands_for_it_in_a_tested_pair() {
         (
             format!("resource.kind = 'organization' AND {column_pair}"),
             by_literal,
+        ),
+        (
+            format!("(resource.kind, resource.id) = ('organization', 1) AND {literal_pair}"),
+            by_kind,
         ),
     ] {
         assert_eq!(

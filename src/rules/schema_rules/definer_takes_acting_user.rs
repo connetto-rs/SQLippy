@@ -20,7 +20,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         authority_support::authority_columns, function_rules::unreadable_body,
-        grant_support::function_callers,
+        grant_support::function_callers, policy_support::equated,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -67,17 +67,18 @@ impl Visitor for BodyReads<'_> {
             return ControlFlow::Break(());
         }
         if let Expr::BinaryOp {
-            left,
             op: BinaryOperator::Eq,
-            right,
+            ..
         } = expression
         {
-            for (column, other) in [(left, right), (right, left)] {
-                if self.compared.is_none()
-                    && self.is_parameter(other)
-                    && last_name(column).is_some_and(|name| self.columns.contains(&name))
-                {
-                    self.compared = Some(expression.to_string());
+            for (left, right) in equated(expression) {
+                for (column, other) in [(left, right), (right, left)] {
+                    if self.compared.is_none()
+                        && self.is_parameter(other)
+                        && last_name(column).is_some_and(|name| self.columns.contains(&name))
+                    {
+                        self.compared = Some(expression.to_string());
+                    }
                 }
             }
         }

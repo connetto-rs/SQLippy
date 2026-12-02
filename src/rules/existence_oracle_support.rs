@@ -925,17 +925,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         self.draws_row_key(query, |select, scope| {
             let mut pairs = Vec::new();
             for conjunct in select.selection.iter().flat_map(conjuncts) {
-                if let Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Eq,
-                    right,
-                } = unwrapped(conjunct)
-                    && is_column(left)
-                    && is_column(right)
-                {
+                for (left, right) in equated(unwrapped(conjunct)) {
+                    if !is_column(left) || !is_column(right) {
+                        continue;
+                    }
                     for (inner, outer) in [(left, right), (right, left)] {
                         if scope.resolve_column_binding(outer)?.is_none() {
-                            pairs.push((outer.as_ref(), inner.as_ref()));
+                            pairs.push((outer, inner));
                         }
                     }
                 }
@@ -954,16 +950,21 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(true);
         }
         match unwrapped(conjunct) {
-            Expr::BinaryOp {
-                left,
+            equality @ Expr::BinaryOp {
                 op: BinaryOperator::Eq,
-                right,
+                ..
             } => {
-                for (column, value) in [(left, right), (right, left)] {
-                    if let Expr::Subquery(query) = unwrapped(value)
-                        && self.yields_readable_row(slice::from_ref(column), query)?
-                    {
-                        return Ok(true);
+                for (left, right) in equated(equality) {
+                    for (column, value) in [(left, right), (right, left)] {
+                        let items = match unwrapped(column) {
+                            Expr::Tuple(items) => items.as_slice(),
+                            _ => slice::from_ref(column),
+                        };
+                        if let Expr::Subquery(query) = unwrapped(value)
+                            && self.yields_readable_row(items, query)?
+                        {
+                            return Ok(true);
+                        }
                     }
                 }
                 Ok(false)
@@ -1156,16 +1157,17 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(self.whole_key());
         }
         match unwrapped(conjunct) {
-            Expr::BinaryOp {
-                left,
+            equality @ Expr::BinaryOp {
                 op: BinaryOperator::Eq,
-                right,
+                ..
             } => {
                 let mut confined = 0;
-                for (column, value) in [(left, right), (right, left)] {
-                    let named = self.key_columns_named(column);
-                    if named != 0 && self.confining_value(policy, value)? {
-                        confined |= named;
+                for (left, right) in equated(equality) {
+                    for (column, value) in [(left, right), (right, left)] {
+                        let named = self.key_columns_named(column);
+                        if named != 0 && self.confining_value(policy, value)? {
+                            confined |= named;
+                        }
                     }
                 }
                 Ok(confined)
@@ -2603,15 +2605,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         // The columns each row draws from each relation, by the row and the
         // relation's source.
         let mut joined: Vec<((usize, usize), Vec<DrawnColumn>)> = Vec::new();
-        for filter in filters(select) {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = without_parentheses(filter)
-            else {
-                continue;
-            };
+        for (left, right) in filters(select).flat_map(equated) {
             let (Some(left), Some(right)) = (
                 resolved_at(sources, without_parentheses(left)),
                 resolved_at(sources, without_parentheses(right)),
@@ -3706,15 +3700,7 @@ fn walk_joins<DB: DatabaseLike>(
         return None;
     }
     let mut from = vec![None; width];
-    for filter in filters(step) {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = without_parentheses(filter)
-        else {
-            continue;
-        };
+    for (left, right) in filters(step).flat_map(equated) {
         for (walk_side, edge_side) in [(left, right), (right, left)] {
             if let Some((source, column)) = resolve_in(sources, without_parentheses(walk_side))
                 && walked.contains(&sources[source].name)

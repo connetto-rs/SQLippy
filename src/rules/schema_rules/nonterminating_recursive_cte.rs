@@ -15,7 +15,7 @@ use crate::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         function_reach_support::calls_catalog,
-        policy_support::{conjuncts, unnested},
+        policy_support::{conjuncts, equated, unnested},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -95,26 +95,37 @@ fn bounded(recursive: &RecursiveItem<'_>) -> bool {
 /// table column the term replaces on each step by NULL or by its part past a
 /// separator found in it, so the column's length falls until the walk stops.
 fn consumed(recursive: &RecursiveItem<'_>) -> bool {
-    recursive.conditions().into_iter().any(|condition| {
-        let rejected = match unnested(condition) {
-            Expr::IsNotNull { expr: operand, .. } => recursive.working_column(operand),
+    let rejects = |left: &Expr, right: &Expr| {
+        recursive
+            .working_column(left)
+            .or_else(|| recursive.working_column(right))
+            .is_some_and(|column| shrinks(recursive, column))
+    };
+    recursive
+        .conditions()
+        .into_iter()
+        .any(|condition| match unnested(condition) {
+            Expr::IsNotNull { expr: operand, .. } => recursive
+                .working_column(operand)
+                .is_some_and(|column| shrinks(recursive, column)),
+            equality @ Expr::BinaryOp {
+                op: BinaryOperator::Eq,
+                ..
+            } => equated(equality)
+                .into_iter()
+                .any(|(left, right)| rejects(left, right)),
             Expr::BinaryOp {
                 left,
                 op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
+                    BinaryOperator::NotEq
                     | BinaryOperator::Lt
                     | BinaryOperator::LtEq
                     | BinaryOperator::Gt
                     | BinaryOperator::GtEq,
                 right,
-            } => recursive
-                .working_column(left)
-                .or_else(|| recursive.working_column(right)),
-            _ => None,
-        };
-        rejected.is_some_and(|column| shrinks(recursive, column))
-    })
+            } => rejects(left, right),
+            _ => false,
+        })
 }
 
 /// Whether the recursive term puts in `column`'s place only NULL or a

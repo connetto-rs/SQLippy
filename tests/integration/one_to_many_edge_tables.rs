@@ -206,6 +206,14 @@ fn a_constant_discriminator_marks_a_subtype() {
              UNIQUE (id, kind),
              FOREIGN KEY (id, kind) REFERENCES grantees (id, kind)
          );",
+        // A row-value equality holds each of its fields.
+        "CREATE TABLE teams (
+             id UUID PRIMARY KEY,
+             kind TEXT NOT NULL,
+             organization_id UUID NOT NULL REFERENCES organizations (id),
+             CHECK ((kind, id) = ('team', id)),
+             FOREIGN KEY (id, kind) REFERENCES grantees (id, kind)
+         );",
         "CREATE TABLE teams (
              id UUID PRIMARY KEY,
              kind TEXT GENERATED ALWAYS AS ('team') STORED,

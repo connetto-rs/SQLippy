@@ -365,6 +365,7 @@ fn a_key_an_update_guarded_by_its_own_filter_consumes_is_clean() {
     for edits in [
         vec![keyed("id = NEW.invitation_id AND NOT accepted")],
         vec![keyed("NOT accepted AND invitations.id = NEW.invitation_id")],
+        vec![keyed("(id, accepted) = (NEW.invitation_id, false)")],
         vec![
             pending_by.clone(),
             stamping,
@@ -2510,6 +2511,20 @@ fn a_walk_drawn_whole_is_clean() {
                 "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
                 "WHERE (id, organization_id) IN (SELECT * FROM authz.containers_with('reader')) $$;",
             )],
+        ]
+        .concat(),
+        [
+            TWO_COLUMN_WALK_EDITS,
+            &[
+                (
+                    "WHERE id IN (SELECT * FROM authz.containers_with('reader')) $$;",
+                    "WHERE (id, organization_id) IN (SELECT * FROM authz.containers_with('reader')) $$;",
+                ),
+                (
+                    "ON child.parent_id = reached.id AND child.organization_id = reached.organization_id\n",
+                    "ON (child.parent_id, child.organization_id) = (reached.id, reached.organization_id)\n",
+                ),
+            ],
         ]
         .concat(),
         vec![(

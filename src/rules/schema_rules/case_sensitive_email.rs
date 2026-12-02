@@ -31,7 +31,7 @@ use crate::{
         },
         literal_support::text_literal,
         name_support::names_email,
-        policy_support::{conjuncts, unnested},
+        policy_support::{compared_fields, conjuncts, equated, unnested},
         type_support::underlying_type,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },
@@ -281,17 +281,9 @@ fn is_citext(type_name: &str) -> bool {
 }
 
 /// The case a top-level conjunct `column = lower(column)`, in either order,
-/// of a check of the column whose stored name is `stored` holds it in on
-/// `engine`.
+/// alone or as a field of a row value, of a check of the column whose
+/// stored name is `stored` holds it in on `engine`.
 fn held_case(conjunct: &Expr, stored: &str, engine: Engine) -> Option<Case> {
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = conjunct
-    else {
-        return None;
-    };
     let folded = |bare: &Expr, call: &Expr| {
         let Expr::Function(function) = unnested(call) else {
             return None;
@@ -299,7 +291,9 @@ fn held_case(conjunct: &Expr, stored: &str, engine: Engine) -> Option<Case> {
         let (case, argument) = folding(function, engine)?;
         (names_cast_column(bare, stored) && names_cast_column(argument, stored)).then_some(case)
     };
-    folded(left, right).or_else(|| folded(right, left))
+    equated(conjunct)
+        .into_iter()
+        .find_map(|(left, right)| folded(left, right).or_else(|| folded(right, left)))
 }
 
 /// The email column the column side `expression` reads on `engine`,
@@ -402,7 +396,10 @@ impl<DB: DatabaseLike> Visitor for Comparisons<'_, '_, '_, '_, DB> {
         else {
             return ControlFlow::Continue(());
         };
-        for (column_side, request_side) in [(left, right), (right, left)] {
+        for (column_side, request_side) in compared_fields(left, right)
+            .into_iter()
+            .flat_map(|(left, right)| [(left, right), (right, left)])
+        {
             let Some(request) = source(self.database, self.vocabularies, request_side, CALL_DEPTH)
             else {
                 continue;

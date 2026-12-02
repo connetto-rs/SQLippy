@@ -136,6 +136,18 @@ fn a_parent_write_a_deferred_check_refuses_when_stray_is_not_reported() {
         ),
         ("WHEN (NEW.kind IN ('user', 'team'))", "WHEN (NEW.kind = 'user')")],
         &[(
+            "IF EXISTS (SELECT 1 FROM grantees grantee WHERE grantee.id = NEW.id AND grantee.kind = NEW.kind)
+        AND NOT (CASE NEW.kind
+          WHEN 'user' THEN EXISTS (SELECT 1 FROM users principal WHERE principal.id = NEW.id)
+          WHEN 'team' THEN EXISTS (SELECT 1 FROM teams team WHERE team.id = NEW.id)
+        END) THEN",
+            "IF NOT EXISTS (SELECT FROM users principal WHERE principal.id = NEW.id AND principal.kind = 'user') THEN",
+        ),
+        (
+            "WHEN (NEW.kind IN ('user', 'team'))",
+            "WHEN ((NEW.kind, NEW.kind) = ('user', 'user'))",
+        )],
+        &[(
             "CREATE TABLE users (\n      id UUID PRIMARY KEY,",
             "CREATE TABLE users (\n      name TEXT,\n      id UUID PRIMARY KEY,",
         ),

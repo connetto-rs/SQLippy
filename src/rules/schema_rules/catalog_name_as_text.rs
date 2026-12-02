@@ -16,7 +16,7 @@ use crate::{
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         literal_support::text_literal,
-        policy_support::unnested,
+        policy_support::{compared_fields, unnested},
         type_support::underlying_type,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },
@@ -76,7 +76,8 @@ CREATE FUNCTION document_grants() RETURNS SETOF INT LANGUAGE sql STABLE AS $$ SE
     }
 );
 
-/// The operand pairs a comparison tests, each in both orders.
+/// The operand pairs a comparison tests, each in both orders, a row value
+/// field by field.
 fn compared(expression: &Expr) -> Vec<(&Expr, &Expr)> {
     let pairs: Vec<(&Expr, &Expr)> = match expression {
         Expr::BinaryOp {
@@ -85,7 +86,7 @@ fn compared(expression: &Expr) -> Vec<(&Expr, &Expr)> {
             right,
         }
         | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => vec![(left, right)],
+        | Expr::IsNotDistinctFrom(left, right) => compared_fields(left, right),
         Expr::In {
             expr,
             target: InTarget::List(list),

@@ -16,7 +16,7 @@ use sqlparser::ast::{BinaryOperator, DataType, Expr, InTarget};
 use crate::rules::{
     literal_support::{string_value, text_literal},
     null_support::may_hold_null,
-    policy_support::{conjuncts, unwrapped},
+    policy_support::{conjuncts, equated, unwrapped},
     type_support::underlying_type,
 };
 
@@ -293,7 +293,7 @@ pub(crate) fn checked_values<'a, DB: DatabaseLike>(
         }
         if let Some((_, values)) = conjuncts(check.expression(database))
             .into_iter()
-            .filter_map(fixed_by)
+            .flat_map(fixed_by)
             .find(|(name, _)| *name == stored)
         {
             return Ok(Some(values));
@@ -348,23 +348,26 @@ pub(crate) fn kept_literal(mut expression: &Expr, enumeration: bool) -> Option<&
     }
 }
 
-/// The column `condition` fixes with `=` or `IN` to values reading no
-/// column, with the values.
-pub(crate) fn fixed_by(condition: &Expr) -> Option<(Cow<'_, str>, Vec<&Expr>)> {
+/// The columns `condition` fixes with `=` or `IN` to values reading no
+/// column, each with its values.
+pub(crate) fn fixed_by(condition: &Expr) -> Vec<(Cow<'_, str>, Vec<&Expr>)> {
     match unwrapped(condition) {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } => [(left, right), (right, left)]
-            .into_iter()
-            .find_map(|(column, value)| Some((stored_name(column)?, vec![value.as_ref()]))),
         Expr::In {
             expr,
             target: InTarget::List(list),
             negated: false,
             ..
-        } => Some((stored_name(expr)?, list.iter().collect())),
-        _ => None,
+        } => stored_name(expr)
+            .map(|name| (name, list.iter().collect()))
+            .into_iter()
+            .collect(),
+        equality => equated(equality)
+            .into_iter()
+            .filter_map(|(left, right)| {
+                [(left, right), (right, left)]
+                    .into_iter()
+                    .find_map(|(column, value)| Some((stored_name(column)?, vec![value])))
+            })
+            .collect(),
     }
 }

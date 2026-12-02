@@ -19,7 +19,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         literal_support::text_literal, plpgsql_flow_support::plpgsql_block,
-        trigger_support::evaluated,
+        policy_support::compared_fields, trigger_support::evaluated,
     },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
@@ -115,12 +115,15 @@ impl Visitor for Comparison<'_> {
                 || (is_table_name(self.namespace, right) && text_literal(left).is_some())
         };
         let found = match expression {
-            Expr::BinaryOp { left, op, right } => {
-                matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) && compared(left, right)
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq | BinaryOperator::NotEq,
+                right,
             }
-            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
-                compared(left, right)
-            }
+            | Expr::IsDistinctFrom(left, right)
+            | Expr::IsNotDistinctFrom(left, right) => compared_fields(left, right)
+                .into_iter()
+                .any(|(left, right)| compared(left, right)),
             Expr::In {
                 expr,
                 target: InTarget::List(list),

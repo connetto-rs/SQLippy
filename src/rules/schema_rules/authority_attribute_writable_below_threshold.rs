@@ -23,7 +23,9 @@ use crate::{
         function_body_support::{function_body, parameter},
         function_reach_support::policy_functions,
         grant_support::withheld,
-        policy_support::{Command, Stage, applied, conjuncts, sql_query_body, walked_clauses},
+        policy_support::{
+            Command, Stage, applied, conjuncts, equated, sql_query_body, walked_clauses,
+        },
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
@@ -82,19 +84,12 @@ impl<DB: DatabaseLike> Thresholds<'_, '_, '_, DB> {
         let scope = self.root.scope_for_select(select).unwrap();
         let conditions = filters(select);
         let mut credential_tables = Vec::new();
-        for condition in &conditions {
-            if let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = condition
-            {
-                for (operand, other) in [(left, right), (right, left)] {
-                    if is_credential_value(self.deployment, other)
-                        && let Some(subject) = column(self.database, &scope, operand)?
-                    {
-                        credential_tables.push(subject.table(self.database));
-                    }
+        for (left, right) in conditions.iter().copied().flat_map(equated) {
+            for (operand, other) in [(left, right), (right, left)] {
+                if is_credential_value(self.deployment, other)
+                    && let Some(subject) = column(self.database, &scope, operand)?
+                {
+                    credential_tables.push(subject.table(self.database));
                 }
             }
         }
