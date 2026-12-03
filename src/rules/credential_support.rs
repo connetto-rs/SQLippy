@@ -1238,8 +1238,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             let factors = std::iter::once((&table.relation, None))
                 .chain(table.joins.iter().map(|join| (&join.relation, Some(join))));
             for (factor, join) in factors {
-                let read = match self.stored_factor(factor, scope)? {
-                    Some(stored) => Some(stored),
+                let read = match self.stored_factor(factor, None, scope)? {
+                    Some((stored, _)) => Some(stored),
                     None if inner => self.flattened(factor, scope)?.map(|(read, filter)| {
                         flattened = true;
                         conjuncts.extend(filter);
@@ -1248,19 +1248,20 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     None => return Ok(None),
                 };
                 let Some(read) = read else {
-                    match factor {
+                    let exposed = match factor {
                         TableFactor::Derived { alias, .. } => {
-                            dropped.extend(alias.as_ref().map(|alias| alias.name.clone()));
+                            Some(alias.as_ref().map(|alias| alias.name.clone()))
                         }
                         TableFactor::Table { name, alias, .. }
                         | TableFactor::Function { name, alias, .. } => {
-                            let Some(exposed) = exposed_name(name, alias.as_ref()) else {
-                                return Ok(None);
-                            };
-                            dropped.push(exposed);
+                            exposed_name(name, alias.as_ref()).map(Some)
                         }
-                        _ => return Ok(None),
-                    }
+                        _ => None,
+                    };
+                    let Some(exposed) = exposed else {
+                        return Ok(None);
+                    };
+                    dropped.extend(exposed);
                     left_out = true;
                     continue;
                 };
@@ -1330,13 +1331,11 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 args: None,
                 ..
             } if alias.as_ref().is_none_or(|alias| alias.columns.is_empty()) => {
-                let Some(exposed) = exposed_name(name, alias.as_ref()) else {
-                    return Ok(None);
-                };
+                let exposed = exposed_name(name, alias.as_ref());
                 if let Some((item, body)) = scope.items.and_then(|items| items.read_by(name)) {
-                    if !item.alias.columns.is_empty() {
+                    let Some(exposed) = exposed.filter(|_| item.alias.columns.is_empty()) else {
                         return Ok(None);
-                    }
+                    };
                     return Scope {
                         items: Some(&body),
                         types: scope.types,
@@ -1350,7 +1349,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     let path = reading.last().and_then(|reading| reading.path.as_deref());
                     stored_relation(self.database, name, path)?
                 };
-                let Some(Relation::View(view)) = relation else {
+                let (Some(exposed), Some(Relation::View(view))) = (exposed, relation) else {
                     return Ok(None);
                 };
                 if view.is_materialized() || !view.declared_column_names().is_empty() {
@@ -1424,21 +1423,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 _ => return Ok(None),
             }
         }
-        let Some(mut stored) = self.stored_factor(relation, scope)? else {
+        let Some((stored, table)) = self.stored_factor(relation, Some(exposed), scope)? else {
             return Ok(None);
         };
-        let TableFactor::Table { name, alias, .. } = &mut stored else {
-            return Ok(None);
-        };
-        let Some(table) = stored_table(self.database, name, None)? else {
-            return Ok(None);
-        };
-        *alias = Some(TableAlias {
-            explicit: true,
-            name: exposed.clone(),
-            columns: Vec::new(),
-            at: None,
-        });
         let columns = ColumnMap {
             factor: relation,
             pairs: table
@@ -1834,12 +1821,15 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
 
     /// `factor` naming the stored table it reads by its schema, so that a
     /// query outside the `WITH` items and the search path in reach reads the
-    /// same table, or `None` when it reads anything else.
+    /// same table, with that table, or `None` when it reads anything else.
+    /// The factor exposes its columns under `exposed` when set, and under
+    /// its own alias otherwise.
     fn stored_factor(
         &self,
         factor: &TableFactor,
+        exposed: Option<&Ident>,
         scope: &Scope<'_, '_, 'a, DB>,
-    ) -> Result<Option<TableFactor>, LookupError> {
+    ) -> Result<Option<(TableFactor, &'a DB::Table)>, LookupError> {
         let TableFactor::Table {
             name,
             alias,
@@ -1879,19 +1869,31 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         {
             return Ok(None);
         }
-        Ok(Some(TableFactor::Table {
-            name: qualified,
-            alias: alias.clone(),
-            args: None,
-            with_hints: with_hints.clone(),
-            version: version.clone(),
-            with_ordinality: *with_ordinality,
-            partitions: partitions.clone(),
-            json_path: json_path.clone(),
-            sample: sample.clone(),
-            index_directives: index_directives.clone(),
-            inheritance: *inheritance,
-        }))
+        let alias = match exposed {
+            Some(exposed) => Some(TableAlias {
+                explicit: true,
+                name: exposed.clone(),
+                columns: Vec::new(),
+                at: None,
+            }),
+            None => alias.clone(),
+        };
+        Ok(Some((
+            TableFactor::Table {
+                name: qualified,
+                alias,
+                args: None,
+                with_hints: with_hints.clone(),
+                version: version.clone(),
+                with_ordinality: *with_ordinality,
+                partitions: partitions.clone(),
+                json_path: json_path.clone(),
+                sample: sample.clone(),
+                index_directives: index_directives.clone(),
+                inheritance: *inheritance,
+            },
+            table,
+        )))
     }
 
     /// `expression` as [`Rewrites`] reads it, moving the columns `columns`
@@ -2187,10 +2189,7 @@ fn keeps_columns(options: &WildcardAdditionalOptions) -> bool {
 fn exposed_name(name: &ObjectName, alias: Option<&TableAlias>) -> Option<Ident> {
     match alias {
         Some(alias) => Some(alias.name.clone()),
-        None => match name.0.last()? {
-            ObjectNamePart::Identifier(written) => Some(written.clone()),
-            ObjectNamePart::Function(_) => None,
-        },
+        None => name.0.last()?.as_ident().cloned(),
     }
 }
 

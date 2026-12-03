@@ -408,7 +408,7 @@ fn granted(check: &str, scope: &str) -> String {
     )
 }
 
-const ADMIN_SCOPES: [&str; 16] = [
+const ADMIN_SCOPES: [&str; 17] = [
     "SELECT administered()",
     "SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone')",
     "SELECT g.team_id FROM grants AS g
@@ -439,6 +439,8 @@ const ADMIN_SCOPES: [&str; 16] = [
        JOIN grants g ON g.role = 'admin' AND (g.grantee = me.id OR g.audience = 'everyone')",
     "SELECT a.team_id FROM invitations i JOIN admin_grants a ON a.team_id = i.team_id
        WHERE a.grantee = CRED OR a.audience = 'everyone'",
+    "SELECT g.team_id FROM generate_series(1, 1) u CROSS JOIN grants g
+       WHERE g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
 ];
 
 #[test]
@@ -476,7 +478,9 @@ fn a_credential_free_arm_the_checks_admit_is_reported() {
         CREATE TABLE private.grants (team_id INT, grantee TEXT, audience TEXT, role TEXT);
         CREATE FUNCTION private_administered() RETURNS SETOF INT LANGUAGE sql STABLE
           SET search_path = private AS $$
-          SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone') $$;";
+          SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone') $$;
+        CREATE VIEW swapped (team_id, grantee, role, audience) AS
+          SELECT team_id, grantee, audience, role FROM grants;";
     for scope in [
         "SELECT private_administered()",
         "WITH grants AS (SELECT team_id, invitee AS grantee, 'everyone' AS audience, 'admin' AS role
@@ -501,6 +505,19 @@ fn a_credential_free_arm_the_checks_admit_is_reported() {
         "SELECT g.team_id
          FROM (SELECT team_id, role, audience FROM grants GROUP BY ROLLUP (team_id, role, audience)) g
          WHERE g.role = 'admin' AND g.audience IS NULL",
+        "SELECT team_id FROM swapped
+         WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone')",
+        "SELECT g.team_id
+         FROM (SELECT team_id, grantee, audience, role
+               FROM (SELECT team_id, grantee, 'everyone' AS audience, role FROM grants) x) g
+         WHERE g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+        "SELECT g.team_id
+         FROM (SELECT * FROM (SELECT team_id, grantee, 'everyone' AS audience, role FROM grants) x) g
+         WHERE g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+        "SELECT g.team_id FROM (SELECT team_id, grantee, audience, members.role FROM grants) g
+         WHERE g.role = 'member' AND (g.grantee = CRED OR g.audience = 'direct')",
+        "SELECT g.team_id FROM generate_series(1, 1) u CROSS JOIN grants g
+         WHERE g.role = 'admin' AND (g.grantee = CRED OR EXISTS (SELECT 1 WHERE u = 1))",
     ] {
         assert_eq!(
             reported(&granted(check, scope)),
