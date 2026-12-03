@@ -194,9 +194,9 @@ impl<DB: DatabaseLike> ColumnMap<'_, '_, DB> {
 /// The row a membership test `tested IN (query)` tests: the table its
 /// `FROM` item reads, its columns the test names, in order, the name the
 /// item goes by, and the search path in reach where the test is read.
-struct Member<'a, DB: DatabaseLike> {
+struct Member<'m, 'a, DB: DatabaseLike> {
     table: &'a DB::Table,
-    columns: Vec<&'a DB::Column>,
+    columns: Vec<&'m DB::Column>,
     relation: Ident,
     path: Option<SearchPath<'a>>,
 }
@@ -1229,7 +1229,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             Expr::Tuple(fields) => fields.as_slice(),
             single => std::slice::from_ref(single),
         };
-        let mut item: Option<(&TableFactor, *const DB::Table, Ident)> = None;
+        let mut item: Option<(Option<&TableFactor>, *const DB::Table, Option<Ident>)> = None;
+        let mut one_item = true;
         let mut read = Vec::with_capacity(fields.len());
         for field in fields {
             let Some((ColumnDefinition::Base { table, column, .. }, binding)) =
@@ -1237,58 +1238,45 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             else {
                 return Ok(None);
             };
-            let (Some(entry), Some((name, quoted))) = (binding.entry(), binding.relation()) else {
-                return Ok(None);
-            };
-            match item {
-                Some((factor, ..)) if !ptr::eq(factor, entry.factor()) => return Ok(None),
-                Some(_) => {}
-                None => {
-                    let relation = if quoted {
+            let factor = binding.entry().map(|entry| entry.factor());
+            let (first, ..) = item.get_or_insert_with(|| {
+                let relation = binding.relation().map(|(name, quoted)| {
+                    if quoted {
                         Ident::with_quote('"', name)
                     } else {
                         Ident::new(name)
-                    };
-                    item = Some((entry.factor(), ptr::from_ref(table), relation));
-                }
-            }
-            read.push(ptr::from_ref(column));
+                    }
+                });
+                (factor, ptr::from_ref(table), relation)
+            });
+            one_item &= first
+                .zip(factor)
+                .is_some_and(|(first, factor)| ptr::eq(first, factor));
+            read.push(column);
         }
-        let Some((factor, table, relation)) = item else {
-            return Ok(None);
+        let in_select = |factor: &TableFactor| {
+            select.from.iter().any(|from| {
+                ptr::eq(&raw const from.relation, factor)
+                    || from
+                        .joins
+                        .iter()
+                        .any(|join| ptr::eq(&raw const join.relation, factor))
+            })
         };
-        let in_select = select.from.iter().any(|from| {
-            ptr::eq(&raw const from.relation, factor)
-                || from
-                    .joins
-                    .iter()
-                    .any(|join| ptr::eq(&raw const join.relation, factor))
+        let found = item.and_then(|(factor, table, relation)| {
+            factor.filter(|factor| one_item && in_select(factor))?;
+            let table = self
+                .database
+                .tables()
+                .find(|stored| ptr::eq(*stored, table))?;
+            Some((table, relation?))
         });
-        if !in_select {
-            return Ok(None);
-        }
-        let Some(table) = self
-            .database
-            .tables()
-            .find(|stored| ptr::eq(*stored, table))
-        else {
+        let Some((table, relation)) = found else {
             return Ok(None);
         };
-        let stored: Vec<&'a DB::Column> = table.columns(self.database)?.collect();
-        let mut columns = Vec::with_capacity(read.len());
-        for column in read {
-            let Some(column) = stored
-                .iter()
-                .copied()
-                .find(|stored| ptr::eq(*stored, column))
-            else {
-                return Ok(None);
-            };
-            columns.push(column);
-        }
         let member = Member {
             table,
-            columns,
+            columns: read,
             relation,
             path: self
                 .reading
@@ -1296,18 +1284,13 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 .last()
                 .and_then(|reading| reading.path.clone()),
         };
-        let Some(arms) = self.member_arms(query, &member, scope)? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            arms.into_iter()
-                .reduce(|left, right| Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: BinaryOperator::Or,
-                    right: Box::new(right),
-                })
-                .unwrap_or_else(|| Expr::Value(Value::Boolean(false).into())),
-        ))
+        Ok(self.member_arms(query, &member, scope)?.and_then(|arms| {
+            arms.into_iter().reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinaryOperator::Or,
+                right: Box::new(right),
+            })
+        }))
     }
 
     /// What each row `query` may return when every credential is `NULL`
@@ -1316,7 +1299,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     fn member_arms(
         &self,
         query: &Query,
-        member: &Member<'a, DB>,
+        member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         scope.within(query, |scope| self.set_arms(&query.body, member, scope))
@@ -1328,7 +1311,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     fn set_arms(
         &self,
         body: &SetExpr,
-        member: &Member<'a, DB>,
+        member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         match body {
@@ -1357,8 +1340,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     /// What a row a `SELECT` returns meets when every credential is `NULL`,
     /// moved onto the tested row of `member`.
     ///
-    /// A `SELECT` of columns of one stored table, as many as `member` tests,
-    /// returns rows of that table equal to the tested row in those columns.
+    /// A `SELECT` of columns of one stored table returns rows of that table
+    /// equal to the tested row in those columns, which PostgreSQL holds to
+    /// as many as the test names.
     /// Where those equalities, the foreign keys PostgreSQL checks at the end
     /// of every statement and the keys telling rows apart force a column of
     /// the tested row to hold the value of a column of the table, as
@@ -1373,7 +1357,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     fn select_arm(
         &self,
         select: &Select,
-        member: &Member<'a, DB>,
+        member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
@@ -1430,7 +1414,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         select: &Select,
         relation: &TableFactor,
         name: &ObjectName,
-        member: &Member<'a, DB>,
+        member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         if scope.items.and_then(|items| items.read_by(name)).is_some() {
@@ -1478,9 +1462,6 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 }
                 _ => return Ok(None),
             }
-        }
-        if returned.len() != member.columns.len() {
-            return Ok(None);
         }
         let facts = TableFacts::new(self.database);
         let mut rows = RowEqualities::new(&facts);

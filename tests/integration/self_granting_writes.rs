@@ -589,6 +589,43 @@ fn a_grant_whose_kind_a_key_ties_to_an_audience_the_checks_refuse_passes() {
                 "REFERENCES grantees (id, kind) MATCH FULL",
             ),
         ],
+        &[("teams_with('admin')", "teams_with(('admin'))")],
+        &[(
+            EVERYONE_ARM,
+            "(SELECT id FROM grantees WHERE kind = 'everyone' AND caller_kind = 'authenticated')",
+        )],
+        &[(
+            EVERYONE_ARM,
+            "SELECT id FROM grantees WHERE (kind = 'everyone' AND caller_kind = 'authenticated')",
+        )],
+        &[(
+            EVERYONE_ARM,
+            "SELECT id FROM grantees WHERE kind = 'everyone' AND $1 = 'authenticated'",
+        )],
+        &[(
+            EVERYONE_ARM,
+            "SELECT id FROM grantees WHERE kind = 'everyone' AND caller_kind = 'authenticated'
+             UNION SELECT id FROM grantees WHERE kind = 'everyone' AND caller_kind = 'delegated'",
+        )],
+        &[(
+            "grantee_id IN (SELECT * FROM caller_grantees(caller_kind))",
+            "grantee_id IN (SELECT id FROM grantees
+               WHERE kind = 'everyone' AND grants.role IS NOT NULL OR member = CRED)",
+        )],
+        &[(
+            "SELECT team_id FROM grants",
+            "SELECT team_id FROM grants AS \"Granted\"",
+        )],
+        &[(
+            "SELECT team_id FROM grants",
+            "SELECT grants.team_id FROM teams JOIN grants ON grants.team_id = teams.id",
+        )],
+        &[(
+            "WHERE grantee_id IN (SELECT * FROM caller_grantees(caller_kind)) AND role >= min_role",
+            "JOIN invitations USING (team_id)
+             WHERE grantee_id IN (SELECT * FROM caller_grantees(caller_kind)) AND role >= min_role
+               AND team_id IN (SELECT team_id FROM invitations)",
+        )],
     ] {
         assert_eq!(
             reported(&grantee_kinds(edits)),
@@ -633,6 +670,61 @@ fn a_grant_whose_kind_nothing_ties_to_an_audience_is_reported() {
             reported(&grantee_kinds(edits)),
             ["Warn members.w"],
             "{edits:?}"
+        );
+    }
+}
+
+/// The arm of `caller_grantees` reaching audience grantees.
+const EVERYONE_ARM: &str =
+    "SELECT id FROM grantees WHERE kind = 'everyone' AND caller_kind = 'authenticated'";
+
+/// Sets of grantees beyond `GRANTEE_KINDS`, read by the arms below.
+const MORE_GRANTEES: &str = "CREATE TABLE open_grantees (id NUMERIC);
+    CREATE VIEW open_view AS SELECT id FROM grantees;
+    CREATE FUNCTION open_ids(caller_kind TEXT) RETURNS SETOF INT LANGUAGE plpgsql STABLE AS $f$
+      BEGIN RETURN QUERY SELECT id FROM grantees; END $f$;
+    CREATE FUNCTION caller_grantees";
+
+#[test]
+fn a_set_of_grantees_whose_kind_the_judge_cannot_follow_is_reported() {
+    for arm in [
+        "SELECT id FROM grantees WHERE kind = 'everyone' AND caller_kind = 'authenticated'
+         UNION VALUES (1)",
+        "SELECT g.id FROM grantees g JOIN invitations i ON i.team_id = g.id
+         WHERE caller_kind = 'authenticated'",
+        "SELECT id FROM (SELECT id FROM grantees) g WHERE caller_kind = 'authenticated'",
+        "SELECT * FROM open_ids(caller_kind)",
+        "SELECT id + 0 FROM grantees WHERE caller_kind = 'authenticated'",
+        "SELECT * FROM open_grantees WHERE caller_kind = 'authenticated'",
+        "SELECT o.* FROM open_grantees o WHERE caller_kind = 'authenticated'",
+        "SELECT id FROM open_view WHERE caller_kind = 'authenticated'",
+        "WITH everyone_ids AS (SELECT id FROM grantees)
+         SELECT id FROM everyone_ids WHERE caller_kind = 'authenticated'",
+        "SELECT id FROM grantees",
+    ] {
+        assert_eq!(
+            reported(&grantee_kinds(&[
+                ("CREATE FUNCTION caller_grantees", MORE_GRANTEES),
+                (EVERYONE_ARM, arm)
+            ])),
+            ["Warn members.w"],
+            "{arm}"
+        );
+    }
+    for tested in [
+        "-grantee_id IN (SELECT * FROM caller_grantees(caller_kind))",
+        "grantee_id IN (SELECT -g FROM caller_grantees(caller_kind) g)",
+        "grantee_id IN (SELECT grants.grantee_id FROM grantees WHERE caller_kind = 'authenticated')",
+        "EXISTS (SELECT FROM invitations WHERE grants.grantee_id IN (
+           SELECT id FROM grantees WHERE caller_kind = 'authenticated'))",
+    ] {
+        assert_eq!(
+            reported(&grantee_kinds(&[(
+                "grantee_id IN (SELECT * FROM caller_grantees(caller_kind))",
+                tested
+            )])),
+            ["Warn members.w"],
+            "{tested}"
         );
     }
 }
