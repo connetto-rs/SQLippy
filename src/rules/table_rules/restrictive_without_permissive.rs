@@ -33,11 +33,12 @@ use crate::{
 /// beside a permissive policy for one of them is the usual floor of a
 /// read-only table and is not reported.
 ///
-/// A caller the schema proves lacks the privilege for a command, through a
-/// `REVOKE` naming its role, is refused by the privilege system before any
-/// policy runs. A restrictive policy over only such callers and commands is a
-/// cap installed ahead of the grant, which takes effect once a grant and a
-/// permissive policy arrive beneath it, and is not reported.
+/// A caller the database proves lacks the privilege for a command is refused
+/// by the privilege system before any policy runs. A parsed schema proves it
+/// through a `REVOKE` naming the caller's role, and a live catalog through
+/// the missing grant. A restrictive policy over only such callers and
+/// commands is a cap installed ahead of the grant, which takes effect once a
+/// grant and a permissive policy arrive beneath it, and is not reported.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
