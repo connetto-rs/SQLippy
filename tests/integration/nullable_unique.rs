@@ -145,6 +145,74 @@ fn a_unique_constraint_over_columns_a_check_keeps_set_is_not_reported() {
 }
 
 #[test]
+fn a_column_a_partial_unique_index_keeps_set_is_not_reported() {
+    let found = findings(
+        &GenericConstrainer::from(NullableUniqueColumn::default()),
+        "CREATE TABLE direct (a INT);
+         CREATE UNIQUE INDEX direct_a ON direct (a) WHERE a IS NOT NULL;
+         CREATE TABLE procedures (namespace_id INT NOT NULL, id INT NOT NULL,
+           repeat_namespace_id INT, repeat_id INT, status TEXT NOT NULL,
+           PRIMARY KEY (namespace_id, id),
+           CHECK ((repeat_namespace_id IS NULL) = (repeat_id IS NULL)));
+         CREATE UNIQUE INDEX procedures_repeat_once ON procedures
+           (repeat_namespace_id, repeat_id)
+           WHERE repeat_id IS NOT NULL AND status <> 'aborted';
+         CREATE TABLE chained (a INT, b INT, c INT,
+           CHECK ((b IS NULL) = (a IS NULL)), CHECK ((c IS NOT NULL) = (b IS NOT NULL)));
+         CREATE UNIQUE INDEX chained_abc ON chained (a, b, c) WHERE c IS NOT NULL;
+         CREATE TABLE mixed (a INT, b INT, d INT, CHECK ((a IS NULL) = (b IS NULL)));
+         CREATE UNIQUE INDEX mixed_abd ON mixed (a, b, d) WHERE NOT (a IS NULL);",
+    );
+    let messages: Vec<&str> = found.iter().map(|(_, message)| message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Unique constraint 'mixed_abd' on 'mixed' covers nullable 'd' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+        ]
+    );
+}
+
+#[test]
+fn a_partial_unique_index_excuses_only_columns_its_predicate_keeps_set() {
+    let found = findings(
+        &GenericConstrainer::from(NullableUniqueColumn::default()),
+        "CREATE TABLE untied (namespace_id INT, id INT);
+         CREATE UNIQUE INDEX untied_once ON untied (namespace_id, id) WHERE id IS NOT NULL;
+         CREATE TABLE whole (namespace_id INT, id INT,
+           CHECK ((namespace_id IS NULL) = (id IS NULL)));
+         CREATE UNIQUE INDEX whole_once ON whole (namespace_id, id);
+         CREATE TABLE either (a INT, flag BOOLEAN NOT NULL);
+         CREATE UNIQUE INDEX either_a ON either (a) WHERE a IS NOT NULL OR flag;
+         CREATE TABLE unrelated (a INT, status TEXT);
+         CREATE UNIQUE INDEX unrelated_a ON unrelated (a) WHERE status <> 'aborted';
+         CREATE TABLE equal (namespace_id INT, id INT, CHECK (namespace_id = id));
+         CREATE UNIQUE INDEX equal_once ON equal (namespace_id, id) WHERE id IS NOT NULL;
+         CREATE TABLE unvalidated (namespace_id INT, id INT);
+         ALTER TABLE unvalidated ADD CONSTRAINT tied
+           CHECK ((namespace_id IS NULL) = (id IS NULL)) NOT VALID;
+         CREATE UNIQUE INDEX unvalidated_once ON unvalidated (namespace_id, id)
+           WHERE id IS NOT NULL;
+         CREATE TABLE unenforced (namespace_id INT, id INT,
+           CONSTRAINT tied CHECK ((namespace_id IS NULL) = (id IS NULL)) NOT ENFORCED);
+         CREATE UNIQUE INDEX unenforced_once ON unenforced (namespace_id, id)
+           WHERE id IS NOT NULL;",
+    );
+    let messages: Vec<&str> = found.iter().map(|(_, message)| message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Unique constraint 'either_a' on 'either' covers nullable 'a' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+            "Unique constraint 'equal_once' on 'equal' covers nullable 'namespace_id' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+            "Unique constraint 'unenforced_once' on 'unenforced' covers nullable 'namespace_id' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+            "Unique constraint 'unrelated_a' on 'unrelated' covers nullable 'a' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+            "Unique constraint 'untied_once' on 'untied' covers nullable 'namespace_id' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+            "Unique constraint 'unvalidated_once' on 'unvalidated' covers nullable 'namespace_id' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+            "Unique constraint 'whole_once' on 'whole' covers nullable 'namespace_id', 'id' and treats NULLs as distinct, so rows with a NULL there can repeat the rest.",
+        ]
+    );
+}
+
+#[test]
 fn the_rule_is_pedantic() {
     let sql = "CREATE TABLE t (email TEXT UNIQUE);";
     let mut constrainer = DefaultConstrainer::<ParserDB>::default();

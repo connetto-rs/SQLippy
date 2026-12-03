@@ -32,7 +32,8 @@ pub(crate) fn may_hold_null<DB: DatabaseLike>(
 
 /// Whether a row of the table of `column` passing every one of `filters`
 /// may hold `NULL` in it, as [`may_hold_null`] reads the row. Each filter
-/// names the table's columns by their stored names, quoted.
+/// names the table's columns as [`IdentifierCase::AsWritten`] resolves
+/// them, as a quoted stored name or an index predicate does.
 ///
 /// # Errors
 ///

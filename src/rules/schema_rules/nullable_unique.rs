@@ -12,7 +12,7 @@ use crate::{
     rules::{
         external_key_support::external_host_columns,
         key_support::{Key, nullable_host_columns, unique_keys},
-        null_support::{may_hold_null, null_together},
+        null_support::{may_hold_null, may_hold_null_where, null_together},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
@@ -47,9 +47,10 @@ fn is_optional_reference<DB: DatabaseLike>(
     Ok(false)
 }
 
-/// The columns of a unique index that treats nulls as distinct whose rows
-/// may hold `NULL`, other than optional references, none when its columns
-/// span one of the table's `keys` and so already tell its rows apart.
+/// The columns of a unique index that treats nulls as distinct whose
+/// indexed rows, those its predicate holds true on, may hold `NULL`, other
+/// than optional references, none when its columns span one of the table's
+/// `keys` and so already tell its rows apart.
 fn nullable_columns<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     database: &DB,
     external: &[Vec<&DB::Column>],
@@ -66,9 +67,12 @@ fn nullable_columns<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     {
         return Ok(Vec::new());
     }
+    let predicate = index.predicate();
     let mut nullable = Vec::new();
     for column in columns {
-        if may_hold_null(database, column)? && !is_optional_reference(database, external, column)? {
+        if may_hold_null_where(database, column, predicate.as_slice())?
+            && !is_optional_reference(database, external, column)?
+        {
             nullable.push(format!("'{}'", column.column_name()));
         }
     }
@@ -79,7 +83,12 @@ schema_rule!(
     /// Struct defining a rule that reports a unique constraint or unique
     /// index over a nullable column without `NULLS NOT DISTINCT`. A column
     /// that the table's enforced and validated checks keep from `NULL`, as
-    /// `CHECK (slug IS NOT NULL)` does, counts as `NOT NULL`.
+    /// `CHECK (slug IS NOT NULL)` does, counts as `NOT NULL`. So does a
+    /// column that the predicate of a partial unique index keeps from `NULL`
+    /// in every row the index holds. Under `WHERE repeat_id IS NOT NULL`
+    /// that is `repeat_id`, and also `repeat_namespace_id` when
+    /// `CHECK ((repeat_namespace_id IS NULL) = (repeat_id IS NULL))` keeps
+    /// the two `NULL` together.
     ///
     /// An optional reference, a foreign key column whose `NULL` means the
     /// row references nothing, is exempt, since distinct `NULL`s there let
