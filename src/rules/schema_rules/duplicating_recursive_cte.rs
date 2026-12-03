@@ -8,8 +8,7 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor,
-    Visit,
+    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, Visit,
 };
 
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
     rules::{
         cte_support::{RecursiveItem, same_name, scoped_recursive_items},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        walked_relation_support::{Place, Reader, Rows},
+        walked_relation_support::{Place, Reader, Rows, written_name},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -98,14 +97,15 @@ fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<Vec<(String, String)>, LookupError> {
     let mut found = Vec::new();
-    scoped_recursive_items(node, |item, recursive, items| {
+    scoped_recursive_items(node, |item, recursive, items, root| {
         if !recursive.keeps_duplicates {
             return Ok(());
         }
         let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let Some(rows) = Reader::new(database).factor(factor, Place::new(items, path))? else {
+        let Some(rows) = Reader::new(database).factor(factor, Place::new(items, path, root))?
+        else {
             return Ok(());
         };
         let mut equated = Vec::new();
@@ -140,13 +140,11 @@ fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
                 })
             });
         if !single_key && !joined_key && !projection.written.is_empty() {
-            let relation = match (rows.table, factor) {
-                (Some(table), _) => format!("'{}'", table.table_name()),
-                (None, TableFactor::Table { name, .. }) => {
-                    format!("'{name}', which reads {}", quoted_names(&projection.tables))
-                }
-                (None, _) => format!(
-                    "'{exposed}', which reads {}",
+            let relation = match rows.table {
+                Some(table) => format!("'{}'", table.table_name()),
+                None => format!(
+                    "'{}', which reads {}",
+                    written_name(factor, exposed),
                     quoted_names(&projection.tables)
                 ),
             };

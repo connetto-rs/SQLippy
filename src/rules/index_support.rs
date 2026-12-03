@@ -11,6 +11,7 @@ use sql_traits::{
         ColumnLike, DataTypeLike, DatabaseLike, DialectLike, IndexLike, TableIndexLike, TableLike,
     },
     utils::columns_in_expression,
+    utils::identifier_resolution::identifiers_match,
     utils::walk::walk_expressions_mut,
 };
 use sqlparser::ast::{
@@ -186,6 +187,28 @@ pub(crate) fn indexed<DB: DatabaseLike>(
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
     indexed_behind(database, table, column, &[])
+}
+
+/// Whether an index without a predicate on the materialized view `view`
+/// leads with its output column `name`, quoted when `quoted`.
+pub(crate) fn snapshot_indexed<DB: DatabaseLike>(
+    database: &DB,
+    view: &DB::MaterializedView,
+    name: &str,
+    quoted: bool,
+) -> Result<bool, LookupError> {
+    for index in database.indexes_on_materialized_view(view)? {
+        if index.predicate().is_some() {
+            continue;
+        }
+        let Expr::Identifier(entry) = unnested(leading(index.expression(database)?)) else {
+            continue;
+        };
+        if identifiers_match(name, quoted, &entry.value, entry.quote_style.is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether an index without a predicate, a unique constraint or the primary
