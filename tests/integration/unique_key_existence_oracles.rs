@@ -3775,6 +3775,32 @@ fn a_restrictive_read_a_caller_kind_wrapper_leaves_open_is_reported() {
     }
 }
 
+#[test]
+fn a_check_argument_naming_a_function_in_another_database_fails_the_lookup() {
+    let mut constrainer: GenericConstrainer<ParserDB> = UniqueKeyExistenceOracle::default().into();
+    constrainer.set_deployment(Deployment::default().with_app_role("app"));
+    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&format!(
+        "CREATE ROLE app; {}",
+        edited(
+            KINDED_SOURCE,
+            &[(
+                "WITH CHECK (resource_id IN (SELECT * FROM authz.resources_with('reader')));",
+                "WITH CHECK (resource_id IN (SELECT * FROM authz.resources_with(elsewhere.authz.level())));",
+            )]
+        )
+    ))
+    .expect("schema parses");
+    let diagnostics = constrainer.diagnostics(&database);
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            Error::Lookup(sql_traits::errors::LookupError::InvalidObjectName { object_name, .. })
+                if object_name == "elsewhere.authz.level"
+        )),
+        "{diagnostics:?}"
+    );
+}
+
 /// Bodies of `resources_with` whose rows `{kept}` filters, reading the
 /// columns of a `WITH` item, renamed, through a `UNION`, wildcards, an alias
 /// or a subquery declaring its own item, or drawing from a subquery that

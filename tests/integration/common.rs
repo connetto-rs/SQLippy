@@ -348,7 +348,7 @@ pub const KINDED_SOURCE: &str = "CREATE ROLE owner BYPASSRLS;
 
 /// Edits of [`KINDED_SOURCE`] after which the private helpers still exclude
 /// every organization the public wrappers block for the caller's kind.
-pub fn kinded_source_excluding() -> [Vec<(&'static str, &'static str)>; 3] {
+pub fn kinded_source_excluding() -> [Vec<(&'static str, &'static str)>; 4] {
     [
         Vec::new(),
         vec![(
@@ -367,6 +367,20 @@ pub fn kinded_source_excluding() -> [Vec<(&'static str, &'static str)>; 3] {
                 "USING (id NOT IN (SELECT authz.blocking()));",
             ),
         ],
+        vec![
+            (
+                "authz_private.blocking(authz.caller_kind())",
+                "authz_private.blocking(authz.caller_kind()::TEXT)",
+            ),
+            (
+                "authz_private.resources_with(authz.caller_kind(), min_role)",
+                "authz_private.resources_with(authz.caller_kind()::TEXT, min_role)",
+            ),
+            (
+                "authz_private.organizations_reaching(authz.caller_kind())",
+                "authz_private.organizations_reaching(authz.caller_kind()::TEXT)",
+            ),
+        ],
     ]
 }
 
@@ -374,8 +388,8 @@ pub fn kinded_source_excluding() -> [Vec<(&'static str, &'static str)>; 3] {
 /// yield may belong to an organization the public wrappers block for the
 /// caller. Each drops the exclusion, tests the blocks of another kind, or
 /// tests a kind that a volatile function or the acting role yields, which
-/// may differ inside a definer.
-pub fn kinded_source_leaving_open() -> [(&'static str, &'static str); 4] {
+/// may differ inside a definer, the last through a PL/pgSQL body.
+pub fn kinded_source_leaving_open() -> [(&'static str, &'static str); 5] {
     [
         (
             "\n          AND NOT (organization_id IN (SELECT * FROM authz_private.blocking(caller_kind)))",
@@ -392,6 +406,12 @@ pub fn kinded_source_leaving_open() -> [(&'static str, &'static str); 4] {
         (
             "AS $$ SELECT current_setting('role') $$;",
             "AS $$ SELECT current_user::TEXT $$;",
+        ),
+        (
+            "LANGUAGE sql STABLE
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT current_setting('role') $$;",
+            "LANGUAGE plpgsql STABLE
+      SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN current_user; END $$;",
         ),
     ]
 }
