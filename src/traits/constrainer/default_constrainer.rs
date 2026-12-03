@@ -29,12 +29,12 @@ use crate::{
         ForbiddenColumnInExtension, ForeignKeyBrokenBeforeRepair, ForeignKeyCycle,
         ForeignKeyExistenceOracle, FractionalCount, FunctionMediatedPolicyCycle,
         FunctionWithoutSafeSearchPath, FuzzyGeometricEquality, GeometricMeasureComparison,
-        GrantOptionToClientRole, HomogeneousColumn, ImplicitConversion, ImplicitPrecedence,
-        ImpureImmutableFunction, IncompatibleForeignKey, InnerJoinNullableForeignKey,
-        InvokerWithoutSearchPath, JoinOnNonKeyColumns, JsonStoredAsText, JsonType,
-        KeyWithoutExactEquality, LatentPolicyReadCycle, LeakproofUserFunction,
-        LinearArrayMembership, MaterializedViewExposed, MisquotedSearchPath, MissingPrimaryKey,
-        MixedCaseColumnName, MixedCaseForeignKeyName, MixedCaseTableName,
+        GrantOptionToClientRole, HomogeneousColumn, ImmediateKeyBetweenCascades,
+        ImplicitConversion, ImplicitPrecedence, ImpureImmutableFunction, IncompatibleForeignKey,
+        InnerJoinNullableForeignKey, InvokerWithoutSearchPath, JoinOnNonKeyColumns,
+        JsonStoredAsText, JsonType, KeyWithoutExactEquality, LatentPolicyReadCycle,
+        LeakproofUserFunction, LinearArrayMembership, MaterializedViewExposed, MisquotedSearchPath,
+        MissingPrimaryKey, MixedCaseColumnName, MixedCaseForeignKeyName, MixedCaseTableName,
         MixedIntervalUnitComparison, MixedMultivaluedFacts, MomentStoredAsText, MoneyType,
         MonotonicFlagReset, MultiplePermissivePolicies, NarrowIntegerKey,
         NarrowerReferencingColumn, NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel,
@@ -353,7 +353,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
     reason = "one registration line per built-in schema rule"
 )]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 98] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 99] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -452,6 +452,7 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(AuthorizationInTrigger::default()),
         Box::new(TriggerFilterInBody::default()),
         Box::new(DeferredCheckDeletedRow::default()),
+        Box::new(ImmediateKeyBetweenCascades::default()),
     ];
     for rule in schema_rules {
         constrainer.register_schema_rule_with_floor(rule, Level::Allow);

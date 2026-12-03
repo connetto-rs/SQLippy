@@ -285,6 +285,7 @@ rule_icons! {
     "table_name_dispatch" => FaTags,
     "trigger_filter_in_body" => FaFilter,
     "deferred_check_deleted_row" => FaHourglassStart,
+    "immediate_key_between_cascades" => FaCodeBranch,
     "snapshot_before_lock" => FaLockOpen,
     "plpgsql_ambiguous_name" => FaCircleQuestion,
     "dead_branch" => FaCodeBranch,

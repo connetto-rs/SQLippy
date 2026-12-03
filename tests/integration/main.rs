@@ -65,6 +65,7 @@ mod foreign_keys_broken_before_repair;
 mod function_search_paths;
 mod generated_keys;
 mod geometric_comparisons;
+mod immediate_keys_between_cascades;
 mod implicit_conversions;
 mod implicit_precedence;
 mod implied_foreign_keys;
