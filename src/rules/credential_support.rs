@@ -1344,11 +1344,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                         self.flattened_query(&item.query, &exposed, inner)
                     });
                 }
-                let relation = {
-                    let reading = self.reading.borrow();
-                    let path = reading.last().and_then(|reading| reading.path.as_deref());
-                    stored_relation(self.database, name, path)?
-                };
+                let relation =
+                    self.under_reading_path(|path| stored_relation(self.database, name, path))?;
                 let (Some(exposed), Some(Relation::View(view))) = (exposed, relation) else {
                     return Ok(None);
                 };
@@ -1706,15 +1703,13 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         if scope.items.and_then(|items| items.read_by(name)).is_some() {
             return Ok(None);
         }
-        let (table, same_path) = {
-            let reading = self.reading.borrow();
-            let path = reading.last().and_then(|reading| reading.path.as_deref());
+        let (table, same_path) = self.under_reading_path(|path| {
             (
-                stored_table(self.database, name, path)?,
+                stored_table(self.database, name, path),
                 path == member.path.as_deref(),
             )
-        };
-        let (Some(table), true) = (table, same_path) else {
+        });
+        let (Some(table), true) = (table?, same_path) else {
             return Ok(None);
         };
         let stored: Vec<&'a DB::Column> = table.columns(self.database)?.collect();
@@ -1819,6 +1814,13 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         })
     }
 
+    /// What `read` answers of the search path the function being read sets,
+    /// `None` outside a function or for one setting no path.
+    fn under_reading_path<T>(&self, read: impl FnOnce(Option<&[(Cow<'a, str>, bool)]>) -> T) -> T {
+        let reading = self.reading.borrow();
+        read(reading.last().and_then(|reading| reading.path.as_deref()))
+    }
+
     /// `factor` naming the stored table it reads by its schema, so that a
     /// query outside the `WITH` items and the search path in reach reads the
     /// same table, with that table, or `None` when it reads anything else.
@@ -1849,12 +1851,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         if scope.items.and_then(|items| items.read_by(name)).is_some() {
             return Ok(None);
         }
-        let table = {
-            let reading = self.reading.borrow();
-            let path = reading.last().and_then(|reading| reading.path.as_deref());
-            stored_table(self.database, name, path)?
-        };
-        let Some(table) = table else {
+        let Some(table) =
+            self.under_reading_path(|path| stored_table(self.database, name, path))?
+        else {
             return Ok(None);
         };
         let qualified = ObjectName(
@@ -2021,11 +2020,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                         },
                     );
                 }
-                let relation = {
-                    let reading = self.reading.borrow();
-                    let path = reading.last().and_then(|reading| reading.path.as_deref());
-                    stored_relation(self.database, name, path)?
-                };
+                let relation =
+                    self.under_reading_path(|path| stored_relation(self.database, name, path))?;
                 match relation {
                     Some(Relation::View(view)) => {
                         let definition = view.definition();
