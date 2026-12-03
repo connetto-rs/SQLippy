@@ -14,6 +14,7 @@ use crate::{
     deployment::Deployment,
     rules::{
         closed_set_support::same_identity,
+        guarded_parent_support::Parent,
         key_support::{Key, checked_each_statement, equality_keys, key_pairs, no_inheritors},
         policy_support::{acting, client_roles},
     },
@@ -49,6 +50,9 @@ type CommittedPairs<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, Optio
 /// The answers of [`TableFacts::keeps_referenced_row`], by the foreign key.
 type KeptReferences<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, bool>;
 
+/// The answers of [`TableFacts::written_at_insert`], by the foreign key.
+type WrittenReferences<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, bool>;
+
 /// What the constraints of tables tell of their rows, each answer read once
 /// and shared by every [`RowEqualities`] reading it.
 pub(crate) struct TableFacts<'db, DB: DatabaseLike> {
@@ -61,6 +65,7 @@ pub(crate) struct TableFacts<'db, DB: DatabaseLike> {
     checked: RefCell<CheckedColumns<'db, DB>>,
     committed: RefCell<CommittedPairs<DB>>,
     kept: RefCell<KeptReferences<DB>>,
+    written: RefCell<WrittenReferences<DB>>,
 }
 
 impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
@@ -74,6 +79,7 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             checked: RefCell::new(HashMap::new()),
             committed: RefCell::new(HashMap::new()),
             kept: RefCell::new(HashMap::new()),
+            written: RefCell::new(HashMap::new()),
         }
     }
 
@@ -292,6 +298,23 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             .insert(ptr::from_ref(foreign_key), kept);
         Ok(kept)
     }
+
+    /// Whether a trigger of the table holding the deferrable `foreign_key`
+    /// writes the row the key references at the end of each statement
+    /// inserting a row, as [`Parent::written_after_insert`] reads it, so that
+    /// a row the writer inserted met the key as a stored row did.
+    fn written_at_insert(&self, foreign_key: &'db DB::ForeignKey) -> Result<bool, LookupError> {
+        if let Some(written) = self.written.borrow().get(&ptr::from_ref(foreign_key)) {
+            return Ok(*written);
+        }
+        let database = self.database;
+        let written = Parent::new(database, foreign_key.host_table(database), foreign_key)?
+            .written_after_insert()?;
+        self.written
+            .borrow_mut()
+            .insert(ptr::from_ref(foreign_key), written);
+        Ok(written)
+    }
 }
 
 /// Rows known to exist, with the columns they hold one value in. A foreign
@@ -331,7 +354,8 @@ struct Known<'db, DB: DatabaseLike> {
     followed: Vec<usize>,
     /// Whether the row is stored, one a unique key or foreign key of the
     /// write matches or one such a row references, whose deferrable keys
-    /// [`TableFacts::committed_pairs`] reads.
+    /// [`TableFacts::committed_pairs`] reads. Another row reads them so only
+    /// when [`TableFacts::written_at_insert`] holds.
     stored: bool,
 }
 
@@ -363,7 +387,8 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
     /// writer's own transaction wrote it, so it also follows its deferrable
     /// keys as far as [`TableFacts::committed_pairs`] allows. A row the
     /// written row's check reads may be one the writer wrote with its
-    /// deferred keys unchecked, and is added by [`Self::add`].
+    /// deferred keys unchecked, and is added by [`Self::add`], following a
+    /// deferrable key only where [`TableFacts::written_at_insert`] holds.
     pub(crate) fn add_stored(&mut self, table: &'db DB::Table) -> usize {
         let row = self.add(table);
         self.rows[row].stored = true;
@@ -532,9 +557,10 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
     /// referenced column it pairs with, compared by identity. A row a
     /// foreign key reached follows a key only when one of its host columns
     /// holds a value of a known row. A stored row also follows a deferrable
-    /// key, through the pairs [`TableFacts::committed_pairs`] keeps, and the
-    /// row it references is stored too when the pairs kept name one row and
-    /// [`TableFacts::keeps_referenced_row`] holds.
+    /// key, through the pairs [`TableFacts::committed_pairs`] keeps, and so
+    /// does any row when [`TableFacts::written_at_insert`] holds. The row it
+    /// references is stored too when the row is, the pairs kept name one row
+    /// and [`TableFacts::keeps_referenced_row`] holds.
     fn follow(&mut self, row: usize) -> Result<bool, LookupError> {
         let Known {
             table,
@@ -553,7 +579,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             }
             let kept = if checked_each_statement(database, foreign_key)? {
                 None
-            } else if self.rows[row].stored
+            } else if (self.rows[row].stored || self.facts.written_at_insert(foreign_key)?)
                 && let Some(kept) = self.facts.committed_pairs(foreign_key)?
             {
                 Some(kept)

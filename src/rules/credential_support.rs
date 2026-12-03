@@ -11,7 +11,7 @@ use sql_traits::{
     },
     traits::{ColumnLike, DatabaseLike, FunctionLike, PolicyLike, Relation, TableLike, ViewLike},
     utils::identifier_resolution::SearchPath,
-    utils::walk::{walk, walk_mut},
+    utils::walk::{walk, walk_expressions, walk_mut},
 };
 use sqlparser::ast::{
     ArgMode, BinaryOperator, CastKind, Cte, DataType, Distinct, Expr, Function, FunctionArg,
@@ -29,10 +29,14 @@ use crate::{
     engine::Engine,
     rules::{
         closed_set_support::same_identity,
-        cte_support::{same_name, stored_relation, stored_table},
+        cte_support::{
+            RecursiveItem, item_columns, output_expression, same_name, stored_relation,
+            stored_table,
+        },
         function_reach_support::calls_builtin,
+        key_support::no_inheritors,
         plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, rows_query, walk_block},
-        policy_support::{may_aggregate, sql_query_body, sql_set_body},
+        policy_support::{may_aggregate, sql_query_body, sql_set_body, unnested},
         row_equality_support::{RowEqualities, TableFacts},
         type_support::parse_type,
     },
@@ -311,6 +315,10 @@ pub(crate) struct CredentialJudge<'a, DB: DatabaseLike> {
     /// Queries of `WITH` items and views being judged, by address, each
     /// taken to return no row where it reads itself.
     judging: RefCell<Vec<*const Query>>,
+    /// Queries of `WITH` items whose rows [`Self::item_arm`] is describing,
+    /// by address, so that an item reading itself through another is not
+    /// read again.
+    describing: RefCell<Vec<*const Query>>,
 }
 
 impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
@@ -325,6 +333,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             deployment,
             reading: RefCell::default(),
             judging: RefCell::default(),
+            describing: RefCell::default(),
         }
     }
 
@@ -1664,10 +1673,14 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     /// tested row: each operand of its `AND` and `OR` that cannot be true
     /// then is written `FALSE`, and each other operand reading only such
     /// columns, constants and the parts [`Rewrites`] writes is written over
-    /// the tested row's columns, or `TRUE` otherwise. The table is read
-    /// under the search path in reach at the test. A `SELECT` of every
+    /// the tested row's columns, or `TRUE` otherwise, and each column of the
+    /// table the tested row shares, generated from an expression reading no
+    /// column, holds that expression's value on the tested row when no table
+    /// inherits from the table. The table is read under the search path in
+    /// reach at the test. A `SELECT` of every
     /// column of a set-returning `LANGUAGE sql` helper returns what each
-    /// body the call may reach returns.
+    /// body the call may reach returns, and one of every column of a `WITH`
+    /// item what [`Self::item_arm`] tells.
     fn select_arm(
         &self,
         select: &Select,
@@ -1683,7 +1696,14 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         let arguments = match relation {
             TableFactor::Table {
                 name, args: None, ..
-            } => return self.table_arm(select, relation, name, member, scope),
+            } => {
+                return match scope.items.and_then(|items| items.read_by(name)) {
+                    Some((item, body)) => {
+                        self.item_arm(select, relation, item, &body, member, scope)
+                    }
+                    None => self.table_arm(select, relation, name, member, scope),
+                };
+            }
             TableFactor::Table {
                 args:
                     Some(TableFunctionArgs {
@@ -1721,6 +1741,82 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         Ok(reached.then_some(arms))
     }
 
+    /// [`Self::select_arm`] of a `SELECT` returning every column of the
+    /// `WITH` item `item`, in order, from its one `FROM` item `relation`.
+    /// The item's body sees the items of `body`. Its rows meet what
+    /// [`Self::member_arms`] tells of the item's query, and those of a
+    /// recursive item what it tells of the non-recursive term, when
+    /// [`RecursiveItem::first_round`] returns no row with every credential
+    /// `NULL`. `None` for another recursive item or an item read again
+    /// while its rows are described.
+    fn item_arm(
+        &self,
+        select: &Select,
+        relation: &TableFactor,
+        item: &Cte,
+        body: &Items<'_>,
+        member: &Member<'_, 'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        let query = ptr::from_ref(item.query.as_ref());
+        if !returns_columns(select, relation, item)
+            || self
+                .describing
+                .borrow()
+                .iter()
+                .any(|described| ptr::eq(*described, query))
+        {
+            return Ok(None);
+        }
+        let within = Scope {
+            items: Some(body),
+            types: scope.types,
+        };
+        self.describing.borrow_mut().push(query);
+        let arms = match RecursiveItem::split(item).filter(|_| body.clause.recursive) {
+            Some(recursive) => within
+                .within(&item.query, |inner| {
+                    self.set_arms(recursive.seed, member, inner)
+                })
+                .and_then(|arms| match arms {
+                    Some(arms) if self.adds_no_row(item, &recursive, body)? => Ok(Some(arms)),
+                    _ => Ok(None),
+                }),
+            None => self.member_arms(&item.query, member, &within),
+        };
+        self.describing.borrow_mut().pop();
+        arms
+    }
+
+    /// Whether the recursive term of `item`, split as `recursive`, adds no
+    /// row to the rows of its non-recursive term when every credential is
+    /// `NULL`, read as [`RecursiveItem::first_round`] writes it. The item's
+    /// `WITH` clause, in `body`, must be the outermost one in reach, which
+    /// the written query alone holds.
+    fn adds_no_row(
+        &self,
+        item: &Cte,
+        recursive: &RecursiveItem<'_>,
+        body: &Items<'_>,
+    ) -> Result<bool, LookupError> {
+        let Some(query) = body
+            .outer
+            .is_none()
+            .then(|| recursive.first_round(item, body.clause))
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        let types = ExpressionContext::new(&query, self.database, IdentifierCase::Folded)?;
+        self.subquery_requires(
+            &query,
+            &Scope {
+                items: None,
+                types: &types,
+            },
+        )
+    }
+
     /// [`Self::select_arm`] of a `SELECT` reading `name`, its one `FROM`
     /// item `relation`.
     fn table_arm(
@@ -1731,9 +1827,6 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
-        if scope.items.and_then(|items| items.read_by(name)).is_some() {
-            return Ok(None);
-        }
         let (table, same_path) = self.under_reading_path(|path| {
             (
                 stored_table(self.database, name, path),
@@ -1808,10 +1901,28 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             factor: relation,
             pairs,
         };
-        Ok(Some(vec![match &select.selection {
+        let filtered = match &select.selection {
             Some(filter) => self.implied(filter, &columns, scope)?,
             None => Expr::Value(Value::Boolean(true).into()),
-        }]))
+        };
+        if !no_inheritors(self.database, table)? {
+            return Ok(Some(vec![filtered]));
+        }
+        Ok(Some(vec![columns.pairs.iter().fold(
+            filtered,
+            |left, (own, outer)| match own.generation_expression() {
+                Some(value) if reads_no_column(value) => Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinaryOperator::And,
+                    right: Box::new(Expr::BinaryOp {
+                        left: Box::new(outer.clone()),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(Expr::Nested(Box::new(value.clone()))),
+                    }),
+                },
+                _ => left,
+            },
+        )]))
     }
 
     /// `filter`, the `WHERE` of a `SELECT` whose `FROM` item `columns` maps,
@@ -2324,6 +2435,53 @@ fn single_select(query: &Query) -> Option<&Select> {
         SetExpr::Select(select) => Some(select),
         _ => None,
     }
+}
+
+/// Whether `select` returns every column of the `WITH` item `item`, in
+/// order, from its `FROM` item `relation`, through a wildcard or a reference
+/// to each column.
+fn returns_columns(select: &Select, relation: &TableFactor, item: &Cte) -> bool {
+    let TableFactor::Table { name, alias, .. } = relation else {
+        return false;
+    };
+    let exposed = match alias {
+        Some(alias) if alias.columns.is_empty() => &alias.name,
+        Some(_) => return false,
+        None => match name.0.last().and_then(ObjectNamePart::as_ident) {
+            Some(exposed) => exposed,
+            None => return false,
+        },
+    };
+    let columns = item_columns(item);
+    match select.projection.as_slice() {
+        [SelectItem::Wildcard(_)] => true,
+        projection => {
+            projection.len() == columns.len()
+                && projection.iter().zip(&columns).all(|(output, column)| {
+                    let (Some(expression), Some(column)) = (output_expression(output), column)
+                    else {
+                        return false;
+                    };
+                    match unnested(expression) {
+                        Expr::Identifier(read) => same_name(read, column),
+                        Expr::CompoundIdentifier(parts) => matches!(
+                            parts.as_slice(),
+                            [table, read] if same_name(table, exposed) && same_name(read, column)
+                        ),
+                        _ => false,
+                    }
+                })
+        }
+    }
+}
+
+/// Whether `expression` reads no column.
+fn reads_no_column(expression: &Expr) -> bool {
+    walk_expressions(expression, |read| match read {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_continue()
 }
 
 /// The arguments of `call` when PostgreSQL's grammar reads it as the
