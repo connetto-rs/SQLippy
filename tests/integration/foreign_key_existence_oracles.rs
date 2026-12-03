@@ -2582,6 +2582,34 @@ fn a_key_a_helper_confines_to_rows_a_restrictive_read_may_hide_is_reported() {
     }
 }
 
+#[test]
+fn a_deferred_key_of_the_referenced_row_pins_a_restrictive_read() {
+    let deferred = (
+        "REFERENCES resources (organization_id, id));\n    ALTER TABLE templates",
+        "REFERENCES resources (organization_id, id) DEFERRABLE INITIALLY DEFERRED);\n    ALTER TABLE templates",
+    );
+    for (extra, expected) in [
+        ("", Vec::<&str>::new()),
+        (
+            "GRANT UPDATE (organization_id) ON resources TO app;",
+            vec!["runs.runs_template_id_fkey"],
+        ),
+    ] {
+        assert_eq!(
+            runs_findings(
+                &[deferred],
+                &[],
+                &[(
+                    "GRANT INSERT ON runs TO app;",
+                    &format!("GRANT INSERT ON runs TO app; {extra}")
+                )]
+            ),
+            expected,
+            "{extra}"
+        );
+    }
+}
+
 const PINNED: &str = "namespace_id = (SELECT authz.caller_namespace())";
 
 /// Teams whose subtype key into the grantees `app` reads only through its

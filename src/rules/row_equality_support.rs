@@ -8,11 +8,15 @@ use sql_traits::{
     structs::{Assumption, IdentifierCase, Outcomes},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
-use sqlparser::ast::{Expr, Ident, IsNotNullSyntax, IsNullSyntax};
+use sqlparser::ast::{Expr, Ident, IsNotNullSyntax, IsNullSyntax, ReferentialAction};
 
-use crate::rules::{
-    closed_set_support::same_identity,
-    key_support::{Key, checked_each_statement, equality_keys, key_pairs, no_inheritors},
+use crate::{
+    deployment::Deployment,
+    rules::{
+        closed_set_support::same_identity,
+        key_support::{Key, checked_each_statement, equality_keys, key_pairs, no_inheritors},
+        policy_support::{acting, client_roles},
+    },
 };
 
 /// Pairs of columns of two rows.
@@ -39,23 +43,37 @@ type TableKeys<'db, DB> = HashMap<*const <DB as DatabaseLike>::Table, Rc<[Key<'d
 type CheckedColumns<'db, DB> =
     HashMap<*const <DB as DatabaseLike>::Table, Rc<[&'db <DB as DatabaseLike>::Column]>>;
 
+/// The answers of [`TableFacts::committed_pairs`], by the foreign key.
+type CommittedPairs<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, Option<Rc<[bool]>>>;
+
+/// The answers of [`TableFacts::keeps_referenced_row`], by the foreign key.
+type KeptReferences<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, bool>;
+
 /// What the constraints of tables tell of their rows, each answer read once
 /// and shared by every [`RowEqualities`] reading it.
 pub(crate) struct TableFacts<'db, DB: DatabaseLike> {
     database: &'db DB,
+    /// The deployment naming the client roles whose privileges may change a
+    /// row before a deferred key checks it.
+    deployment: &'db Deployment,
     forcing: RefCell<ForcingAnswers<DB>>,
     keys: RefCell<TableKeys<'db, DB>>,
     checked: RefCell<CheckedColumns<'db, DB>>,
+    committed: RefCell<CommittedPairs<DB>>,
+    kept: RefCell<KeptReferences<DB>>,
 }
 
 impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
-    /// No answers yet over `database`.
-    pub(crate) fn new(database: &'db DB) -> Self {
+    /// No answers yet over `database`, deployed as `deployment`.
+    pub(crate) fn new(database: &'db DB, deployment: &'db Deployment) -> Self {
         Self {
             database,
+            deployment,
             forcing: RefCell::new(HashMap::new()),
             keys: RefCell::new(HashMap::new()),
             checked: RefCell::new(HashMap::new()),
+            committed: RefCell::new(HashMap::new()),
+            kept: RefCell::new(HashMap::new()),
         }
     }
 
@@ -170,6 +188,110 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             .insert(ptr::from_ref(table), Rc::clone(&keys));
         Ok(keys)
     }
+
+    /// Which column pairs of the deferrable `foreign_key`, in the order of
+    /// [`key_pairs`], hold one value in a stored row the key checks and in
+    /// the row it references, or `None` when the stored row may reference
+    /// no row. The stored row met the key when its transaction committed,
+    /// but the transaction reading it may have changed either row since,
+    /// with the check postponed to its own commit. An update of a referenced
+    /// column under `NO ACTION` loses that pair. An update of a host column,
+    /// an update of a referenced column under `SET DEFAULT`, or a deletion
+    /// under `NO ACTION` or `SET DEFAULT` loses every pair. Other actions run
+    /// at once. Changes are those a client role holds the privilege for. The
+    /// key must be enforced and validated, and nothing may inherit from its
+    /// table.
+    fn committed_pairs(
+        &self,
+        foreign_key: &'db DB::ForeignKey,
+    ) -> Result<Option<Rc<[bool]>>, LookupError> {
+        if let Some(held) = self.committed.borrow().get(&ptr::from_ref(foreign_key)) {
+            return Ok(held.clone());
+        }
+        let held = self.read_committed_pairs(foreign_key)?;
+        self.committed
+            .borrow_mut()
+            .insert(ptr::from_ref(foreign_key), held.clone());
+        Ok(held)
+    }
+
+    /// [`Self::committed_pairs`], read from the catalog.
+    fn read_committed_pairs(
+        &self,
+        foreign_key: &'db DB::ForeignKey,
+    ) -> Result<Option<Rc<[bool]>>, LookupError> {
+        let database = self.database;
+        let host = foreign_key.host_table(database);
+        if !foreign_key.is_enforced(database)
+            || !foreign_key.is_validated(database)?
+            || !no_inheritors(database, host)?
+        {
+            return Ok(None);
+        }
+        let referenced = foreign_key.referenced_table(database)?;
+        let pairs = key_pairs(database, foreign_key)?;
+        let on_update = foreign_key.on_update(database);
+        let deferred_deletion = matches!(
+            foreign_key.on_delete(database),
+            ReferentialAction::NoAction | ReferentialAction::SetDefault
+        );
+        let mut held = vec![true; pairs.len()];
+        for (_, role) in client_roles(database, self.deployment) {
+            let on_host = host.privileges(acting(role), database)?;
+            let on_referenced = referenced.privileges(acting(role), database)?;
+            if (deferred_deletion && on_referenced.delete)
+                || pairs
+                    .iter()
+                    .any(|(column, _)| on_host.update.on_column(column))
+            {
+                return Ok(None);
+            }
+            for ((_, target), kept) in pairs.iter().zip(&mut held) {
+                if !on_referenced.update.on_column(target) {
+                    continue;
+                }
+                match on_update {
+                    ReferentialAction::NoAction => *kept = false,
+                    ReferentialAction::SetDefault => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+        Ok(Some(held.into()))
+    }
+
+    /// Whether the row a stored row references through `foreign_key` is the
+    /// one it referenced when stored, or the writer's own update of it, and
+    /// never a row the writer put in its place. No client role may delete
+    /// from the referenced table, or the key's `ON DELETE` is `CASCADE` or
+    /// `RESTRICT`, which take the stored row away or refuse at once. Under
+    /// `NO ACTION` one statement may delete the row and insert another with
+    /// the same key, and `SET NULL` and `SET DEFAULT` rewrite the stored
+    /// row.
+    fn keeps_referenced_row(&self, foreign_key: &'db DB::ForeignKey) -> Result<bool, LookupError> {
+        if let Some(kept) = self.kept.borrow().get(&ptr::from_ref(foreign_key)) {
+            return Ok(*kept);
+        }
+        let database = self.database;
+        let mut kept = matches!(
+            foreign_key.on_delete(database),
+            ReferentialAction::Cascade | ReferentialAction::Restrict
+        );
+        if !kept {
+            let referenced = foreign_key.referenced_table(database)?;
+            kept = true;
+            for (_, role) in client_roles(database, self.deployment) {
+                if referenced.privileges(acting(role), database)?.delete {
+                    kept = false;
+                    break;
+                }
+            }
+        }
+        self.kept
+            .borrow_mut()
+            .insert(ptr::from_ref(foreign_key), kept);
+        Ok(kept)
+    }
 }
 
 /// Rows known to exist, with the columns they hold one value in. A foreign
@@ -207,6 +329,10 @@ struct Known<'db, DB: DatabaseLike> {
     /// The positions among the foreign keys of its table of those followed
     /// from it.
     followed: Vec<usize>,
+    /// Whether the row is stored, one a unique key or foreign key of the
+    /// write matches or one such a row references, whose deferrable keys
+    /// [`TableFacts::committed_pairs`] reads.
+    stored: bool,
 }
 
 impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
@@ -232,6 +358,18 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         self.push(table, 0)
     }
 
+    /// Adds a stored row of `table`, before any is followed, and returns its
+    /// index. Such a row committed past every deferred key it holds, or the
+    /// writer's own transaction wrote it, so it also follows its deferrable
+    /// keys as far as [`TableFacts::committed_pairs`] allows. A row the
+    /// written row's check reads may be one the writer wrote with its
+    /// deferred keys unchecked, and is added by [`Self::add`].
+    pub(crate) fn add_stored(&mut self, table: &'db DB::Table) -> usize {
+        let row = self.add(table);
+        self.rows[row].stored = true;
+        row
+    }
+
     /// Adds a row of `table` reached through `depth` foreign keys.
     fn push(&mut self, table: &'db DB::Table, depth: usize) -> usize {
         self.rows.push(Known {
@@ -239,6 +377,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             depth,
             same_as: None,
             followed: Vec::new(),
+            stored: false,
         });
         self.rows.len() - 1
     }
@@ -392,7 +531,10 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
     /// `MATCH FULL`, and every host column then holds the value of the
     /// referenced column it pairs with, compared by identity. A row a
     /// foreign key reached follows a key only when one of its host columns
-    /// holds a value of a known row.
+    /// holds a value of a known row. A stored row also follows a deferrable
+    /// key, through the pairs [`TableFacts::committed_pairs`] keeps, and the
+    /// row it references is stored too when the pairs kept name one row and
+    /// [`TableFacts::keeps_referenced_row`] holds.
     fn follow(&mut self, row: usize) -> Result<bool, LookupError> {
         let Known {
             table,
@@ -409,9 +551,15 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             if self.rows[row].followed.contains(&position) {
                 continue;
             }
-            if !checked_each_statement(database, foreign_key)? {
+            let kept = if checked_each_statement(database, foreign_key)? {
+                None
+            } else if self.rows[row].stored
+                && let Some(kept) = self.facts.committed_pairs(foreign_key)?
+            {
+                Some(kept)
+            } else {
                 continue;
-            }
+            };
             let pairs = key_pairs(database, foreign_key)?;
             if row >= self.known
                 && !pairs.iter().any(|(host, _)| {
@@ -429,10 +577,17 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
                 continue;
             }
             self.rows[row].followed.push(position);
-            let referenced = self.push(foreign_key.referenced_table(database)?, depth + 1);
-            for ((host, target), cell) in pairs.into_iter().zip(hosts) {
-                let target_cell = self.cell_of(referenced, target)?;
+            let referenced_table = foreign_key.referenced_table(database)?;
+            let referenced = self.push(referenced_table, depth + 1);
+            self.rows[referenced].stored = self.rows[row].stored
+                && self.names_one_row(referenced_table, &pairs, kept.as_deref())?
+                && self.facts.keeps_referenced_row(foreign_key)?;
+            for (index, ((host, target), cell)) in pairs.into_iter().zip(hosts).enumerate() {
                 self.hold_value(cell);
+                if kept.as_ref().is_some_and(|kept| !kept[index]) {
+                    continue;
+                }
+                let target_cell = self.cell_of(referenced, target)?;
                 self.hold_value(target_cell);
                 if same_identity(database, host, target)? {
                     self.join(cell, target_cell);
@@ -441,6 +596,31 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             changed = true;
         }
         Ok(changed)
+    }
+
+    /// Whether the referenced columns of `pairs` that `kept` marks, every
+    /// one when `kept` is `None`, hold the values of one row of `table`, as
+    /// those of every pair do and those covering a unique key of `table` do.
+    /// A referenced column outside them may have changed since the row was
+    /// stored.
+    fn names_one_row(
+        &self,
+        table: &'db DB::Table,
+        pairs: &[(&'db DB::Column, &'db DB::Column)],
+        kept: Option<&[bool]>,
+    ) -> Result<bool, LookupError> {
+        let Some(kept) = kept.filter(|kept| kept.contains(&false)) else {
+            return Ok(true);
+        };
+        Ok(self.facts.keys(table)?.iter().any(|key| {
+            !key.is_empty()
+                && key.iter().all(|column| {
+                    pairs
+                        .iter()
+                        .zip(kept)
+                        .any(|((_, target), held)| *held && ptr::eq(*target, *column))
+                })
+        }))
     }
 
     /// Whether a foreign key over `pairs`, under `MATCH FULL` when `full` is
@@ -513,6 +693,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         let made = self.cells.len();
         self.rows[other].same_as = Some(row);
         self.rows[row].depth = self.rows[row].depth.min(self.rows[other].depth);
+        self.rows[row].stored |= self.rows[other].stored;
         for cell in 0..made {
             let (own, column) = self.cells[cell];
             if own == other {

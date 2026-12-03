@@ -1548,6 +1548,116 @@ fn a_restrictive_read_the_referenced_row_does_not_settle_is_reported() {
     }
 }
 
+const DEFERRED_RESOURCE: (&str, &str) = (
+    "REFERENCES resources (organization_id, id));",
+    "REFERENCES resources (organization_id, id) DEFERRABLE INITIALLY DEFERRED);",
+);
+
+/// The edit appending `statement` to [`GRANTS`].
+fn granting(statement: &str) -> (&'static str, String) {
+    (
+        "GRANT SELECT, INSERT ON grants TO app;",
+        format!("GRANT SELECT, INSERT ON grants TO app;\n     {statement}"),
+    )
+}
+
+/// Whether `grants_pkey` is reported on [`GRANTS`] after `edits`, each
+/// replacing the first occurrence of its text.
+fn reports_owned_grants_key(edits: &[(&str, String)]) -> bool {
+    let edits: Vec<(&str, &str)> = edits
+        .iter()
+        .map(|(from, to)| (*from, to.as_str()))
+        .collect();
+    reports_grants_key(&edits)
+}
+
+#[test]
+fn a_restrictive_read_a_deferred_key_of_the_colliding_row_pins_is_clean() {
+    let deferred = || (DEFERRED_RESOURCE.0, DEFERRED_RESOURCE.1.to_owned());
+    let cascading = |action: &str| {
+        (
+            DEFERRED_RESOURCE.0,
+            DEFERRED_RESOURCE
+                .1
+                .replace(" DEFERRABLE", &format!(" {action} DEFERRABLE")),
+        )
+    };
+    for edits in [
+        vec![deferred()],
+        vec![
+            deferred(),
+            granting("GRANT UPDATE (owner_id) ON resources TO app;"),
+        ],
+        vec![
+            cascading("ON UPDATE CASCADE"),
+            granting("GRANT UPDATE (organization_id) ON resources TO app;"),
+        ],
+        vec![
+            cascading("ON DELETE CASCADE"),
+            granting("GRANT DELETE ON resources TO app;"),
+        ],
+        vec![
+            (
+                ",\n       FOREIGN KEY (organization_id, resource_id) REFERENCES resources (organization_id, id));",
+                ");".to_owned(),
+            ),
+            granting(
+                "ALTER TABLE grants ADD CONSTRAINT grants_resource FOREIGN KEY (organization_id, resource_id)
+       REFERENCES resources (organization_id, id) DEFERRABLE INITIALLY DEFERRED;",
+            ),
+        ],
+    ] {
+        assert!(!reports_owned_grants_key(&edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_deferred_key_the_writer_may_break_is_reported() {
+    let deferred = || (DEFERRED_RESOURCE.0, DEFERRED_RESOURCE.1.to_owned());
+    for edits in [
+        // An update of the referenced organization waits for the commit.
+        vec![
+            deferred(),
+            granting("GRANT UPDATE (organization_id) ON resources TO app;"),
+        ],
+        // A deleted resource may come back with another organization.
+        vec![
+            deferred(),
+            granting("GRANT DELETE ON resources TO app;"),
+        ],
+        // The writer's own update of the colliding row is not checked yet.
+        vec![
+            deferred(),
+            granting("GRANT UPDATE (organization_id) ON grants TO app;"),
+        ],
+        vec![
+            (
+                DEFERRED_RESOURCE.0,
+                DEFERRED_RESOURCE.1.replace(
+                    "DEFERRED);",
+                    "DEFERRED NOT ENFORCED);",
+                ),
+            ),
+        ],
+        vec![
+            (
+                ",\n       FOREIGN KEY (organization_id, resource_id) REFERENCES resources (organization_id, id));",
+                ");".to_owned(),
+            ),
+            granting(
+                "ALTER TABLE grants ADD CONSTRAINT grants_resource FOREIGN KEY (organization_id, resource_id)
+       REFERENCES resources (organization_id, id) DEFERRABLE INITIALLY DEFERRED NOT VALID;",
+            ),
+        ],
+        vec![
+            deferred(),
+            granting("CREATE TABLE archived_grants () INHERITS (grants);"),
+        ],
+    ] {
+        assert!(reports_owned_grants_key(&edits), "{edits:?}");
+    }
+}
+
 const ITEMS: &str = "CREATE TABLE resources (id INT PRIMARY KEY, organization_id INT NOT NULL,
        parent_id INT, UNIQUE (id, organization_id), UNIQUE (id, parent_id),
        FOREIGN KEY (parent_id, organization_id) REFERENCES resources (id, organization_id));
@@ -1640,10 +1750,34 @@ fn a_restrictive_read_a_chain_of_foreign_keys_pins_to_the_confined_key_is_clean(
      CREATE FUNCTION allowed()",
             ),
         ],
+        // The resource an item references is the one stored with it, so its
+        // deferred key holds.
+        &[DEFERRED_PARENT],
+        &[
+            DEFERRED_CASCADING_PARENT,
+            (
+                "REFERENCES resources (id, parent_id),",
+                "REFERENCES resources (id, parent_id) ON DELETE CASCADE,",
+            ),
+            (
+                "GRANT INSERT, SELECT, UPDATE ON items TO app;",
+                "GRANT INSERT, SELECT, UPDATE ON items TO app; GRANT DELETE ON resources TO app;",
+            ),
+        ],
     ] {
         assert!(!reports_items_key(edits), "{edits:?}");
     }
 }
+
+const DEFERRED_PARENT: (&str, &str) = (
+    "REFERENCES resources (id, organization_id));\n     CREATE FUNCTION",
+    "REFERENCES resources (id, organization_id) DEFERRABLE INITIALLY DEFERRED);\n     CREATE FUNCTION",
+);
+
+const DEFERRED_CASCADING_PARENT: (&str, &str) = (
+    DEFERRED_PARENT.0,
+    "REFERENCES resources (id, organization_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);\n     CREATE FUNCTION",
+);
 
 #[test]
 fn a_restrictive_read_a_broken_chain_of_foreign_keys_leaves_open_is_reported() {
@@ -1687,10 +1821,15 @@ fn a_restrictive_read_a_broken_chain_of_foreign_keys_leaves_open_is_reported() {
             "\n     CREATE TABLE archived_resources () INHERITS (resources);
      CREATE FUNCTION allowed()",
         )],
-        &[(
-            "REFERENCES resources (id, organization_id));\n     CREATE FUNCTION",
-            "REFERENCES resources (id, organization_id) DEFERRABLE INITIALLY DEFERRED);\n     CREATE FUNCTION",
-        )],
+        // A resource an item references may be deleted and inserted again
+        // with another organization.
+        &[
+            DEFERRED_CASCADING_PARENT,
+            (
+                "GRANT INSERT, SELECT, UPDATE ON items TO app;",
+                "GRANT INSERT, SELECT, UPDATE ON items TO app; GRANT DELETE ON resources TO app;",
+            ),
+        ],
         &[(
             ",\n       FOREIGN KEY (id, organization_id) REFERENCES resources (id, organization_id));\n     ALTER",
             ");\n     ALTER",
@@ -1701,6 +1840,86 @@ fn a_restrictive_read_a_broken_chain_of_foreign_keys_leaves_open_is_reported() {
         )],
     ] {
         assert!(reports_items_key(edits), "{edits:?}");
+    }
+}
+
+const ASSETS: &str = "CREATE TABLE resources (id INT PRIMARY KEY, organization_id INT NOT NULL,
+       UNIQUE (id, organization_id));
+     CREATE FUNCTION allowed() RETURNS SETOF INT LANGUAGE sql SECURITY DEFINER
+       SET search_path = pg_catalog, pg_temp AS $$
+       SELECT id FROM public.resources WHERE organization_id <> 7 $$;
+     CREATE TABLE runs (id INT PRIMARY KEY, organization_id INT NOT NULL, status INT NOT NULL,
+       UNIQUE (id, organization_id, status),
+       FOREIGN KEY (id, organization_id) REFERENCES resources (id, organization_id)
+         DEFERRABLE INITIALLY DEFERRED);
+     CREATE TABLE assets (run_id INT NOT NULL, organization_id INT NOT NULL, status INT NOT NULL,
+       name TEXT NOT NULL, CONSTRAINT assets_name UNIQUE (run_id, name),
+       FOREIGN KEY (run_id, organization_id, status) REFERENCES runs (id, organization_id, status)
+         DEFERRABLE INITIALLY DEFERRED);
+     ALTER TABLE assets ENABLE ROW LEVEL SECURITY;
+     GRANT INSERT, SELECT ON assets TO app;
+     GRANT UPDATE (status) ON runs TO app;
+     CREATE POLICY assets_read ON assets FOR SELECT TO app USING (run_id IN (SELECT allowed()));
+     CREATE POLICY assets_write ON assets FOR INSERT TO app WITH CHECK (run_id IN (SELECT allowed()));
+     CREATE POLICY assets_blocked ON assets AS RESTRICTIVE FOR ALL TO app
+       USING (organization_id <> 7) WITH CHECK (organization_id <> 7);";
+
+/// Whether `assets_name` is reported on [`ASSETS`] after `edits`, each
+/// replacing the first occurrence of its text.
+fn reports_assets_key(edits: &[(&str, &str)]) -> bool {
+    let mut sql = ASSETS.to_owned();
+    for (from, to) in edits {
+        assert!(sql.contains(from), "{from}");
+        sql = sql.replacen(from, to, 1);
+    }
+    objects(&sql).contains(&"assets.assets_name".to_owned())
+}
+
+#[test]
+fn a_restrictive_read_a_deferred_key_of_the_referenced_run_pins_is_clean() {
+    for edits in [
+        &[][..],
+        &[
+            (
+                "GRANT UPDATE (status) ON runs TO app;",
+                "GRANT UPDATE (status), DELETE ON runs TO app;",
+            ),
+            (
+                "REFERENCES runs (id, organization_id, status)\n         DEFERRABLE",
+                "REFERENCES runs (id, organization_id, status) ON DELETE CASCADE\n         DEFERRABLE",
+            ),
+        ],
+    ] {
+        assert!(!reports_assets_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_deferred_key_of_a_replaceable_or_moved_run_is_reported() {
+    let deleting = (
+        "GRANT UPDATE (status) ON runs TO app;",
+        "GRANT UPDATE (status), DELETE ON runs TO app;",
+    );
+    for edits in [
+        // A run deleted and inserted again may name another resource.
+        &[deleting][..],
+        &[
+            deleting,
+            (
+                "REFERENCES runs (id, organization_id, status)\n         DEFERRABLE",
+                "REFERENCES runs (id, organization_id, status) ON DELETE SET NULL\n         DEFERRABLE",
+            ),
+        ],
+        // A run whose organization moves leaves the asset's behind.
+        &[(
+            "GRANT UPDATE (status) ON runs TO app;",
+            "GRANT UPDATE (status, organization_id) ON runs TO app;",
+        )],
+        // Without the run's primary key, runs sharing the asset's run and
+        // organization differ only in the status the writer may change.
+        &[("runs (id INT PRIMARY KEY,", "runs (id INT NOT NULL,")],
+    ] {
+        assert!(reports_assets_key(edits), "{edits:?}");
     }
 }
 

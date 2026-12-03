@@ -104,7 +104,19 @@ use crate::{
 /// the matched row along a chain linking the two. Each link is an enforced,
 /// validated and not deferrable foreign key that checks the row holding its
 /// host columns, pairing columns compared by identity, or two rows of one
-/// table holding the same values in a unique key, which are one row. A
+/// table holding the same values in a unique key, which are one row. The
+/// matched row, which committed past its deferred keys or was written by
+/// the writer's own transaction, also links through an enforced and
+/// validated deferrable key of a table nothing inherits from, unless a
+/// client role may update its host columns, delete a referenced row under
+/// `ON DELETE NO ACTION` or `SET DEFAULT`, or update a referenced column
+/// under `ON UPDATE SET DEFAULT`, any of which leaves the matched row
+/// referencing no row until the commit checks it. A referenced column a
+/// client role may update under `ON UPDATE NO ACTION` drops only its own
+/// pair from the link. The row such a link or a not deferrable one reaches
+/// with every pair kept links through its own deferrable keys the same way,
+/// when no client role may delete from its table or the link's `ON DELETE`
+/// is `CASCADE` or `RESTRICT`, so that no other row can take its place. A
 /// helper called in the body is read as its own arms. A row an arm reads
 /// also meets, along the same chains, what the rows its filters draw its
 /// columns from meet, as `column IN (SELECT ...)` draws them from each arm
