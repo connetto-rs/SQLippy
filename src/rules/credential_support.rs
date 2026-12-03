@@ -17,7 +17,7 @@ use sqlparser::ast::{
     ArgMode, BinaryOperator, CastKind, Cte, DataType, Distinct, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint,
     JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
     TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
     WildcardAdditionalOptions, With,
 };
@@ -2211,10 +2211,6 @@ struct Returned(Option<Vec<Query>>);
 
 impl FlowVisitor for Returned {
     type State = Untracked;
-
-    fn query(&mut self, _query: &Query, _state: &mut Untracked) {}
-
-    fn statement(&mut self, _statement: &Statement, _state: &mut Untracked) {}
 
     fn step(&mut self, node: &Node, _state: &mut Untracked) {
         let NodeKind::Return { value } = &node.kind else {

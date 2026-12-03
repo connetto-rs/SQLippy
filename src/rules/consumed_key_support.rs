@@ -1025,8 +1025,6 @@ impl FlowVisitor for Refusal<'_> {
         self.unchecked |= state.0;
     }
 
-    fn query(&mut self, _query: &Query, _state: &mut Unconfirmed) {}
-
     fn statement(&mut self, statement: &Statement, state: &mut Unconfirmed) {
         self.unchecked |= state.0;
         state.0 = statement == self.consuming;

@@ -2,6 +2,7 @@
 //! grant on, observed through the public constrainer API. Every flagged and
 //! passing shape below was measured on PostgreSQL 17 and 18.
 
+use sql_traits::errors::LookupError;
 use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
 
@@ -610,6 +611,11 @@ fn a_scalar_helper_with_a_value_in_a_return_or_plpgsql_body_is_reported() {
          BEGIN
            RETURN coalesce(who, 'anonymous');
          END $$;",
+        "CREATE FUNCTION caller(kind TEXT, OUT who TEXT) LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           who := coalesce(CRED, 'anonymous');
+           RETURN;
+         END $$;",
     ] {
         assert_eq!(
             reported(&administered_through(caller, ADMINISTERED_FOR)),
@@ -617,6 +623,28 @@ fn a_scalar_helper_with_a_value_in_a_return_or_plpgsql_body_is_reported() {
             "{caller}"
         );
     }
+}
+
+#[test]
+fn a_plpgsql_helper_returning_a_relation_in_another_database_fails_the_lookup() {
+    let mut constrainer: GenericConstrainer<ParserDB> = SelfGrantingWrite::default().into();
+    constrainer.set_deployment(deployment());
+    let caller = "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           RETURN (SELECT member FROM elsewhere.public.members LIMIT 1);
+         END $$;";
+    let sql = format!("{SCHEMA}{}", administered_through(caller, ADMINISTERED_FOR))
+        .replace("CRED", CREDENTIAL);
+    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let diagnostics = constrainer.diagnostics(&database);
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            Error::Lookup(LookupError::InvalidObjectName { object_name, .. })
+                if object_name == "elsewhere.public.members"
+        )),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]

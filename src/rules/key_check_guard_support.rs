@@ -14,8 +14,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionSecurity, Query, Statement, TriggerEvent, TriggerPeriod,
-    UnaryOperator,
+    BinaryOperator, Expr, FunctionSecurity, Query, TriggerEvent, TriggerPeriod, UnaryOperator,
 };
 use sqlparser_plpgsql::embedded::{Block, Loop, LoopControl, Node, NodeKind, Target};
 
@@ -434,10 +433,6 @@ impl FlowVisitor for Flow<'_, '_> {
             LoopControl::Unconditional | LoopControl::While(_) => true,
         };
     }
-
-    fn query(&mut self, _query: &Query, _state: &mut Known) {}
-
-    fn statement(&mut self, _statement: &Statement, _state: &mut Known) {}
 
     fn step(&mut self, node: &Node, state: &mut Known) {
         let unkept = match &node.kind {

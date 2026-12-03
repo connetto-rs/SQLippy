@@ -609,12 +609,12 @@ pub(crate) trait FlowVisitor {
 
     /// Reads a query the body evaluates, such as a condition, a loop bound,
     /// a declaration default or an assigned value.
-    fn query(&mut self, query: &Query, state: &mut Self::State);
+    fn query(&mut self, _query: &Query, _state: &mut Self::State) {}
 
     /// Reads an SQL statement the body runs, the query of a `PERFORM`, an
     /// `OPEN`, a `RETURN QUERY` or a `FOR` loop and the query a cursor is
     /// bound to included.
-    fn statement(&mut self, statement: &Statement, state: &mut Self::State);
+    fn statement(&mut self, _statement: &Statement, _state: &mut Self::State) {}
 
     /// Reads a step that holds no other step, after the SQL it evaluates
     /// and runs.
