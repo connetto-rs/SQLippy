@@ -260,6 +260,61 @@ fn a_cascade_no_client_role_may_set_off_is_not_reported() {
 }
 
 #[test]
+fn an_update_of_a_column_a_generated_referenced_column_reads_is_reported() {
+    let schema = |grant: &str| {
+        format!(
+            "CREATE TABLE parents (
+               id INT PRIMARY KEY,
+               name TEXT,
+               archived_at TIMESTAMPTZ,
+               archived BOOLEAN GENERATED ALWAYS AS (archived_at IS NOT NULL) STORED NOT NULL,
+               UNIQUE (id, archived)
+             );
+             {grant}
+             CREATE TABLE kids (
+               parent_id INT NOT NULL,
+               parent_archived BOOLEAN NOT NULL,
+               FOREIGN KEY (parent_id, parent_archived) REFERENCES parents (id, archived) ON UPDATE CASCADE
+             );
+             ALTER TABLE kids ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY kids_update ON kids FOR UPDATE USING (NOT parent_archived);"
+        )
+    };
+    for grant in [
+        "GRANT SELECT, UPDATE (archived_at) ON parents TO authenticated;",
+        "GRANT UPDATE (name, archived_at) ON parents TO anon;",
+    ] {
+        assert_eq!(
+            findings(
+                CascadeIntoRowLevelSecurityTable::default(),
+                supabase(),
+                &schema(grant),
+            ),
+            [finding(
+                "cascade_into_row_level_security_table",
+                Level::Warn,
+                "kids.kids_parent_id_parent_archived_fkey ON UPDATE"
+            )],
+            "{grant}"
+        );
+    }
+    for grant in [
+        "GRANT SELECT, UPDATE (name) ON parents TO authenticated;",
+        "GRANT UPDATE (archived_at) ON parents TO reporting;",
+    ] {
+        assert_eq!(
+            findings(
+                CascadeIntoRowLevelSecurityTable::default(),
+                supabase(),
+                &schema(grant),
+            ),
+            [],
+            "{grant}"
+        );
+    }
+}
+
+#[test]
 fn an_extension_key_no_client_may_delete_the_parent_of_cascades_unreported() {
     let mut constrainer: GenericConstrainer<ParserDB> =
         CascadeIntoRowLevelSecurityTable::default().into();

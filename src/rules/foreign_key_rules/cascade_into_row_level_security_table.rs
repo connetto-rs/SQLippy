@@ -1,6 +1,10 @@
 //! Submodule providing the `CascadeIntoRowLevelSecurityTable` rule.
 
-use sql_traits::traits::{DatabaseLike, ForeignKeyLike, PolicyLike, TableLike};
+use sql_traits::{
+    errors::LookupError,
+    traits::{ColumnLike, DatabaseLike, DialectLike, ForeignKeyLike, PolicyLike, TableLike},
+    utils::columns_in_expression,
+};
 use sqlparser::ast::{CreatePolicyCommand, ReferentialAction};
 
 use crate::{
@@ -8,7 +12,10 @@ use crate::{
     engine::Engine,
     error::{Interruption, ReferentialEvent},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{acting, client_roles},
+    rules::{
+        index_support::index_target,
+        policy_support::{acting, client_roles},
+    },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
 
@@ -24,9 +31,10 @@ use crate::{
 /// rows those policies would refuse it. A parent only other roles may delete
 /// or update leaves the action to them. The privilege is `DELETE` on the
 /// referenced table for an `ON DELETE` action and `UPDATE` on one of its
-/// referenced columns for an `ON UPDATE` action, granted to the role or to a
-/// role it inherits. A `SECURITY DEFINER` function or trigger that changes
-/// the referenced table on a client's behalf is not followed.
+/// referenced columns, or on a column a stored generated referenced column is
+/// computed from, for an `ON UPDATE` action, granted to the role or to a role
+/// it inherits. A `SECURITY DEFINER` function or trigger that changes the
+/// referenced table on a client's behalf is not followed.
 ///
 /// The `ON DELETE` and `ON UPDATE` actions of a key are separate findings,
 /// each excused by its own [`Constrainer::allow_referential_action`].
@@ -129,6 +137,44 @@ fn bypassed_command(
     }
 }
 
+/// The columns of `parent` whose update can change the referenced columns of
+/// `foreign_key`, each referenced column and every column a generated one
+/// reads, which PostgreSQL recomputes it from on the same update. A
+/// generation expression reads no other generated column in PostgreSQL, so
+/// one step reaches every input.
+fn update_inputs<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    parent: &'db DB::Table,
+    foreign_key: &'db DB::ForeignKey,
+) -> Result<Vec<&'db DB::Column>, LookupError> {
+    let mut inputs: Vec<&DB::Column> = foreign_key.referenced_columns(database)?.collect();
+    let referenced = inputs.len();
+    if !inputs
+        .iter()
+        .any(|column| column.generation_expression().is_some())
+    {
+        return Ok(inputs);
+    }
+    let declared: Vec<&DB::Column> = parent.columns(database)?.collect();
+    let target = index_target::<DB>(parent);
+    for position in 0..referenced {
+        if let Some(generation) = inputs[position].generation_expression() {
+            inputs.extend(
+                columns_in_expression(
+                    generation,
+                    database.catalog_name(),
+                    &target,
+                    &declared,
+                    database.identifier_case(),
+                    database.dialect().sqlparser_dialect(),
+                )
+                .unwrap_or_default(),
+            );
+        }
+    }
+    Ok(inputs)
+}
+
 impl<DB: DatabaseLike> ForeignKeyRule for CascadeIntoRowLevelSecurityTable<DB> {
     type Database = DB;
 
@@ -159,14 +205,18 @@ impl<DB: DatabaseLike> ForeignKeyRule for CascadeIntoRowLevelSecurityTable<DB> {
             if !governed {
                 continue;
             }
+            let inputs = match event {
+                ReferentialEvent::Delete => Vec::new(),
+                ReferentialEvent::Update => update_inputs(database, parent, foreign_key)?,
+            };
             let mut triggering = Vec::new();
             for (role_name, role) in &clients {
                 let held = parent.privileges(acting(*role), database)?;
                 let sets_off = match event {
                     ReferentialEvent::Delete => held.delete,
-                    ReferentialEvent::Update => foreign_key
-                        .referenced_columns(database)?
-                        .any(|column| held.update.on_column(column)),
+                    ReferentialEvent::Update => {
+                        inputs.iter().any(|column| held.update.on_column(column))
+                    }
                 };
                 if sets_off {
                     triggering.push(role_name.as_str());
