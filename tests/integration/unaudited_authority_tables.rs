@@ -254,6 +254,7 @@ fn declared_trail_rewritten_by_referential_action_is_reported() {
         ("ON UPDATE CASCADE", Some("ON UPDATE CASCADE")),
         ("ON UPDATE SET DEFAULT", Some("ON UPDATE SET DEFAULT")),
         ("ON DELETE RESTRICT ON UPDATE NO ACTION", None),
+        ("ON DELETE CASCADE NOT ENFORCED", None),
         ("", None),
     ] {
         let schema = TRAIL.replace(
