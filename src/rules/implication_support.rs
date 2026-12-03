@@ -1952,20 +1952,47 @@ pub(crate) fn membership(condition: &Expr) -> Option<(&[Expr], Cow<'_, Expr>)> {
             target: InTarget::Subquery(query),
             negated: false,
             ..
-        } => {
-            let row = match unwrapped(expr) {
-                Expr::Tuple(values)
-                    if values
-                        .iter()
-                        .all(|value| is_column(value) || !references_column(value)) =>
-                {
-                    values.as_slice()
-                }
-                _ if is_column(expr) => slice::from_ref(expr.as_ref()),
-                _ => return None,
-            };
-            Some((row, query_members(query)?))
-        }
+        } => subquery_membership(expr, query),
         _ => None,
     }
+}
+
+/// The row `condition` keeps out of a set, written as `NOT` of a test
+/// [`membership`] reads or as `NOT IN (SELECT ...)`, and the expression
+/// yielding the members of the set.
+pub(crate) fn exclusion(condition: &Expr) -> Option<(&[Expr], Cow<'_, Expr>)> {
+    match unwrapped(condition) {
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => membership(expr),
+        Expr::In {
+            expr,
+            target: InTarget::Subquery(query),
+            negated: true,
+            ..
+        } => subquery_membership(expr, query),
+        _ => None,
+    }
+}
+
+/// The row `expr` tests against the rows of `query` through `IN`, one
+/// column or a row value of columns and values reading none, and the
+/// expression yielding those rows.
+fn subquery_membership<'e>(
+    expr: &'e Expr,
+    query: &'e Query,
+) -> Option<(&'e [Expr], Cow<'e, Expr>)> {
+    let row = match unwrapped(expr) {
+        Expr::Tuple(values)
+            if values
+                .iter()
+                .all(|value| is_column(value) || !references_column(value)) =>
+        {
+            values.as_slice()
+        }
+        _ if is_column(expr) => slice::from_ref(expr),
+        _ => return None,
+    };
+    Some((row, query_members(query)?))
 }

@@ -4,8 +4,9 @@
 use std::fmt::Write;
 
 use crate::common::{
-    GRANTED_RESOURCES, MATERIALIZED_SOURCE, chained_items, edited, itemized_granted_resources,
-    joined_resources, materialized_source_keeping, materialized_source_left_open,
+    GRANTED_RESOURCES, KINDED_SOURCE, MATERIALIZED_SOURCE, chained_items, edited,
+    itemized_granted_resources, joined_resources, kinded_source_excluding,
+    kinded_source_leaving_open, materialized_source_keeping, materialized_source_left_open,
     materialized_source_reading, organizations_item,
 };
 use crate::rule_findings::findings;
@@ -3752,6 +3753,26 @@ fn a_restrictive_read_a_helper_joining_an_item_of_an_excluding_item_is_clean() {
 #[test]
 fn a_restrictive_read_a_helper_joining_an_item_of_an_open_item_is_reported() {
     assert!(reports_tags_key_on(&chained_items(false)));
+}
+
+#[test]
+fn a_restrictive_read_a_caller_kind_wrapper_excludes_is_clean() {
+    for edits in kinded_source_excluding() {
+        assert!(
+            !reports_tags_key_on(&edited(KINDED_SOURCE, &edits)),
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_caller_kind_wrapper_leaves_open_is_reported() {
+    for edit in kinded_source_leaving_open() {
+        assert!(
+            reports_tags_key_on(&edited(KINDED_SOURCE, &[edit])),
+            "{edit:?}"
+        );
+    }
 }
 
 /// Bodies of `resources_with` whose rows `{kept}` filters, reading the

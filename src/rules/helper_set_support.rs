@@ -12,9 +12,10 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
-    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity, Ident,
-    ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, TableFunctionArgs, Value, Visitor, WildcardAdditionalOptions,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior,
+    FunctionSecurity, Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
+    SetQuantifier, Statement, TableAlias, TableFactor, TableFunctionArgs, Value, Visitor,
+    WildcardAdditionalOptions,
 };
 
 use crate::{
@@ -23,12 +24,12 @@ use crate::{
         existence_oracle_support::{identifier, resolves_alike},
         implication_support::{
             aliased_columns, column_of, filters_nothing, limits_nothing, parameter_ordinal,
-            projected_row, select_members,
+            projected_row, reads_column_or_parameter, select_members,
         },
         ladder_support::{Ladders, called, listed_arguments, positional_arguments},
         literal_support::literal,
-        policy_support::{sets_only_search_path, sql_set_body},
-        walk_support::{stop_on, stopped},
+        policy_support::{sets_only_search_path, sql_query_body, sql_set_body},
+        walk_support::{holds_subquery, stop_on, stopped},
     },
 };
 
@@ -43,6 +44,8 @@ pub(crate) struct HelperSets<'a, DB: DatabaseLike> {
     unfoldings: RefCell<HashMap<Expr, Option<Expr>>>,
     /// The sets each set yields every value of, by the set.
     parts: RefCell<HashMap<Expr, Rc<[Expr]>>>,
+    /// What [`Self::is_role_independent`] told of each invoker, by address.
+    role_independent: RefCell<HashMap<*const DB::Function, bool>>,
 }
 
 impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
@@ -52,6 +55,7 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
             ladders: Ladders::new(database),
             unfoldings: RefCell::default(),
             parts: RefCell::default(),
+            role_independent: RefCell::default(),
         }
     }
 
@@ -334,8 +338,9 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     /// Whether `expression`, read in the body of a helper, yields there
     /// what it yields to the caller of the helper. A body that runs as its
     /// owner, as `definer` tells, reads no table in it and calls only
-    /// definers and built-ins that read neither the role nor its privileges,
-    /// in an expression or as a `FROM` item.
+    /// definers, invokers [`Self::is_role_independent`] admits and built-ins
+    /// that read neither the role nor its privileges, in an expression or as
+    /// a `FROM` item.
     ///
     /// # Errors
     ///
@@ -351,6 +356,44 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
         ))?)
     }
 
+    /// Whether the argument `argument` yields one value wherever the
+    /// statement passing it reads it, so that the body of a helper may read
+    /// it in place of its parameter. It is a literal other than `NULL`, or
+    /// reads no column, parameter or subquery, calls no volatile function
+    /// and is [`Self::admissible`] in a definer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error resolving a call raised.
+    pub(crate) fn is_invariant(&self, argument: &Expr) -> Result<bool, LookupError> {
+        if let Some(value) = literal(argument) {
+            return Ok(!matches!(value, Value::Null | Value::Placeholder(_)));
+        }
+        if reads_column_or_parameter(argument) || holds_subquery(argument) {
+            return Ok(false);
+        }
+        let volatile = walk_expressions(argument, |expression| {
+            let Expr::Function(call) = expression else {
+                return ControlFlow::Continue(());
+            };
+            match self
+                .database
+                .functions_reached_by(call, IdentifierCase::Folded)
+            {
+                Ok(mut functions) => {
+                    if functions.any(|function| function.volatility() == FunctionBehavior::Volatile)
+                    {
+                        ControlFlow::Break(None)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+                Err(error) => ControlFlow::Break(Some(error)),
+            }
+        });
+        Ok(!stopped(volatile)? && self.admissible(argument, true)?)
+    }
+
     /// Whether `call`, passing `arguments`, reaches only functions a body
     /// running as its owner, as `definer` tells, may call for
     /// [`Self::admissible`].
@@ -360,18 +403,63 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
         arguments: Option<&[FunctionArg]>,
         definer: bool,
     ) -> Result<bool, LookupError> {
-        let called: Vec<&DB::Function> = self
+        let called: Vec<&'a DB::Function> = self
             .database
             .functions_reached_by(call, IdentifierCase::Folded)?
             .collect();
-        Ok(!called.is_empty()
-            && called.iter().all(|function| {
-                if function.target_name().schema() == Some("pg_catalog") {
-                    !(definer && reads_role(&function.stored_name(), arguments))
-                } else {
-                    !definer || function.security_mode() == FunctionSecurity::Definer
+        if called.is_empty() {
+            return Ok(false);
+        }
+        for function in called {
+            let admitted = if function.target_name().schema() == Some("pg_catalog") {
+                !(definer && reads_role(&function.stored_name(), arguments))
+            } else {
+                !definer
+                    || function.security_mode() == FunctionSecurity::Definer
+                    || self.is_role_independent(function)?
+            };
+            if !admitted {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the invoker `function` yields inside a definer what it yields
+    /// to the definer's caller, cached by the function. Its `LANGUAGE sql`
+    /// body is one query [`Self::admissible`] in a definer, it sets no
+    /// parameter besides the search path, and names in its body reach on
+    /// that path what they reach on the schema's own.
+    fn is_role_independent(&self, function: &'a DB::Function) -> Result<bool, LookupError> {
+        let address = ptr::from_ref(function);
+        if let Some(known) = self.role_independent.borrow().get(&address) {
+            return Ok(*known);
+        }
+        // A body reaching the function again is refused while it is read.
+        self.role_independent.borrow_mut().insert(address, false);
+        let independent = sets_only_search_path(function)
+            && match sql_query_body(self.database, function)? {
+                Some(body) => {
+                    function
+                        .search_path(self.database)?
+                        .map_or(Ok(true), |path| {
+                            resolves_alike(self.database, body.as_ref(), &path)
+                        })?
+                        && !stopped(walk(
+                            body.as_ref(),
+                            &mut Inadmissible {
+                                sets: self,
+                                definer: true,
+                                call_name: None,
+                            },
+                        ))?
                 }
-            }))
+                None => false,
+            };
+        self.role_independent
+            .borrow_mut()
+            .insert(address, independent);
+        Ok(independent)
     }
 }
 
