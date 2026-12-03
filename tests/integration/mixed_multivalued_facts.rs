@@ -230,3 +230,68 @@ fn a_declared_tenant_key_scopes_the_identities_it_prefixes() {
         );
     }
 }
+
+#[test]
+fn a_declared_external_key_groups_its_columns_into_one_participant() {
+    let sql = "CREATE TABLE installations (organization_id INT, namespace_id INT, id INT,
+            PRIMARY KEY (namespace_id, id), UNIQUE (organization_id, namespace_id, id));
+        CREATE TABLE installation_tables (organization_id INT, installation_namespace_id INT,
+            installation_id INT, table_name TEXT,
+            PRIMARY KEY (organization_id, installation_namespace_id, installation_id, table_name));";
+    let tenant = || {
+        Deployment::default().with_tenant_key("public", "installation_tables", ["organization_id"])
+    };
+    assert_eq!(reported_under(tenant(), sql).len(), 1);
+    let declared = tenant().with_external_foreign_key(
+        "public",
+        "installation_tables",
+        [
+            "organization_id",
+            "installation_namespace_id",
+            "installation_id",
+        ],
+        "public",
+        "installations",
+        ["organization_id", "namespace_id", "id"],
+    );
+    assert_eq!(reported_under(declared, sql), Vec::<String>::new());
+}
+
+#[test]
+fn columns_a_declared_external_key_copies_are_no_participant() {
+    let sql = "CREATE TABLE organizations (id INT PRIMARY KEY);
+        CREATE TABLE tags (id INT PRIMARY KEY);
+        CREATE TABLE resources (id INT PRIMARY KEY, organization_id INT NOT NULL,
+            archived BOOLEAN NOT NULL, UNIQUE (organization_id, id, archived));
+        CREATE TABLE resource_tags (resource_id INT, organization_id INT, archived BOOLEAN,
+            tag_id INT, PRIMARY KEY (organization_id, resource_id, archived, tag_id));";
+    let grouped = || {
+        Deployment::default()
+            .with_external_foreign_key(
+                "public",
+                "resource_tags",
+                ["organization_id"],
+                "public",
+                "organizations",
+                ["id"],
+            )
+            .with_external_foreign_key(
+                "public",
+                "resource_tags",
+                ["tag_id"],
+                "public",
+                "tags",
+                ["id"],
+            )
+    };
+    assert_eq!(reported_under(grouped(), sql).len(), 1);
+    let copied = grouped().with_external_foreign_key(
+        "public",
+        "resource_tags",
+        ["organization_id", "resource_id", "archived"],
+        "public",
+        "resources",
+        ["organization_id", "id", "archived"],
+    );
+    assert_eq!(reported_under(copied, sql), Vec::<String>::new());
+}

@@ -524,37 +524,64 @@ pub(crate) fn key_pairs<'db, DB: DatabaseLike>(
         .collect())
 }
 
+/// A reference from columns of one table into a table, through a foreign
+/// key of the schema or one the deployment declares.
+pub(crate) struct Reference<'db, DB: DatabaseLike> {
+    /// The `(child column, parent column)` pairs, in key order.
+    pub(crate) pairs: KeyPairs<'db, DB>,
+    /// The table the parent columns belong to.
+    pub(crate) referenced: &'db DB::Table,
+}
+
+impl<'db, DB: DatabaseLike> Reference<'db, DB> {
+    /// The reference `foreign_key` makes.
+    pub(crate) fn of(
+        database: &'db DB,
+        foreign_key: &'db DB::ForeignKey,
+    ) -> Result<Self, LookupError> {
+        Ok(Self {
+            pairs: key_pairs(database, foreign_key)?,
+            referenced: foreign_key.referenced_table(database)?,
+        })
+    }
+
+    /// The child columns, in key order.
+    pub(crate) fn host_columns(&self) -> impl Iterator<Item = &'db DB::Column> + '_ {
+        self.pairs.iter().map(|&(host, _)| host)
+    }
+}
+
 /// The columns whose values `columns` fix: `columns` themselves, and the host
-/// columns of every foreign key whose fixed columns land on a unique key of
-/// the table it references, followed until no foreign key fixes more.
+/// columns of every reference whose fixed columns land on a unique key of
+/// the table it references, followed until no reference fixes more.
 pub(crate) fn determined_by<'db, DB: DatabaseLike>(
     database: &'db DB,
-    foreign_keys: &[&'db DB::ForeignKey],
+    references: &[Reference<'db, DB>],
     columns: &[&'db DB::Column],
 ) -> Result<Vec<&'db DB::Column>, LookupError> {
     let mut determined = columns.to_vec();
-    let mut pending = foreign_keys.to_vec();
+    let mut pending: Vec<&Reference<'db, DB>> = references.iter().collect();
     loop {
         let before = pending.len();
         let mut remaining = Vec::with_capacity(before);
-        for foreign_key in pending {
-            let pairs = key_pairs(database, foreign_key)?;
-            let reached: Vec<&DB::Column> = pairs
+        for reference in pending {
+            let reached: Vec<&DB::Column> = reference
+                .pairs
                 .iter()
                 .filter(|(host, _)| determined.contains(host))
                 .map(|&(_, referenced)| referenced)
                 .collect();
-            if identifying_keys(database, foreign_key.referenced_table(database)?)?
+            if identifying_keys(database, reference.referenced)?
                 .iter()
                 .any(|key| key.iter().all(|column| reached.contains(column)))
             {
-                for (host, _) in pairs {
+                for host in reference.host_columns() {
                     if !determined.contains(&host) {
                         determined.push(host);
                     }
                 }
             } else {
-                remaining.push(foreign_key);
+                remaining.push(reference);
             }
         }
         if remaining.len() == before {

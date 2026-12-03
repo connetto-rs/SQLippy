@@ -10,20 +10,20 @@ use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        external_key_support::external_host_columns,
-        key_support::{Key, nullable_host_columns, unique_keys},
+        external_key_support::external_references,
+        key_support::{Key, Reference, nullable_host_columns, unique_keys},
         null_support::{may_hold_null, may_hold_null_where, null_together},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 
 /// Whether `column` is a nullable column of a foreign key of its table,
-/// local or among the host columns of its `external` keys, whose nullable
-/// columns the table's enforced and validated checks keep `NULL` together,
-/// so a `NULL` there means the row references nothing.
+/// local or among its `external` references, whose nullable columns the
+/// table's enforced and validated checks keep `NULL` together, so a `NULL`
+/// there means the row references nothing.
 fn is_optional_reference<DB: DatabaseLike>(
     database: &DB,
-    external: &[Vec<&DB::Column>],
+    external: &[Reference<'_, DB>],
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
     let table = column.table(database);
@@ -33,11 +33,14 @@ fn is_optional_reference<DB: DatabaseLike>(
             return Ok(true);
         }
     }
-    for columns in external.iter().filter(|columns| columns.contains(&column)) {
+    for reference in external
+        .iter()
+        .filter(|reference| reference.host_columns().any(|host| host == column))
+    {
         let mut nullable = Vec::new();
-        for host in columns {
-            if may_hold_null(database, *host)? {
-                nullable.push(*host);
+        for host in reference.host_columns() {
+            if may_hold_null(database, host)? {
+                nullable.push(host);
             }
         }
         if null_together(database, table, &nullable)? {
@@ -53,7 +56,7 @@ fn is_optional_reference<DB: DatabaseLike>(
 /// `keys` and so already tell its rows apart.
 fn nullable_columns<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     database: &DB,
-    external: &[Vec<&DB::Column>],
+    external: &[Reference<'_, DB>],
     keys: &[Key<'_, DB>],
     index: &I,
 ) -> Result<Vec<String>, LookupError> {
@@ -141,7 +144,7 @@ impl<DB: DatabaseLike> SchemaRule for NullableUniqueColumn<DB> {
     ) -> Result<(), Interruption> {
         let deployment = reporter.deployment();
         for table in database.tables() {
-            let external = external_host_columns(database, deployment, table)?;
+            let external = external_references(database, deployment, table)?;
             let keys = unique_keys(database, table)?;
             let mut found: Vec<(Option<&str>, Vec<String>)> = Vec::new();
             for index in table.unique_indices(database)? {
