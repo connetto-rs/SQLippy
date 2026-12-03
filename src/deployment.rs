@@ -61,6 +61,7 @@ pub struct Deployment {
     tenant_keys: Fact<TenantKey>,
     irreversible_columns: Fact<StoredColumn>,
     audit_functions: Fact<AuditFunction>,
+    audit_trails: Vec<(String, String)>,
     pooled: Option<bool>,
     clock_tolerance: Option<Duration>,
     vocabularies: Vec<Vocabulary>,
@@ -892,6 +893,40 @@ impl Deployment {
                 audit.events.as_slice(),
             )
         })
+    }
+
+    /// Declares a table that holds an audit trail, such as the security
+    /// events a user reads back about their own account, by the stored names
+    /// of its schema and table.
+    ///
+    /// [`UnauditedAuthorityTable`](crate::prelude::UnauditedAuthorityTable)
+    /// asks a declared trail it reads as an authority table for no audit
+    /// trigger of its own, and reports instead what could rewrite its rows, a
+    /// role other than its owner that may update, delete or truncate it, or a
+    /// referential action of one of its foreign keys.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use sqlippy::prelude::*;
+    ///
+    /// let deployment = Deployment::default().with_audit_trail("public", "account_events");
+    /// assert!(deployment.is_audit_trail("public", "account_events"));
+    /// assert!(!deployment.is_audit_trail("public", "accounts"));
+    /// ```
+    #[must_use]
+    pub fn with_audit_trail(mut self, schema: impl Into<String>, table: impl Into<String>) -> Self {
+        self.audit_trails.push((schema.into(), table.into()));
+        self
+    }
+
+    /// Returns whether the table with these stored schema and table names is
+    /// a declared audit trail.
+    #[must_use]
+    pub fn is_audit_trail(&self, schema: &str, table: &str) -> bool {
+        self.audit_trails
+            .iter()
+            .any(|(trail_schema, trail_table)| trail_schema == schema && trail_table == table)
     }
 
     /// Declares that every value the expression `narrower` yields is also one

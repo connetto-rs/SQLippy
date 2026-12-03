@@ -141,3 +141,160 @@ fn missing_audit_declaration_identifies_inactive_rule() {
     assert_eq!(inactive.missing(), Declaration::AuditFunctions);
     assert!(diagnostics[0].to_string().contains("audit functions"));
 }
+
+const TRAIL: &str = "CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE account_events (id BIGINT PRIMARY KEY, user_id TEXT, operation TEXT NOT NULL);
+ALTER TABLE account_events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON account_events FOR SELECT USING (user_id = current_setting('app.user_id', true));
+REVOKE UPDATE, DELETE, TRUNCATE ON account_events FROM PUBLIC;";
+
+/// The messages of the authority audit findings on the audit trail schema
+/// followed by `suffix`, with `account_events` declared a trail when
+/// `declared`.
+fn trail_findings(suffix: &str, declared: bool) -> Vec<String> {
+    trail_findings_with(&format!("{TRAIL}{suffix}"), declared, |_| {})
+}
+
+/// The messages of the authority audit findings on `schema`, with
+/// `account_events` declared a trail when `declared` and the constrainer
+/// adjusted by `configure`.
+fn trail_findings_with(
+    schema: &str,
+    declared: bool,
+    configure: impl FnOnce(&mut GenericConstrainer<ParserDB>),
+) -> Vec<String> {
+    let database = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
+    let deployment = Deployment::example();
+    constrainer.set_deployment(if declared {
+        deployment.with_audit_trail("public", "account_events")
+    } else {
+        deployment
+    });
+    constrainer.set_rule_level("unaudited_authority_table", Level::Warn);
+    configure(&mut constrainer);
+    constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.message().to_owned(),
+            other => panic!("unexpected diagnostic {other}"),
+        })
+        .collect()
+}
+
+#[test]
+fn trail_read_by_its_users_is_an_authority_table() {
+    let findings = trail_findings("", false);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].contains("lacks audit coverage"), "{findings:?}");
+}
+
+#[test]
+fn declared_trail_nobody_rewrites_needs_no_audit() {
+    assert_eq!(trail_findings("", true), Vec::<String>::new());
+    assert_eq!(
+        trail_findings(
+            "CREATE ROLE trail_owner; CREATE ROLE root SUPERUSER;
+             ALTER TABLE account_events OWNER TO trail_owner;
+             CREATE ROLE writer; REVOKE ALL ON account_events FROM writer;
+             GRANT SELECT, INSERT ON account_events TO writer;",
+            true
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn declared_trail_some_role_may_rewrite_is_reported() {
+    for (suffix, rewriter) in [
+        (
+            "GRANT TRUNCATE ON account_events TO PUBLIC;",
+            "PUBLIC (TRUNCATE)",
+        ),
+        ("CREATE ROLE writer;", "'writer' (UPDATE, DELETE, TRUNCATE)"),
+        (
+            "CREATE ROLE writer; REVOKE ALL ON account_events FROM writer; GRANT DELETE ON account_events TO writer;",
+            "'writer' (DELETE)",
+        ),
+        (
+            "CREATE ROLE writer; REVOKE ALL ON account_events FROM writer; GRANT UPDATE (operation) ON account_events TO writer;",
+            "'writer' (UPDATE)",
+        ),
+    ] {
+        let findings = trail_findings(suffix, true);
+        assert_eq!(findings.len(), 1, "{suffix}: {findings:?}");
+        assert!(findings[0].contains(rewriter), "{suffix}: {findings:?}");
+        assert!(
+            !findings[0].contains("lacks audit coverage"),
+            "{findings:?}"
+        );
+    }
+}
+
+#[test]
+fn declared_trail_without_revoke_from_public_is_reported() {
+    let schema = TRAIL.replace(
+        "REVOKE UPDATE, DELETE, TRUNCATE ON account_events FROM PUBLIC;",
+        "",
+    );
+    let findings = trail_findings_with(&schema, true, |_| {});
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("PUBLIC (UPDATE, DELETE, TRUNCATE)"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn declared_trail_rewritten_by_referential_action_is_reported() {
+    for (action, reported) in [
+        ("ON DELETE CASCADE", Some("ON DELETE CASCADE")),
+        ("ON DELETE SET NULL", Some("ON DELETE SET NULL")),
+        ("ON UPDATE CASCADE", Some("ON UPDATE CASCADE")),
+        ("ON UPDATE SET DEFAULT", Some("ON UPDATE SET DEFAULT")),
+        ("ON DELETE RESTRICT ON UPDATE NO ACTION", None),
+        ("ON DELETE CASCADE NOT ENFORCED", None),
+        ("", None),
+    ] {
+        let schema = TRAIL.replace(
+            "user_id TEXT,",
+            &format!("user_id TEXT REFERENCES users (id) {action},"),
+        );
+        let findings = trail_findings_with(&schema, true, |_| {});
+        match reported {
+            Some(reported) => {
+                assert_eq!(findings.len(), 1, "{action}: {findings:?}");
+                assert!(findings[0].contains(reported), "{action}: {findings:?}");
+                assert!(findings[0].contains("'users'"), "{action}: {findings:?}");
+            }
+            None => assert!(findings.is_empty(), "{action}: {findings:?}"),
+        }
+    }
+}
+
+#[test]
+fn allowed_referential_action_of_declared_trail_is_excused() {
+    let schema = TRAIL.replace(
+        "user_id TEXT,",
+        "user_id TEXT CONSTRAINT account_events_user_fkey REFERENCES users (id) ON DELETE CASCADE,",
+    );
+    let findings = trail_findings_with(&schema, true, |constrainer| {
+        constrainer.allow_referential_action(
+            "unaudited_authority_table",
+            TargetName::new("account_events", false),
+            "account_events_user_fkey",
+            ReferentialEvent::Delete,
+        );
+    });
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn trail_declared_in_another_schema_is_still_audited() {
+    let database = ParserDB::parse::<PostgreSqlDialect>(TRAIL).unwrap();
+    let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
+    constrainer.set_deployment(Deployment::example().with_audit_trail("audit", "account_events"));
+    constrainer.set_rule_level("unaudited_authority_table", Level::Deny);
+    assert!(constrainer.validate_schema(&database).is_err());
+}

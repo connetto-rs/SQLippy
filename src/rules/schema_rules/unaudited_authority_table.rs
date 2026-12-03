@@ -1,19 +1,32 @@
 //! Submodule providing the `UnauditedAuthorityTable` rule.
 
-use sql_traits::traits::{DatabaseLike, FunctionLike, TableLike, TriggerLike};
+use sql_traits::traits::{
+    DatabaseLike, ForeignKeyLike, FunctionLike, RoleLike, TableLike, TriggerLike,
+};
 use sql_traits::utils::identifier_resolution::normalize_identifier;
-use sqlparser::ast::{TriggerEvent, TriggerPeriod};
+use sqlparser::ast::{ReferentialAction, TriggerEvent, TriggerPeriod};
 
 use crate::{
     deployment::{Declaration, WriteEvent},
     engine::Engine,
-    error::Interruption,
+    error::{Interruption, ReferentialEvent},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::authority_support::authority_columns,
-    traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
+    rules::{
+        authority_support::authority_columns, grant_support::schema_of, policy_support::acting,
+    },
+    traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::english_list},
 };
 
 /// Reports authority tables lacking declared audit coverage because permission changes need an audit trail.
+///
+/// A table the deployment declares an audit trail with
+/// [`Deployment::with_audit_trail`](crate::prelude::Deployment::with_audit_trail)
+/// needs no audit of its own while nothing rewrites its rows, so the rule
+/// reports it only when a role other than its owner or a superuser may
+/// `UPDATE`, `DELETE` or `TRUNCATE` it, or when a foreign key of it rewrites
+/// its rows through a referential action. A privilege counts unless revoked,
+/// since default privileges may grant it outside the schema, and policies do
+/// not excuse it, since `TRUNCATE` ignores them.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
@@ -94,6 +107,89 @@ fn covers_event(trigger: &TriggerEvent, event: WriteEvent) -> bool {
     }
 }
 
+/// Reports what may rewrite the rows of `trail`, a declared audit trail, which
+/// only its immutability keeps trustworthy without an audit of its own.
+fn check_trail<DB: DatabaseLike>(
+    database: &DB,
+    trail: &DB::Table,
+    reporter: &mut Reporter<'_, DB>,
+) -> Result<(), Interruption> {
+    let owner = trail.owner(database)?;
+    let roles = database
+        .roles()
+        .filter(|role| {
+            !role.is_superuser() && owner.is_none_or(|owner| role.stored_name() != owner)
+        })
+        .map(Some);
+    let mut revokees = Vec::new();
+    let mut described = Vec::new();
+    for role in std::iter::once(None).chain(roles) {
+        let possible = trail.possible_privileges(acting(role), database)?;
+        let commands: Vec<&str> = [
+            ("UPDATE", possible.update.on_any_column()),
+            ("DELETE", possible.delete),
+            ("TRUNCATE", possible.truncate),
+        ]
+        .into_iter()
+        .filter_map(|(command, held)| held.then_some(command))
+        .collect();
+        if commands.is_empty() {
+            continue;
+        }
+        let (quoted, revokee) = match role {
+            Some(role) => (
+                format!("'{}'", role.stored_name()),
+                role.stored_name().into_owned(),
+            ),
+            None => ("PUBLIC".to_owned(), "PUBLIC".to_owned()),
+        };
+        described.push(format!("{quoted} ({})", commands.join(", ")));
+        revokees.push(revokee);
+    }
+    let name = trail.table_name();
+    if !revokees.is_empty() {
+        reporter.table(
+            trail,
+            format!(
+                "Audit trail '{name}' has no audit of its own, yet {} may rewrite its rows.",
+                english_list(&described)
+            ),
+            format!(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON {name} FROM {}; so other roles can only append to it.",
+                revokees.join(", ")
+            ),
+        )?;
+    }
+    for foreign_key in trail.foreign_keys(database)? {
+        if !foreign_key.is_enforced(database) {
+            continue;
+        }
+        let parent = foreign_key.referenced_table(database)?.table_name();
+        for (event, action) in [
+            (ReferentialEvent::Delete, foreign_key.on_delete(database)),
+            (ReferentialEvent::Update, foreign_key.on_update(database)),
+        ] {
+            if matches!(
+                action,
+                ReferentialAction::Restrict | ReferentialAction::NoAction
+            ) {
+                continue;
+            }
+            reporter.referential_action(
+                foreign_key,
+                event,
+                format!(
+                    "{event} {action} of a foreign key of audit trail '{name}' rewrites its rows when rows of '{parent}' change."
+                ),
+                format!(
+                    "Declare {event} RESTRICT or NO ACTION, or drop the foreign key so the trail outlives the rows it names."
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl<DB: DatabaseLike> SchemaRule for UnauditedAuthorityTable<DB> {
     type Database = DB;
 
@@ -106,6 +202,13 @@ impl<DB: DatabaseLike> SchemaRule for UnauditedAuthorityTable<DB> {
         for table in database.tables() {
             let identifier = database.table_id(table).unwrap();
             if !subjects.iter().any(|(subject, _)| *subject == identifier) {
+                continue;
+            }
+            if reporter.deployment().is_audit_trail(
+                &schema_of(database, table.stored_table_schema()),
+                &table.stored_table_name(),
+            ) {
+                check_trail(database, table, reporter)?;
                 continue;
             }
             let mut audited = false;
