@@ -16,9 +16,10 @@ use sql_traits::{
 use sqlparser::ast::{
     ArgMode, BinaryOperator, CastKind, Cte, DataType, Distinct, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint,
-    JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem, SetExpr,
-    SetOperator, TableFactor, TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor,
-    VisitorMut, With,
+    JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
+    TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
+    WildcardAdditionalOptions, With,
 };
 
 use crate::rules::null_support::strictness;
@@ -187,6 +188,18 @@ impl<DB: DatabaseLike> ColumnMap<'_, '_, DB> {
             .find(|(read, _)| ptr::eq(*read, column))
             .map(|(_, outer)| outer.clone()))
     }
+}
+
+/// The `FROM` items [`CredentialJudge::checks_refuse_filter`] reads, the
+/// filters it adds for the relations it read as their stored tables or
+/// whose inner join it moved into the `WHERE`, the names of the relations
+/// it left out, and whether a name in its filters may read one of those or
+/// a column a relation read as its stored table widens.
+struct CheckedFrom {
+    from: Vec<TableWithJoins>,
+    conjuncts: Vec<Expr>,
+    dropped: Vec<Ident>,
+    stray: bool,
 }
 
 /// The row a membership test `tested IN (query)` tests: the table its
@@ -1129,45 +1142,49 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     /// The filters are read again as [`Self::without_credential`] writes
     /// them, over the same tables named by their schemas, and assumed true,
     /// so that the checks meet the values the filters leave each column
-    /// rather than every value of its type. A `SELECT` reading a relation
-    /// other than a stored table is not read.
+    /// rather than every value of its type. Where every join is inner, a
+    /// relation other than a stored table is read as [`Self::flattened`]
+    /// writes it, or else left out when the filters read none of its
+    /// columns, both of which only add rows. Otherwise the `SELECT` is not
+    /// read.
     fn checks_refuse_filter(
         &self,
         select: &Select,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<bool, LookupError> {
-        let mut from = Vec::with_capacity(select.from.len());
-        for table in &select.from {
-            let Some(relation) = self.stored_factor(&table.relation, scope)? else {
-                return Ok(false);
-            };
-            let mut joins = Vec::with_capacity(table.joins.len());
-            for join in &table.joins {
-                let Some(relation) = self.stored_factor(&join.relation, scope)? else {
-                    return Ok(false);
-                };
-                let join_operator = match &join.join_operator {
-                    JoinOperator::Join(JoinConstraint::On(condition)) => JoinOperator::Join(
-                        JoinConstraint::On(self.without_credential(condition, select, scope)?),
-                    ),
-                    JoinOperator::Inner(JoinConstraint::On(condition)) => JoinOperator::Inner(
-                        JoinConstraint::On(self.without_credential(condition, select, scope)?),
-                    ),
-                    operator => operator.clone(),
-                };
-                joins.push(Join {
-                    relation,
-                    global: join.global,
-                    join_operator,
-                });
-            }
-            from.push(TableWithJoins { relation, joins });
-        }
-        let selection = match &select.selection {
+        let Some(CheckedFrom {
+            from,
+            conjuncts,
+            dropped,
+            stray,
+        }) = self.checked_from(select, scope)?
+        else {
+            return Ok(false);
+        };
+        let mut selection = match &select.selection {
             Some(selection) => self.without_credential(selection, select, scope)?,
             None => Expr::Value(Value::Boolean(true).into()),
         };
+        for conjunct in conjuncts {
+            selection = Expr::BinaryOp {
+                left: Box::new(selection),
+                op: BinaryOperator::And,
+                right: Box::new(conjunct),
+            };
+        }
         let query = rows_query(Vec::new(), from, Some(selection));
+        if stray
+            && walk(
+                &query,
+                &mut StrayRead {
+                    dropped: &dropped,
+                    depth: 0,
+                },
+            )
+            .is_break()
+        {
+            return Ok(false);
+        }
         let read = query.body.as_select();
         let selection = read.and_then(|read| read.selection.as_ref());
         let assumptions: Vec<Assumption<'_, DB>> = read
@@ -1189,6 +1206,243 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         selection.map_or(Ok(false), |selection| {
             Ok(!types.truth_under(selection, &assumptions)?.outcomes.truth)
         })
+    }
+
+    /// The `FROM` items of a `SELECT` as [`Self::checks_refuse_filter`]
+    /// reads them, the `ON` of each inner join written as
+    /// [`Self::without_credential`] writes it, or `None` when a relation
+    /// cannot be read so.
+    fn checked_from(
+        &self,
+        select: &Select,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<CheckedFrom>, LookupError> {
+        let inner = select
+            .from
+            .iter()
+            .flat_map(|table| &table.joins)
+            .all(|join| {
+                matches!(
+                    join.join_operator,
+                    JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+                )
+            });
+        let mut from = Vec::with_capacity(select.from.len());
+        let mut conjuncts = Vec::new();
+        let mut dropped = Vec::new();
+        let mut left_out = false;
+        let mut flattened = false;
+        for table in &select.from {
+            let mut relation = None;
+            let mut joins = Vec::with_capacity(table.joins.len());
+            let factors = std::iter::once((&table.relation, None))
+                .chain(table.joins.iter().map(|join| (&join.relation, Some(join))));
+            for (factor, join) in factors {
+                let read = match self.stored_factor(factor, None, scope)? {
+                    Some((stored, _)) => Some(stored),
+                    None if inner => self.flattened(factor, scope)?.map(|(read, filter)| {
+                        flattened = true;
+                        conjuncts.extend(filter);
+                        read
+                    }),
+                    None => return Ok(None),
+                };
+                let Some(read) = read else {
+                    let exposed = match factor {
+                        TableFactor::Derived { alias, .. } => {
+                            Some(alias.as_ref().map(|alias| alias.name.clone()))
+                        }
+                        TableFactor::Table { name, alias, .. }
+                        | TableFactor::Function { name, alias, .. } => {
+                            exposed_name(name, alias.as_ref()).map(Some)
+                        }
+                        _ => None,
+                    };
+                    let Some(exposed) = exposed else {
+                        return Ok(None);
+                    };
+                    dropped.extend(exposed);
+                    left_out = true;
+                    continue;
+                };
+                let Some(join) = join else {
+                    relation = Some(read);
+                    continue;
+                };
+                let join_operator = match &join.join_operator {
+                    JoinOperator::Join(JoinConstraint::On(condition)) => JoinOperator::Join(
+                        JoinConstraint::On(self.without_credential(condition, select, scope)?),
+                    ),
+                    JoinOperator::Inner(JoinConstraint::On(condition)) => JoinOperator::Inner(
+                        JoinConstraint::On(self.without_credential(condition, select, scope)?),
+                    ),
+                    operator => operator.clone(),
+                };
+                if relation.is_some() {
+                    joins.push(Join {
+                        relation: read,
+                        global: join.global,
+                        join_operator,
+                    });
+                } else {
+                    relation = Some(read);
+                    if let JoinOperator::Join(JoinConstraint::On(condition))
+                    | JoinOperator::Inner(JoinConstraint::On(condition)) = join_operator
+                    {
+                        conjuncts.push(condition);
+                    }
+                }
+            }
+            if let Some(relation) = relation {
+                from.push(TableWithJoins { relation, joins });
+            }
+        }
+        let factors: usize = from.iter().map(|table| 1 + table.joins.len()).sum();
+        Ok(Some(CheckedFrom {
+            from,
+            conjuncts,
+            dropped,
+            stray: left_out || (flattened && factors > 1),
+        }))
+    }
+
+    /// A derived table, `WITH` item or view `factor` reads, written as the
+    /// stored table its query reads under the name `factor` exposes, with
+    /// the query's `WHERE` moved onto that name as [`Self::implied`] moves
+    /// it, or `None` unless the query is one `SELECT` of columns of one
+    /// stored table, unrenamed, and grouping no rows. Each row the relation
+    /// returns is then a row of the table meeting the `WHERE`.
+    fn flattened(
+        &self,
+        factor: &TableFactor,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<(TableFactor, Option<Expr>)>, LookupError> {
+        match factor {
+            TableFactor::Derived {
+                subquery,
+                alias: Some(alias),
+                ..
+            } if alias.columns.is_empty() => scope.within(subquery, |inner| {
+                self.flattened_query(subquery, &alias.name, inner)
+            }),
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } if alias.as_ref().is_none_or(|alias| alias.columns.is_empty()) => {
+                let exposed = exposed_name(name, alias.as_ref());
+                if let Some((item, body)) = scope.items.and_then(|items| items.read_by(name)) {
+                    let Some(exposed) = exposed.filter(|_| item.alias.columns.is_empty()) else {
+                        return Ok(None);
+                    };
+                    return Scope {
+                        items: Some(&body),
+                        types: scope.types,
+                    }
+                    .within(&item.query, |inner| {
+                        self.flattened_query(&item.query, &exposed, inner)
+                    });
+                }
+                let relation =
+                    self.under_reading_path(|path| stored_relation(self.database, name, path))?;
+                let (Some(exposed), Some(Relation::View(view))) = (exposed, relation) else {
+                    return Ok(None);
+                };
+                if view.is_materialized() || !view.declared_column_names().is_empty() {
+                    return Ok(None);
+                }
+                let definition = view.definition();
+                let types =
+                    ExpressionContext::new(definition, self.database, IdentifierCase::Folded)?;
+                self.reading.borrow_mut().push(Reading {
+                    function: None,
+                    path: None,
+                    passed: Passed::default(),
+                });
+                let flattened = Scope {
+                    items: None,
+                    types: &types,
+                }
+                .within(definition, |inner| {
+                    self.flattened_query(definition, &exposed, inner)
+                });
+                self.reading.borrow_mut().pop();
+                flattened
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::flattened`] of `query`, read where `scope` is in reach, under
+    /// the name `exposed`.
+    fn flattened_query(
+        &self,
+        query: &Query,
+        exposed: &Ident,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<(TableFactor, Option<Expr>)>, LookupError> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return Ok(None);
+        };
+        let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
+            return Ok(None);
+        };
+        let groups = !matches!(
+            &select.group_by,
+            GroupByExpr::Expressions(items, modifiers) if items.is_empty() && modifiers.is_empty()
+        );
+        if !joins.is_empty() || groups || select.having.is_some() {
+            return Ok(None);
+        }
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(options)
+                | SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(_),
+                    options,
+                ) if keeps_columns(options) => {}
+                SelectItem::UnnamedExpr(
+                    column @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+                ) => {
+                    let Some((ColumnDefinition::Base { .. }, binding)) =
+                        scope.types.reference(column)?
+                    else {
+                        return Ok(None);
+                    };
+                    if !binding
+                        .entry()
+                        .is_some_and(|entry| ptr::eq(entry.factor(), relation))
+                    {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some((stored, table)) = self.stored_factor(relation, Some(exposed), scope)? else {
+            return Ok(None);
+        };
+        let columns = ColumnMap {
+            factor: relation,
+            pairs: table
+                .columns(self.database)?
+                .map(|column| {
+                    (
+                        column,
+                        Expr::CompoundIdentifier(vec![
+                            exposed.clone(),
+                            Ident::with_quote('"', column.stored_column_name()),
+                        ]),
+                    )
+                })
+                .collect(),
+        };
+        let filter = match &select.selection {
+            Some(filter) => Some(self.implied(filter, &columns, scope)?),
+            None => None,
+        };
+        Ok(Some((stored, filter)))
     }
 
     /// `filter`, read in `select`, as it reads when every credential is
@@ -1449,15 +1703,13 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         if scope.items.and_then(|items| items.read_by(name)).is_some() {
             return Ok(None);
         }
-        let (table, same_path) = {
-            let reading = self.reading.borrow();
-            let path = reading.last().and_then(|reading| reading.path.as_deref());
+        let (table, same_path) = self.under_reading_path(|path| {
             (
-                stored_table(self.database, name, path)?,
+                stored_table(self.database, name, path),
                 path == member.path.as_deref(),
             )
-        };
-        let (Some(table), true) = (table, same_path) else {
+        });
+        let (Some(table), true) = (table?, same_path) else {
             return Ok(None);
         };
         let stored: Vec<&'a DB::Column> = table.columns(self.database)?.collect();
@@ -1562,14 +1814,24 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         })
     }
 
+    /// What `read` answers of the search path the function being read sets,
+    /// `None` outside a function or for one setting no path.
+    fn under_reading_path<T>(&self, read: impl FnOnce(Option<&[(Cow<'a, str>, bool)]>) -> T) -> T {
+        let reading = self.reading.borrow();
+        read(reading.last().and_then(|reading| reading.path.as_deref()))
+    }
+
     /// `factor` naming the stored table it reads by its schema, so that a
     /// query outside the `WITH` items and the search path in reach reads the
-    /// same table, or `None` when it reads anything else.
+    /// same table, with that table, or `None` when it reads anything else.
+    /// The factor exposes its columns under `exposed` when set, and under
+    /// its own alias otherwise.
     fn stored_factor(
         &self,
         factor: &TableFactor,
+        exposed: Option<&Ident>,
         scope: &Scope<'_, '_, 'a, DB>,
-    ) -> Result<Option<TableFactor>, LookupError> {
+    ) -> Result<Option<(TableFactor, &'a DB::Table)>, LookupError> {
         let TableFactor::Table {
             name,
             alias,
@@ -1589,12 +1851,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         if scope.items.and_then(|items| items.read_by(name)).is_some() {
             return Ok(None);
         }
-        let table = {
-            let reading = self.reading.borrow();
-            let path = reading.last().and_then(|reading| reading.path.as_deref());
-            stored_table(self.database, name, path)?
-        };
-        let Some(table) = table else {
+        let Some(table) =
+            self.under_reading_path(|path| stored_table(self.database, name, path))?
+        else {
             return Ok(None);
         };
         let qualified = ObjectName(
@@ -1609,19 +1868,31 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         {
             return Ok(None);
         }
-        Ok(Some(TableFactor::Table {
-            name: qualified,
-            alias: alias.clone(),
-            args: None,
-            with_hints: with_hints.clone(),
-            version: version.clone(),
-            with_ordinality: *with_ordinality,
-            partitions: partitions.clone(),
-            json_path: json_path.clone(),
-            sample: sample.clone(),
-            index_directives: index_directives.clone(),
-            inheritance: *inheritance,
-        }))
+        let alias = match exposed {
+            Some(exposed) => Some(TableAlias {
+                explicit: true,
+                name: exposed.clone(),
+                columns: Vec::new(),
+                at: None,
+            }),
+            None => alias.clone(),
+        };
+        Ok(Some((
+            TableFactor::Table {
+                name: qualified,
+                alias,
+                args: None,
+                with_hints: with_hints.clone(),
+                version: version.clone(),
+                with_ordinality: *with_ordinality,
+                partitions: partitions.clone(),
+                json_path: json_path.clone(),
+                sample: sample.clone(),
+                index_directives: index_directives.clone(),
+                inheritance: *inheritance,
+            },
+            table,
+        )))
     }
 
     /// `expression` as [`Rewrites`] reads it, moving the columns `columns`
@@ -1749,11 +2020,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                         },
                     );
                 }
-                let relation = {
-                    let reading = self.reading.borrow();
-                    let path = reading.last().and_then(|reading| reading.path.as_deref());
-                    stored_relation(self.database, name, path)?
-                };
+                let relation =
+                    self.under_reading_path(|path| stored_relation(self.database, name, path))?;
                 match relation {
                     Some(Relation::View(view)) => {
                         let definition = view.definition();
@@ -1903,6 +2171,58 @@ impl Visitor for NestedQuery {
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
         ControlFlow::Break(())
+    }
+}
+
+/// Whether a wildcard with `options` returns its columns unrenamed and
+/// unchanged.
+fn keeps_columns(options: &WildcardAdditionalOptions) -> bool {
+    options.opt_rename.is_none() && options.opt_replace.is_none() && options.opt_alias.is_none()
+}
+
+/// The name a `FROM` item reading `name` as `alias` exposes its columns
+/// under, `None` for a name whose last part is not an identifier.
+fn exposed_name(name: &ObjectName, alias: Option<&TableAlias>) -> Option<Ident> {
+    match alias {
+        Some(alias) => Some(alias.name.clone()),
+        None => name.0.last()?.as_ident().cloned(),
+    }
+}
+
+/// Stops at a nested query, an unqualified name, or a name qualified by
+/// one of `dropped`, in the query [`CredentialJudge::checks_refuse_filter`]
+/// writes, where any of them may read a relation that query leaves out or
+/// one whose columns it widens.
+struct StrayRead<'d> {
+    dropped: &'d [Ident],
+    depth: usize,
+}
+
+impl Visitor for StrayRead<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.depth += 1;
+        if self.depth > 1 {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
+        match expression {
+            Expr::Identifier(_) => ControlFlow::Break(()),
+            Expr::CompoundIdentifier(parts)
+                if parts.split_last().is_some_and(|(_, qualifiers)| {
+                    qualifiers
+                        .iter()
+                        .any(|qualifier| self.dropped.iter().any(|name| same_name(qualifier, name)))
+                }) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
     }
 }
 
