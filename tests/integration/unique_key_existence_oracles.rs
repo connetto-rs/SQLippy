@@ -1713,6 +1713,83 @@ fn an_update_moving_the_key_to_any_project_is_reported() {
     assert!(reports_items_key(&edits));
 }
 
+const ENDPOINTS: &str = "CREATE TABLE apps (id INT PRIMARY KEY, organization_id INT NOT NULL,
+       UNIQUE (organization_id, id));
+     CREATE TABLE endpoints (app_id INT PRIMARY KEY, organization_id INT NOT NULL,
+       FOREIGN KEY (organization_id, app_id) REFERENCES apps (organization_id, id));
+     ALTER TABLE endpoints ENABLE ROW LEVEL SECURITY;
+     GRANT SELECT ON apps TO app;
+     GRANT SELECT, INSERT ON endpoints TO app;
+     CREATE POLICY endpoints_read ON endpoints FOR SELECT TO app
+       USING (organization_id = current_setting('app.organization_id')::INT);
+     CREATE POLICY endpoints_write ON endpoints FOR INSERT TO app
+       WITH CHECK (organization_id = current_setting('app.organization_id')::INT
+         AND (organization_id, app_id) IN (SELECT organization_id, id FROM apps));";
+
+/// Whether `endpoints_pkey` is reported on [`ENDPOINTS`] after `edits`,
+/// each replacing the first occurrence of its text.
+fn reports_endpoints_key(edits: &[(&str, &str)]) -> bool {
+    let mut sql = ENDPOINTS.to_owned();
+    for (from, to) in edits {
+        assert!(sql.contains(from), "{from}");
+        sql = sql.replacen(from, to, 1);
+    }
+    objects(&sql).contains(&"endpoints.endpoints_pkey".to_owned())
+}
+
+#[test]
+fn a_key_drawn_with_the_read_column_from_one_parent_row_is_clean() {
+    for edits in [
+        &[][..],
+        // The parent's own read policy changes nothing.
+        &[(
+            "GRANT SELECT ON apps TO app;",
+            "ALTER TABLE apps ENABLE ROW LEVEL SECURITY;
+     GRANT SELECT ON apps TO app;
+     CREATE POLICY apps_read ON apps FOR SELECT TO app
+       USING (organization_id = current_setting('app.organization_id')::INT);",
+        )],
+        &[(
+            "(organization_id, app_id) IN (SELECT organization_id, id FROM apps)",
+            "(app_id, organization_id) IN (SELECT app.id, app.organization_id FROM apps app)",
+        )],
+    ] {
+        assert!(!reports_endpoints_key(edits), "{edits:?}");
+    }
+}
+
+#[test]
+fn a_key_whose_parent_row_does_not_fix_the_read_column_is_reported() {
+    for edits in [
+        &[(
+            ",\n       FOREIGN KEY (organization_id, app_id) REFERENCES apps (organization_id, id));",
+            ");",
+        )][..],
+        &[(
+            "(id INT PRIMARY KEY, organization_id INT NOT NULL,\n       UNIQUE",
+            "(id INT NOT NULL, organization_id INT NOT NULL,\n       UNIQUE",
+        )],
+        &[(
+            "WITH CHECK (organization_id = current_setting('app.organization_id')::INT",
+            "WITH CHECK (organization_id = current_setting('app.other_organization_id')::INT",
+        )],
+        &[(
+            "::INT\n         AND (organization_id, app_id)",
+            "::INT\n         OR (organization_id, app_id)",
+        )],
+        &[(
+            "(organization_id, app_id) IN (SELECT organization_id, id FROM apps)",
+            "app_id IN (SELECT id FROM apps)",
+        )],
+        &[(
+            "(organization_id, app_id) IN (SELECT organization_id, id FROM apps)",
+            "(organization_id, app_id) IN (SELECT id, id FROM apps)",
+        )],
+    ] {
+        assert!(reports_endpoints_key(edits), "{edits:?}");
+    }
+}
+
 /// The deployment declaring `accessor` a principal accessor.
 fn principal(accessor: &str) -> Deployment {
     Deployment::default()
