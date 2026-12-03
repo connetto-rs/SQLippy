@@ -31,9 +31,11 @@ rule_definition!(
     /// superkeys along two paths from one table is the common shape.
     ///
     /// Every table counts as the one a statement updates or deletes from.
-    /// An update rewrites every column of it, and an action on update runs
-    /// only on keys whose referenced columns a round rewrote. The rule
-    /// follows the rounds until they end or repeat. A deferrable key, whose
+    /// An update changes every column of it. An action on update runs only
+    /// on keys whose referenced columns a round changed. `CASCADE` then
+    /// changes the host columns paired with those, while `SET NULL` and
+    /// `SET DEFAULT` change every host column of the key. The rule follows
+    /// the rounds until they end or repeat. A deferrable key, whose
     /// check a transaction may move to commit, is not reported, and neither
     /// is a key of a table whose rows the actions only ever delete, since a
     /// deleted row is never checked. The rule does not run on SQLite, which
@@ -89,8 +91,8 @@ struct Edge<'db, DB: DatabaseLike> {
     foreign_key: &'db DB::ForeignKey,
     host: usize,
     referenced: usize,
-    host_columns: Vec<usize>,
-    referenced_columns: Vec<usize>,
+    /// Each host column paired with the column it references.
+    columns: Vec<(usize, usize)>,
     on_update: ReferentialAction,
     on_delete: ReferentialAction,
 }
@@ -99,8 +101,17 @@ impl<DB: DatabaseLike> Edge<'_, DB> {
     /// Whether the key acts on its rows when `writes` happen to its
     /// referenced table.
     fn acts_on(&self, writes: &Writes) -> bool {
-        (writes.deleted && writes_rows(self.on_delete))
-            || (writes_rows(self.on_update) && writes.updates_any(&self.referenced_columns))
+        (writes.deleted && writes_rows(self.on_delete)) || self.acts_on_update(writes)
+    }
+
+    /// Whether the key acts on its rows when `writes` change some of the
+    /// columns it references.
+    fn acts_on_update(&self, writes: &Writes) -> bool {
+        writes_rows(self.on_update)
+            && self
+                .columns
+                .iter()
+                .any(|&(_, referenced)| writes.updates(referenced))
     }
 }
 
@@ -117,25 +128,21 @@ fn writes_rows(action: ReferentialAction) -> bool {
 struct Writes {
     /// Whether some row was deleted.
     deleted: bool,
-    /// Positions of the columns some row had rewritten, ascending.
+    /// Positions of the columns some row had changed, ascending.
     updated: Vec<usize>,
 }
 
 impl Writes {
-    /// Records rows rewritten in `columns`.
-    fn update(&mut self, columns: &[usize]) {
-        for &column in columns {
-            if let Err(position) = self.updated.binary_search(&column) {
-                self.updated.insert(position, column);
-            }
+    /// Records rows changed in `column`.
+    fn update(&mut self, column: usize) {
+        if let Err(position) = self.updated.binary_search(&column) {
+            self.updated.insert(position, column);
         }
     }
 
-    /// Whether some row had one of `columns` rewritten.
-    fn updates_any(&self, columns: &[usize]) -> bool {
-        columns
-            .iter()
-            .any(|column| self.updated.binary_search(column).is_ok())
+    /// Whether some row had `column` changed.
+    fn updates(&self, column: usize) -> bool {
+        self.updated.binary_search(&column).is_ok()
     }
 }
 
@@ -153,13 +160,21 @@ fn next_round<DB: DatabaseLike>(
                 match key.on_delete {
                     ReferentialAction::Cascade => next[key.host].deleted = true,
                     ReferentialAction::SetNull | ReferentialAction::SetDefault => {
-                        next[key.host].update(&key.host_columns);
+                        for &(host_column, _) in &key.columns {
+                            next[key.host].update(host_column);
+                        }
                     }
                     ReferentialAction::NoAction | ReferentialAction::Restrict => {}
                 }
             }
-            if writes_rows(key.on_update) && writes.updates_any(&key.referenced_columns) {
-                next[key.host].update(&key.host_columns);
+            if key.acts_on_update(writes) {
+                for &(host_column, referenced_column) in &key.columns {
+                    if key.on_update != ReferentialAction::Cascade
+                        || writes.updates(referenced_column)
+                    {
+                        next[key.host].update(host_column);
+                    }
+                }
             }
         }
     }
@@ -254,13 +269,15 @@ impl<DB: DatabaseLike> SchemaRule for ImmediateKeyBetweenCascades<DB> {
                     foreign_key,
                     host,
                     referenced,
-                    host_columns: foreign_key
+                    columns: foreign_key
                         .host_columns(database)?
-                        .filter_map(|column| position(host, column))
-                        .collect(),
-                    referenced_columns: foreign_key
-                        .referenced_columns(database)?
-                        .filter_map(|column| position(referenced, column))
+                        .zip(foreign_key.referenced_columns(database)?)
+                        .filter_map(|(host_column, referenced_column)| {
+                            Some((
+                                position(host, host_column)?,
+                                position(referenced, referenced_column)?,
+                            ))
+                        })
                         .collect(),
                     on_update: foreign_key.on_update(database),
                     on_delete: foreign_key.on_delete(database),
