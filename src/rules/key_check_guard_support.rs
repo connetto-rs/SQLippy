@@ -7,27 +7,63 @@
 //! meets a condition, on every path that keeps the row, holds every checked
 //! row to that condition.
 
-use std::{borrow::Cow, mem};
+use std::{borrow::Cow, mem, ptr};
 
 use sql_traits::{
     errors::LookupError,
+    structs::ColumnPrivilege,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionSecurity, Query, TriggerEvent, TriggerPeriod, UnaryOperator,
+    BinaryOperator, Expr, FunctionSecurity, Query, ReferentialAction, TriggerEvent, TriggerPeriod,
+    UnaryOperator,
 };
 use sqlparser_plpgsql::embedded::{Block, Loop, LoopControl, Node, NodeKind, Target};
 
-use crate::rules::{
-    existence_oracle_support::resolves_alike,
-    expression_site_support::is_null_literal,
-    plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
-    policy_support::sets_only_search_path,
-    trigger_support::{
-        Written, evaluated, fires_for_clients, names_record, new_field, new_field_write,
-        new_fields_as_columns, row, row_trigger, shadows_new, stored,
+use crate::{
+    deployment::Deployment,
+    rules::{
+        existence_oracle_support::resolves_alike,
+        expression_site_support::is_null_literal,
+        key_support::key_pairs,
+        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        policy_support::{acting, client_roles, sets_only_search_path},
+        trigger_support::{
+            Written, evaluated, fires_for_clients, names_record, new_field, new_field_write,
+            new_fields_as_columns, row, row_trigger, shadows_new, stored,
+        },
     },
 };
+
+/// The command whose rows reach a foreign key's check.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyWrite {
+    Insert,
+    /// An `UPDATE` that may change the key columns whose positions are set
+    /// in the mask, and keeps every other key column.
+    Update(u64),
+}
+
+impl KeyWrite {
+    /// The `UPDATE` of a role holding `privilege` on the table of the key
+    /// columns `columns`, whose columns at `rewritten` other keys' actions
+    /// may also change.
+    pub(crate) fn update<C: Copy + PartialEq>(
+        columns: &[C],
+        privilege: &ColumnPrivilege<C>,
+        rewritten: u64,
+    ) -> Self {
+        Self::Update(
+            columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| privilege.on_column(**column))
+                .fold(rewritten, |changing, (position, _)| {
+                    changing | 1 << position
+                }),
+        )
+    }
+}
 
 /// What reaches a foreign key's check through one command.
 pub(crate) enum KeyCheck {
@@ -39,23 +75,23 @@ pub(crate) enum KeyCheck {
 }
 
 /// What the `BEFORE` row triggers of the table holding `foreign_key` let
-/// reach its check through an `UPDATE` when `update` is set and an `INSERT`
-/// otherwise.
+/// reach its check through `write`.
 ///
 /// A trigger counts when it runs a PL/pgSQL function with its caller's rights
 /// setting no parameter but its search path, fires on every write of a key
-/// column, and skips by its `WHEN` only rows the check skips. Every other
-/// trigger firing on the command must return `NEW` or `NULL` with the key
-/// columns unwritten, since a trigger may change the key after another
-/// tested it, and a key column must not be generated, which `NEW` holds no
-/// value for before the row is stored. A condition counts only when it reads
-/// `NEW`'s key columns and no other column, variable or query, and resolves
-/// its names on the function's search path as on the schema's. An `ASSERT`
-/// holds nothing, since a session may turn assertions off.
+/// column the command may change, and skips by its `WHEN` only rows the
+/// check skips. Every other trigger firing on the command must return `NEW`
+/// or `NULL` with the key columns unwritten, since a trigger may change the
+/// key after another tested it, and a key column must not be generated,
+/// which `NEW` holds no value for before the row is stored. A condition
+/// counts only when it reads `NEW`'s key columns and no other column,
+/// variable or query, and resolves its names on the function's search path
+/// as on the schema's. An `ASSERT` holds nothing, since a session may turn
+/// assertions off.
 pub(crate) fn key_check<DB: DatabaseLike>(
     database: &DB,
     foreign_key: &DB::ForeignKey,
-    update: bool,
+    write: KeyWrite,
 ) -> Result<KeyCheck, LookupError> {
     let unguarded = Ok(KeyCheck::Meeting(Vec::new()));
     let mut keys = Vec::new();
@@ -65,7 +101,7 @@ pub(crate) fn key_check<DB: DatabaseLike>(
         }
         keys.push(column.stored_column_name());
     }
-    let guard = Guard { keys, update };
+    let guard = Guard { keys, write };
     let mut readings = Vec::new();
     for trigger in foreign_key.host_table(database).triggers(database)? {
         if !row_trigger(trigger, TriggerPeriod::Before)
@@ -111,11 +147,67 @@ pub(crate) fn key_check<DB: DatabaseLike>(
     Ok(KeyCheck::Meeting(facts))
 }
 
+/// The positions of the host columns of `foreign_key` that a referential
+/// action of another foreign key of its table writes a value into when a
+/// client role updates or deletes the row that key references.
+///
+/// `ON UPDATE CASCADE` writes a column when its referenced column changes,
+/// and `SET DEFAULT` writes every host column of its key. `SET NULL` leaves
+/// the key holding a `NULL`, which PostgreSQL does not check, and the key's
+/// own actions write a row it references.
+pub(crate) fn rewritten_key_columns<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    foreign_key: &DB::ForeignKey,
+) -> Result<u64, LookupError> {
+    let keys: Vec<&DB::Column> = foreign_key.host_columns(database)?.collect();
+    let roles = client_roles(database, deployment);
+    let mut rewritten = 0;
+    for other in foreign_key.host_table(database).foreign_keys(database)? {
+        if ptr::eq(other, foreign_key) {
+            continue;
+        }
+        let cascading = other.on_update(database) == ReferentialAction::Cascade;
+        let defaulting = other.on_update(database) == ReferentialAction::SetDefault;
+        let deleting = other.on_delete(database) == ReferentialAction::SetDefault;
+        if !cascading && !defaulting && !deleting {
+            continue;
+        }
+        let referenced = other.referenced_table(database)?;
+        let pairs = key_pairs(database, other)?;
+        // The positions in `foreign_key` of the host columns of `other`.
+        let shared: Vec<Option<usize>> = pairs
+            .iter()
+            .map(|(column, _)| keys.iter().position(|key| key == column))
+            .collect();
+        for (_, role) in &roles {
+            let held = referenced.privileges(acting(*role), database)?;
+            let mut written = deleting && held.delete;
+            for ((_, target), position) in pairs.iter().zip(&shared) {
+                if !held.update.on_column(*target) {
+                    continue;
+                }
+                written |= defaulting;
+                if cascading && let Some(position) = position {
+                    rewritten |= 1 << position;
+                }
+            }
+            if written {
+                rewritten |= shared
+                    .iter()
+                    .flatten()
+                    .fold(0, |mask, position| mask | 1 << position);
+            }
+        }
+    }
+    Ok(rewritten)
+}
+
 /// The key columns of a foreign key and the command writing them.
 struct Guard<'k> {
     /// The stored names of the referencing columns.
     keys: Vec<Cow<'k, str>>,
-    update: bool,
+    write: KeyWrite,
 }
 
 /// What one trigger function does to the rows reaching the key check.
@@ -131,31 +223,38 @@ struct Reading {
 impl Guard<'_> {
     /// Whether `trigger` fires on the command at all.
     fn fires<T: TriggerLike>(&self, trigger: &T) -> bool {
-        trigger.events().iter().any(|event| match event {
-            TriggerEvent::Insert => !self.update,
-            TriggerEvent::Update(_) => self.update,
-            TriggerEvent::Delete | TriggerEvent::Truncate => false,
+        trigger.events().iter().any(|event| {
+            matches!(
+                (event, self.write),
+                (TriggerEvent::Insert, KeyWrite::Insert)
+                    | (TriggerEvent::Update(_), KeyWrite::Update(_))
+            )
         })
     }
 
     /// Whether `trigger` fires on every row whose key the command writes and
     /// PostgreSQL checks. An `UPDATE` changes a key column only by naming it,
-    /// so a column list must name every key column.
+    /// so a column list must name every key column the command may change.
     fn fires_on_every_checked_row<T: TriggerLike>(&self, trigger: &T) -> bool {
-        trigger.events().iter().any(|event| match event {
-            TriggerEvent::Insert => !self.update,
-            TriggerEvent::Update(columns) => {
-                self.update
-                    && (columns.is_empty()
+        trigger
+            .events()
+            .iter()
+            .any(|event| match (event, self.write) {
+                (TriggerEvent::Insert, KeyWrite::Insert) => true,
+                (TriggerEvent::Update(columns), KeyWrite::Update(changing)) => {
+                    columns.is_empty()
                         || self
                             .keys
                             .iter()
-                            .all(|key| columns.iter().any(|column| stored(column) == *key)))
-            }
-            TriggerEvent::Delete | TriggerEvent::Truncate => false,
-        }) && trigger
-            .condition()
-            .is_none_or(|condition| self.unchecked(condition, false))
+                            .enumerate()
+                            .filter(|(position, _)| changing & 1 << position != 0)
+                            .all(|(_, key)| columns.iter().any(|column| stored(column) == *key))
+                }
+                _ => false,
+            })
+            && trigger
+                .condition()
+                .is_none_or(|condition| self.unchecked(condition, false))
     }
 
     /// Follows `block`, entered on rows meeting the trigger's `condition`.
@@ -198,8 +297,17 @@ impl Guard<'_> {
     /// is set, and to false or `NULL` otherwise, skips the key check, by a
     /// `NULL` key column or, on `UPDATE`, by an unchanged key.
     fn unchecked(&self, condition: &Expr, holds: bool) -> bool {
+        self.checked(condition, holds).is_empty()
+    }
+
+    /// The cases of the rows on which `condition` evaluated to true when
+    /// `holds` is set, and to false or `NULL` otherwise, that may reach the
+    /// key check, each as the positions of the key columns its rows keep
+    /// unchanged. A case known to keep fewer columns than another stands for
+    /// both.
+    fn checked(&self, condition: &Expr, holds: bool) -> Vec<u64> {
         match (condition, holds) {
-            (Expr::Nested(inner), _) => self.unchecked(inner, holds),
+            (Expr::Nested(inner), _) => self.checked(inner, holds),
             (
                 Expr::BinaryOp {
                     left,
@@ -215,7 +323,20 @@ impl Guard<'_> {
                     right,
                 },
                 false,
-            ) => self.unchecked(left, holds) || self.unchecked(right, holds),
+            ) => {
+                let lefts = self.checked(left, holds);
+                if lefts.is_empty() {
+                    return lefts;
+                }
+                let rights = self.checked(right, holds);
+                let mut cases = Vec::new();
+                for left in &lefts {
+                    for right in &rights {
+                        self.add_case(&mut cases, left | right);
+                    }
+                }
+                cases
+            }
             (
                 Expr::BinaryOp {
                     left,
@@ -231,20 +352,54 @@ impl Guard<'_> {
                     right,
                 },
                 false,
-            ) => self.unchecked(left, holds) && self.unchecked(right, holds),
+            ) => {
+                let mut cases = self.checked(left, holds);
+                for case in self.checked(right, holds) {
+                    self.add_case(&mut cases, case);
+                }
+                cases
+            }
             (
                 Expr::UnaryOp {
                     op: UnaryOperator::Not,
                     expr,
                 },
                 true,
-            ) => self.unchecked(expr, false),
+            ) => self.checked(expr, false),
             (Expr::IsNull { expr: field, .. }, true)
-            | (Expr::IsNotNull { expr: field, .. }, false) => self.key_position(field).is_some(),
+            | (Expr::IsNotNull { expr: field, .. }, false)
+                if self.key_position(field).is_some() =>
+            {
+                Vec::new()
+            }
             (Expr::IsNotDistinctFrom(left, right), true)
-            | (Expr::IsDistinctFrom(left, right), false) => self.compares_key_with_old(left, right),
-            _ => false,
+            | (Expr::IsDistinctFrom(left, right), false) => {
+                let mut cases = Vec::new();
+                self.add_case(&mut cases, self.unchanged(left, right));
+                cases
+            }
+            _ => {
+                let mut cases = Vec::new();
+                self.add_case(&mut cases, 0);
+                cases
+            }
         }
+    }
+
+    /// Adds to `cases` the case of rows keeping the key columns at
+    /// `unchanged`, unless an `UPDATE` then keeps the whole key or a case
+    /// keeping fewer columns already stands for it.
+    fn add_case(&self, cases: &mut Vec<u64>, unchanged: u64) {
+        if let KeyWrite::Update(changing) = self.write
+            && changing & !unchanged == 0
+        {
+            return;
+        }
+        if cases.iter().any(|case| case & !unchanged == 0) {
+            return;
+        }
+        cases.retain(|case| unchanged & !case != 0);
+        cases.push(unchanged);
     }
 
     /// The conditions every checked row on which `condition` evaluated to
@@ -340,20 +495,30 @@ impl Guard<'_> {
         self.keys.iter().position(|key| *key == field)
     }
 
-    /// Whether `left` and `right` compare the one key column of `NEW` with
-    /// the same column of `OLD`, which on `UPDATE` tests whether the key
-    /// changed.
-    fn compares_key_with_old(&self, left: &Expr, right: &Expr) -> bool {
-        let [key] = self.keys.as_slice() else {
-            return false;
-        };
-        self.update
-            && [(left, right), (right, left)]
+    /// The positions of the key columns that `left` and `right`, known not
+    /// distinct, keep unchanged on `UPDATE` by comparing a key column of
+    /// `NEW` with the same column of `OLD`, alone or as fields of row values
+    /// compared field by field.
+    fn unchanged(&self, left: &Expr, right: &Expr) -> u64 {
+        if let KeyWrite::Insert = self.write {
+            return 0;
+        }
+        match (left, right) {
+            (Expr::Nested(left), right) | (right, Expr::Nested(left)) => {
+                self.unchanged(left, right)
+            }
+            (Expr::Tuple(lefts), Expr::Tuple(rights)) if lefts.len() == rights.len() => lefts
+                .iter()
+                .zip(rights)
+                .fold(0, |mask, (left, right)| mask | self.unchanged(left, right)),
+            _ => [(left, right), (right, left)]
                 .into_iter()
-                .any(|(new, old)| {
-                    self.key_position(new).is_some()
-                        && old_field(old).is_some_and(|field| field == *key)
+                .filter_map(|(new, old)| {
+                    let position = self.key_position(new)?;
+                    (old_field(old)? == self.keys[position]).then_some(1 << position)
                 })
+                .fold(0, |mask, position| mask | position),
+        }
     }
 }
 
