@@ -1463,7 +1463,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 _ => return Ok(None),
             }
         }
-        let facts = TableFacts::new(self.database);
+        let facts = TableFacts::new(self.database, self.deployment);
         let mut rows = RowEqualities::new(&facts);
         let tested = rows.add(member.table);
         let read = rows.add(table);
