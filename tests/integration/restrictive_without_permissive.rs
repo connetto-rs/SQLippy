@@ -143,3 +143,76 @@ fn a_restrictive_floor_over_every_command_needs_one_permissive_command() {
         ["docs.floor"]
     );
 }
+
+/// Objects of every violation the rule raises on a cap restricting `UPDATE`
+/// for `anon` once `privileges` ran.
+fn cap_findings(privileges: &str) -> Vec<String> {
+    findings(&format!(
+        "{privileges}
+         CREATE POLICY cap ON docs AS RESTRICTIVE FOR UPDATE TO anon USING (false);"
+    ))
+}
+
+#[test]
+fn a_cap_on_a_command_revoked_from_its_role_is_not_reported() {
+    for revoke in [
+        "REVOKE ALL ON docs FROM anon;",
+        "REVOKE UPDATE ON docs FROM anon;",
+        "REVOKE ALL ON docs FROM anon; GRANT SELECT ON docs TO anon;",
+    ] {
+        assert_eq!(cap_findings(revoke), Vec::<String>::new(), "{revoke}");
+    }
+    assert_eq!(
+        findings(
+            "REVOKE ALL ON docs FROM anon;
+             CREATE POLICY floor ON docs AS RESTRICTIVE TO anon USING (false);"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_cap_is_reported_once_its_role_may_run_the_command() {
+    for privileges in [
+        "",
+        "REVOKE ALL ON docs FROM anon; GRANT UPDATE ON docs TO anon;",
+        "REVOKE ALL ON docs FROM anon; GRANT UPDATE (owner) ON docs TO anon;",
+        "REVOKE ALL ON docs FROM anon; GRANT UPDATE ON docs TO PUBLIC;",
+        "REVOKE DELETE ON docs FROM anon;",
+        "REVOKE UPDATE (owner) ON docs FROM anon;",
+        "REVOKE ALL ON docs FROM PUBLIC;",
+    ] {
+        assert_eq!(cap_findings(privileges), ["docs.cap"], "{privileges}");
+    }
+    assert_eq!(
+        findings(
+            "REVOKE UPDATE, DELETE ON docs FROM anon;
+             CREATE POLICY floor ON docs AS RESTRICTIVE TO anon USING (false);"
+        ),
+        ["docs.floor"]
+    );
+}
+
+#[test]
+fn a_member_of_the_capped_role_may_run_the_command_itself() {
+    let member = "CREATE ROLE member; GRANT anon TO member;";
+    assert_eq!(
+        cap_findings(&format!("{member} REVOKE ALL ON docs FROM anon;")),
+        ["docs.cap"]
+    );
+    assert_eq!(
+        cap_findings(&format!("{member} REVOKE ALL ON docs FROM anon, member;")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_cap_on_the_creating_role_is_reported() {
+    assert_eq!(
+        findings(
+            "REVOKE ALL ON docs FROM PUBLIC, anon, authenticated;
+             CREATE POLICY cap ON docs AS RESTRICTIVE FOR UPDATE TO CURRENT_USER USING (false);"
+        ),
+        ["docs.cap"]
+    );
+}
