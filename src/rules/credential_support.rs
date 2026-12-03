@@ -913,27 +913,28 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             return Ok(false);
         }
         let query = rows_query(Vec::new(), from, Some(selection));
-        let SetExpr::Select(read) = query.body.as_ref() else {
-            return Ok(false);
-        };
-        let Some(selection) = &read.selection else {
-            return Ok(false);
-        };
-        let joined = read.from.iter().flat_map(|table| &table.joins);
-        let assumptions: Vec<Assumption<'_, DB>> = joined
+        let read = query.body.as_select();
+        let selection = read.and_then(|read| read.selection.as_ref());
+        let assumptions: Vec<Assumption<'_, DB>> = read
+            .into_iter()
+            .flat_map(|read| &read.from)
+            .flat_map(|table| &table.joins)
             .filter_map(|join| match &join.join_operator {
                 JoinOperator::Join(JoinConstraint::On(condition))
                 | JoinOperator::Inner(JoinConstraint::On(condition)) => Some(condition),
                 _ => None,
             })
-            .chain([selection])
+            .chain(selection)
             .map(|expression| Assumption::Expression {
                 expression,
                 outcomes: Outcomes::TRUE,
             })
             .collect();
         let types = ExpressionContext::new(&query, self.database, IdentifierCase::Folded)?;
-        Ok(!types.truth_under(selection, &assumptions)?.outcomes.truth)
+        Ok(selection
+            .map(|selection| types.truth_under(selection, &assumptions))
+            .transpose()?
+            .is_some_and(|truth| !truth.outcomes.truth))
     }
 
     /// `filter` as it reads when every credential is `NULL`. Each operand of
@@ -977,7 +978,17 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<TableFactor>, LookupError> {
         let TableFactor::Table {
-            name, args: None, ..
+            name,
+            alias,
+            args: None,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
         } = factor
         else {
             return Ok(None);
@@ -1005,11 +1016,19 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         {
             return Ok(None);
         }
-        let mut factor = factor.clone();
-        if let TableFactor::Table { name, .. } = &mut factor {
-            *name = qualified;
-        }
-        Ok(Some(factor))
+        Ok(Some(TableFactor::Table {
+            name: qualified,
+            alias: alias.clone(),
+            args: None,
+            with_hints: with_hints.clone(),
+            version: version.clone(),
+            with_ordinality: *with_ordinality,
+            partitions: partitions.clone(),
+            json_path: json_path.clone(),
+            sample: sample.clone(),
+            index_directives: index_directives.clone(),
+            inheritance: *inheritance,
+        }))
     }
 
     /// `expression` with each part outside nested queries that is `NULL`

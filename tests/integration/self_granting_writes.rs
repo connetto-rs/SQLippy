@@ -378,7 +378,7 @@ fn granted(check: &str, scope: &str) -> String {
     )
 }
 
-const ADMIN_SCOPES: [&str; 7] = [
+const ADMIN_SCOPES: [&str; 8] = [
     "SELECT administered()",
     "SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone')",
     "SELECT g.team_id FROM grants AS g
@@ -389,6 +389,8 @@ const ADMIN_SCOPES: [&str; 7] = [
        AND g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
     "SELECT i.team_id FROM invitations i JOIN grants g ON g.team_id = i.team_id
        WHERE g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+    "SELECT i.team_id FROM invitations i INNER JOIN grants g ON g.team_id = i.team_id
+       AND g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
     "SELECT team_id FROM grants WHERE role = 'admin'
        AND (grantee IN (SELECT invitee FROM invitations WHERE invitee = CRED) OR audience = 'everyone')",
 ];
@@ -446,6 +448,17 @@ fn a_credential_free_arm_the_checks_admit_is_reported() {
             "{scope}"
         );
     }
+    let shadowed = "CREATE SCHEMA private;
+        CREATE TABLE private.grants (team_id INT, grantee TEXT, audience TEXT NOT NULL, role TEXT NOT NULL);
+        ALTER TABLE private.grants ADD CHECK (audience <> 'everyone' OR role <> 'admin');
+        SET search_path = private, public;
+        CREATE FUNCTION public_administered() RETURNS SETOF INT LANGUAGE sql STABLE
+          SET search_path = public AS $$
+          SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone') $$;";
+    assert_eq!(
+        reported(&granted(shadowed, "SELECT public_administered()")),
+        ["Warn members.w"]
+    );
 }
 
 fn scoped_by_caller(caller: &str) -> String {
