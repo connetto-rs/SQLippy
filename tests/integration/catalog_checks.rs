@@ -347,20 +347,27 @@ const ARCHIVE_VETO: &str = "CREATE POLICY kids_write ON kids USING (true);
 
 #[test]
 fn an_update_cascade_into_columns_only_restrictive_policies_read_is_not_reported() {
-    for policies in [
-        ARCHIVE_VETO,
-        "CREATE POLICY kids_update ON kids FOR UPDATE USING (true);
-         CREATE POLICY kids_archived ON kids AS RESTRICTIVE FOR UPDATE USING (NOT archived);
-         CREATE POLICY kids_read ON kids FOR SELECT USING (org = current_user);",
+    for (grant, policies) in [
+        (ARCHIVE_GRANT, ARCHIVE_VETO),
+        (
+            ARCHIVE_GRANT,
+            "CREATE POLICY kids_update ON kids FOR UPDATE USING (true);
+             CREATE POLICY kids_archived ON kids AS RESTRICTIVE FOR UPDATE USING (NOT archived);
+             CREATE POLICY kids_read ON kids FOR SELECT USING (org = current_user);",
+        ),
+        (
+            "GRANT UPDATE (archived_at) ON parents TO authenticated, anon;",
+            ARCHIVE_VETO,
+        ),
     ] {
         assert_eq!(
             findings(
                 CascadeIntoRowLevelSecurityTable::default(),
                 supabase(),
-                &archive_copy(ARCHIVE_GRANT, "ON UPDATE CASCADE", policies),
+                &archive_copy(grant, "ON UPDATE CASCADE", policies),
             ),
             [],
-            "{policies}"
+            "{grant} {policies}"
         );
     }
 }
