@@ -14,14 +14,10 @@ use sql_traits::{
     utils::identifier_resolution::identifiers_match,
     utils::walk::walk,
 };
-use sqlparser::{
-    ast::{
-        BinaryOperator, Cte, Expr, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator,
-        ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-        TableAlias, TableFactor, TableWithJoins, Visit, Visitor, With,
-    },
-    dialect::PostgreSqlDialect,
-    parser::Parser,
+use sqlparser::ast::{
+    BinaryOperator, Cte, Expr, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    TableAlias, TableFactor, TableWithJoins, Visit, Visitor, With,
 };
 
 use crate::rules::{
@@ -227,6 +223,9 @@ pub(crate) struct RecursiveItem<'q> {
     pub(crate) seed: &'q SetExpr,
     /// The recursive term.
     pub(crate) term: &'q Select,
+    /// The recursive term as written, [`Self::term`] maybe within
+    /// parenthesized queries.
+    pub(crate) written: &'q SetExpr,
     /// The name the recursive term reads the working table by.
     pub(crate) working: &'q Ident,
     /// The item's output column names by position, `None` where the
@@ -274,53 +273,52 @@ impl<'q> RecursiveItem<'q> {
             keeps_duplicates,
             seed: left,
             term,
+            written: right,
             working,
             columns: item_columns(item),
         })
     }
 
-    /// A query returning a row exactly when the recursive term returns one
-    /// while the item holds the rows of its non-recursive term alone, so that
+    /// A query returning a row whenever the recursive term returns one while
+    /// the item holds the rows of its non-recursive term alone, so that
     /// PostgreSQL stops after that term when it returns none. The query reads
     /// the term's other relations under `with`, the clause holding `item`
     /// with `item` reduced to its non-recursive term, and keeps the term's
-    /// conditions, each equality of a working table column with an
-    /// expression over the other relations written as a membership test of
-    /// the expressions in the item. `None` unless neither the item nor the
-    /// term writes a `WITH` of its own, and the term is a `SELECT` with no
-    /// `GROUP BY` and no `HAVING`, joins its relations by inner joins with
-    /// `ON`, reads the working table under no column aliases, and reads it
-    /// only in such equalities.
+    /// conditions. The equalities of a working table column with an
+    /// expression over the other relations become one membership test of
+    /// their expressions in the item's columns when they equate each column
+    /// once, and one test per equality otherwise. `None` unless neither the
+    /// item nor the term writes a `WITH` of its own, and the term is a
+    /// `SELECT` with no `GROUP BY` and no `HAVING`, joins its relations by
+    /// inner joins with `ON`, reads the working table under no column
+    /// aliases, and reads it in one such equality at least and in no other
+    /// condition.
     pub(crate) fn first_round(&self, item: &Cte, with: &With) -> Option<Query> {
         let [from] = self.term.from.as_slice() else {
             return None;
         };
-        let SetExpr::SetOperation { right, .. } = item.query.body.as_ref() else {
-            return None;
-        };
-        let reads_item = |factor: &TableFactor| {
-            matches!(factor, TableFactor::Table { name, .. } if matches!(
-                name.0.as_slice(),
-                [ObjectNamePart::Identifier(written)] if same_name(written, &item.alias.name)
-            ))
-        };
-        let factors =
-            || iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation));
+        let (working, others): (Vec<&TableFactor>, Vec<&TableFactor>) = iter::once(&from.relation)
+            .chain(from.joins.iter().map(|join| &join.relation))
+            .partition(|factor| {
+                matches!(factor, TableFactor::Table { name, .. } if matches!(
+                    name.0.as_slice(),
+                    [ObjectNamePart::Identifier(written)]
+                        if same_name(written, &item.alias.name)
+                ))
+            });
         if item.query.with.is_some()
-            || writes_with(right)
+            || writes_with(self.written)
             || self.term.having.is_some()
             || !matches!(
                 &self.term.group_by,
                 GroupByExpr::Expressions(grouped, modifiers)
                     if grouped.is_empty() && modifiers.is_empty()
             )
-            || factors().any(|factor| {
-                reads_item(factor)
-                    && matches!(
-                        factor,
-                        TableFactor::Table { alias: Some(alias), .. } if !alias.columns.is_empty()
-                    )
-            })
+            || !matches!(
+                working.as_slice(),
+                [TableFactor::Table { alias, .. }]
+                    if alias.as_ref().is_none_or(|alias| alias.columns.is_empty())
+            )
             || !from.joins.iter().all(|join| {
                 matches!(
                     join.join_operator,
@@ -331,16 +329,15 @@ impl<'q> RecursiveItem<'q> {
         {
             return None;
         }
-        let others: Vec<TableWithJoins> = factors()
-            .filter(|factor| !reads_item(factor))
+        let others: Vec<TableWithJoins> = others
+            .into_iter()
             .map(|factor| TableWithJoins {
                 relation: factor.clone(),
                 joins: Vec::new(),
             })
             .collect();
         let mut kept = Vec::new();
-        let mut tested = Vec::new();
-        let mut columns = Vec::new();
+        let mut equalities = Vec::new();
         for condition in self.conditions() {
             if !self.reads_working(condition) {
                 kept.push(condition.clone());
@@ -351,37 +348,36 @@ impl<'q> RecursiveItem<'q> {
                 return None;
             }
             for (left, right) in pairs {
-                let (column, other) =
-                    [(left, right), (right, left)]
-                        .into_iter()
-                        .find_map(|(working, other)| {
-                            let column = self.working_column(working)?;
-                            (self.position(column).is_some() && !self.reads_working(other))
-                                .then_some((column, other))
-                        })?;
-                tested.push(other.clone());
-                columns.push(column.to_string());
+                equalities.push([(left, right), (right, left)].into_iter().find_map(
+                    |(working, other)| {
+                        let column = self.working_column(working)?;
+                        let position = self.position(column)?;
+                        (!self.reads_working(other)).then_some((position, column, other))
+                    },
+                )?);
             }
         }
-        let tested = match tested.len() {
-            0 => return None,
-            1 => tested.remove(0),
-            _ => Expr::Tuple(tested),
+        if equalities.is_empty() {
+            return None;
+        }
+        equalities.sort_by_key(|(position, ..)| *position);
+        let groups = if equalities
+            .iter()
+            .map(|(position, ..)| *position)
+            .eq(0..self.columns.len())
+        {
+            vec![equalities]
+        } else {
+            equalities
+                .into_iter()
+                .map(|equality| vec![equality])
+                .collect()
         };
-        let read = Parser::new(&PostgreSqlDialect {})
-            .try_with_sql(&format!(
-                "SELECT {} FROM {}",
-                columns.join(", "),
-                item.alias.name
-            ))
-            .and_then(|mut parser| parser.parse_query())
-            .ok()?;
-        kept.push(Expr::In {
-            expr: Box::new(tested),
-            target: InTarget::Subquery(read),
-            negated: false,
-            global: false,
-        });
+        kept.extend(
+            groups
+                .into_iter()
+                .map(|group| membership_test(group, working[0])),
+        );
         let selection = kept.into_iter().reduce(|left, right| Expr::BinaryOp {
             left: Box::new(left),
             op: BinaryOperator::And,
@@ -822,6 +818,39 @@ fn single_select(body: &SetExpr) -> Option<&Select> {
         SetExpr::Select(select) => Some(select),
         SetExpr::Query(query) => single_select(&query.body),
         _ => None,
+    }
+}
+
+/// The test that the expressions of `group`, each paired with a column of
+/// the item `working` reads, match those columns of one row of the item.
+fn membership_test(group: Vec<(usize, &Ident, &Expr)>, working: &TableFactor) -> Expr {
+    let (columns, mut tested): (Vec<SelectItem>, Vec<Expr>) = group
+        .into_iter()
+        .map(|(_, column, other)| {
+            (
+                SelectItem::UnnamedExpr(Expr::Identifier(column.clone())),
+                other.clone(),
+            )
+        })
+        .unzip();
+    let tested = if tested.len() == 1 {
+        tested.remove(0)
+    } else {
+        Expr::Tuple(tested)
+    };
+    let read = rows_query(
+        columns,
+        vec![TableWithJoins {
+            relation: working.clone(),
+            joins: Vec::new(),
+        }],
+        None,
+    );
+    Expr::In {
+        expr: Box::new(tested),
+        target: InTarget::Subquery(Box::new(read)),
+        negated: false,
+        global: false,
     }
 }
 

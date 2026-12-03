@@ -307,9 +307,12 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
         if let Some(written) = self.written.borrow().get(&ptr::from_ref(foreign_key)) {
             return Ok(*written);
         }
-        let database = self.database;
-        let written = Parent::new(database, foreign_key.host_table(database), foreign_key)?
-            .written_after_insert()?;
+        let parent = Parent::new(
+            self.database,
+            foreign_key.host_table(self.database),
+            foreign_key,
+        )?;
+        let written = parent.written_after_insert()?;
         self.written
             .borrow_mut()
             .insert(ptr::from_ref(foreign_key), written);

@@ -1012,6 +1012,67 @@ const RECURSIVE_ARM: &str =
 const LINKS_TRIGGER: &str = "CREATE TRIGGER links_grantee AFTER INSERT ON links
       FOR EACH ROW EXECUTE FUNCTION insert_grantee();";
 
+/// `NAMESPACED_GRANTEE_KINDS` with squads keyed by namespace and id, whose
+/// parents `caller_grantees` reaches from each squad it holds, joined on
+/// `joined`.
+fn namespaced_squads(joined: &str) -> String {
+    let mut sql = format!("{READ_BY_SUBLINK}{NAMESPACED_GRANTEE_KINDS}");
+    for (written, replacement) in [
+        (
+            "ENUM ('user', 'everyone');",
+            "ENUM ('user', 'everyone', 'squad');",
+        ),
+        (
+            "CREATE TABLE grants (team_id INT NOT NULL, grantee_namespace_id",
+            "CREATE TABLE squads (namespace_id INT, id INT,
+      kind grantee_kind GENERATED ALWAYS AS ('squad') STORED NOT NULL,
+      parent_namespace_id INT, parent_id INT, PRIMARY KEY (namespace_id, id),
+      FOREIGN KEY (namespace_id, id, kind) REFERENCES grantees (namespace_id, id, kind));
+    CREATE TABLE grants (team_id INT NOT NULL, grantee_namespace_id",
+        ),
+        (
+            "SELECT grantee.namespace_id, grantee.id FROM grantees grantee",
+            "WITH RECURSIVE reached (namespace_id, id) AS (
+      SELECT grantee.namespace_id, grantee.id FROM grantees grantee",
+        ),
+        (
+            "kind = 'user' AND member = CRED $$;",
+            &format!(
+                "kind = 'user' AND member = CRED
+      UNION SELECT squad.parent_namespace_id, squad.parent_id FROM squads squad
+        JOIN reached ON {joined} WHERE squad.parent_id IS NOT NULL
+      ) SELECT reached.namespace_id, reached.id FROM reached $$;"
+            ),
+        ),
+    ] {
+        assert_eq!(sql.matches(written).count(), 1, "{written}");
+        sql = sql.replace(written, replacement);
+    }
+    sql
+}
+
+#[test]
+fn a_grant_reached_through_a_recursive_set_walking_a_composite_key_passes() {
+    for joined in [
+        "squad.namespace_id = reached.namespace_id AND squad.id = reached.id",
+        "squad.id = reached.id AND reached.namespace_id = squad.namespace_id",
+    ] {
+        assert_eq!(
+            reported(&namespaced_squads(joined)),
+            Vec::<String>::new(),
+            "{joined}"
+        );
+    }
+}
+
+#[test]
+fn a_recursive_arm_walking_part_of_a_composite_key_is_reported() {
+    assert_eq!(
+        reported(&namespaced_squads("squad.id = reached.id")),
+        ["Warn members.w"]
+    );
+}
+
 #[test]
 fn a_grant_reached_through_a_recursive_set_of_tied_subtypes_passes() {
     for edits in [
@@ -1035,6 +1096,37 @@ fn a_grant_reached_through_a_recursive_set_of_tied_subtypes_passes() {
         )],
         &[("ON CONFLICT (id, kind) DO NOTHING", "")],
         &[("AFTER INSERT ON links", "AFTER INSERT OR UPDATE ON links")],
+        &[(
+            "SELECT reached.id FROM reached $$",
+            "SELECT r.id FROM reached r $$",
+        )],
+        &[(
+            "SELECT reached.id FROM reached $$",
+            "SELECT r.x FROM reached AS r (x) $$",
+        )],
+        &[(
+            RECURSIVE_ARM,
+            "SELECT squad.parent FROM squads squad
+               JOIN reached ON squad.id = reached.id AND squad.parent = reached.id",
+        )],
+        &[(
+            "BEGIN
+      INSERT",
+            "BEGIN
+      UPDATE grantees SET member = member WHERE false;
+      INSERT",
+        )],
+        &[(
+            LINKS_TRIGGER,
+            "CREATE TRIGGER links_grantee AFTER INSERT ON links
+      FOR EACH ROW EXECUTE FUNCTION insert_grantee();
+    CREATE FUNCTION keep_grantee() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER grantees_kept BEFORE UPDATE ON grantees
+      FOR EACH ROW EXECUTE FUNCTION keep_grantee();",
+        )],
     ] {
         assert_eq!(
             reported(&subtyped_grantees(edits)),
@@ -1084,6 +1176,18 @@ fn a_subtype_whose_supertype_row_no_trigger_writes_at_the_insert_is_reported() {
       FOR EACH ROW EXECUTE FUNCTION insert_grantee();
      ALTER TABLE links DISABLE TRIGGER links_grantee;",
         )],
+        &[(
+            LINKS_TRIGGER,
+            "CREATE TRIGGER links_grantee AFTER INSERT ON links
+      FOR EACH ROW EXECUTE FUNCTION insert_grantee();
+    CREATE FUNCTION skip_links() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.kind = 'link' THEN RETURN NULL; END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER grantees_skip BEFORE INSERT ON grantees
+      FOR EACH ROW EXECUTE FUNCTION skip_links();",
+        )],
     ] {
         assert_eq!(
             reported(&subtyped_grantees(edits)),
@@ -1102,6 +1206,8 @@ fn a_recursive_arm_adding_rows_without_a_credential_is_reported() {
         "SELECT (SELECT min(g.id) FROM grantees g WHERE g.kind = 'user')
            FROM squads squad JOIN reached ON squad.id = reached.id HAVING true",
         "SELECT squad.parent FROM reached AS w (x) JOIN squads squad ON squad.id = id",
+        "SELECT squad.parent FROM squads squad JOIN reached ON squad.parent IS NOT NULL",
+        "SELECT squad.id FROM squads squad JOIN reached ON squad.parent = reached.id + 0",
     ] {
         assert_eq!(
             reported(&subtyped_grantees(&[(
@@ -1113,6 +1219,17 @@ fn a_recursive_arm_adding_rows_without_a_credential_is_reported() {
             "{arm}"
         );
     }
+}
+
+#[test]
+fn a_set_returning_other_values_than_its_recursive_item_holds_is_reported() {
+    assert_eq!(
+        reported(&subtyped_grantees(&[(
+            "SELECT reached.id FROM reached $$",
+            "SELECT -reached.id FROM reached $$",
+        )])),
+        ["Warn members.w"]
+    );
 }
 
 const OWN_SQUADS: &str = "WITH RECURSIVE mine AS (
@@ -1181,6 +1298,21 @@ fn a_grantee_read_from_a_table_an_inheritor_generates_another_kind_for_is_report
       FOR EACH ROW EXECUTE FUNCTION insert_grantee();
     CREATE TABLE user_links (
       kind grantee_kind GENERATED ALWAYS AS ('user') STORED NOT NULL) INHERITS (links);",
+            ),
+        ])),
+        ["Warn members.w"]
+    );
+}
+
+#[test]
+fn a_grantee_read_from_a_table_whose_generated_kind_reads_a_column_is_reported() {
+    assert_eq!(
+        reported(&subtyped_grantees(&[
+            DIRECT_LINK,
+            (
+                "kind grantee_kind GENERATED ALWAYS AS ('link') STORED NOT NULL",
+                "kind grantee_kind GENERATED ALWAYS AS (CASE WHEN id > 1000
+        THEN 'user'::grantee_kind ELSE 'link'::grantee_kind END) STORED NOT NULL",
             ),
         ])),
         ["Warn members.w"]

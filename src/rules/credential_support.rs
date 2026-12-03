@@ -1695,11 +1695,14 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         }
         let arguments = match relation {
             TableFactor::Table {
-                name, args: None, ..
+                name,
+                alias,
+                args: None,
+                ..
             } => {
                 return match scope.items.and_then(|items| items.read_by(name)) {
                     Some((item, body)) => {
-                        self.item_arm(select, relation, item, &body, member, scope)
+                        self.item_arm(select, alias.as_ref(), item, &body, member, scope)
                     }
                     None => self.table_arm(select, relation, name, member, scope),
                 };
@@ -1742,7 +1745,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     }
 
     /// [`Self::select_arm`] of a `SELECT` returning every column of the
-    /// `WITH` item `item`, in order, from its one `FROM` item `relation`.
+    /// `WITH` item `item`, in order, from its one `FROM` item, which reads
+    /// the item under `alias`.
     /// The item's body sees the items of `body`. Its rows meet what
     /// [`Self::member_arms`] tells of the item's query, and those of a
     /// recursive item what it tells of the non-recursive term, when
@@ -1752,14 +1756,14 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     fn item_arm(
         &self,
         select: &Select,
-        relation: &TableFactor,
+        alias: Option<&TableAlias>,
         item: &Cte,
         body: &Items<'_>,
         member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         let query = ptr::from_ref(item.query.as_ref());
-        if !returns_columns(select, relation, item)
+        if !returns_columns(select, alias, item)
             || self
                 .describing
                 .borrow()
@@ -2438,41 +2442,42 @@ fn single_select(query: &Query) -> Option<&Select> {
 }
 
 /// Whether `select` returns every column of the `WITH` item `item`, in
-/// order, from its `FROM` item `relation`, through a wildcard or a reference
-/// to each column.
-fn returns_columns(select: &Select, relation: &TableFactor, item: &Cte) -> bool {
-    let TableFactor::Table { name, alias, .. } = relation else {
-        return false;
-    };
-    let exposed = match alias {
-        Some(alias) if alias.columns.is_empty() => &alias.name,
-        Some(_) => return false,
-        None => match name.0.last().and_then(ObjectNamePart::as_ident) {
-            Some(exposed) => exposed,
-            None => return false,
-        },
-    };
-    let columns = item_columns(item);
+/// order, from its `FROM` item reading the item under `alias`, through a
+/// wildcard or a reference to each column by the name the alias gives it.
+fn returns_columns(select: &Select, alias: Option<&TableAlias>, item: &Cte) -> bool {
+    let exposed = alias.map_or(&item.alias.name, |alias| &alias.name);
+    let mut columns = item_columns(item);
+    for (column, renamed) in columns
+        .iter_mut()
+        .zip(alias.into_iter().flat_map(|alias| &alias.columns))
+    {
+        *column = Some(&renamed.name);
+    }
     match select.projection.as_slice() {
         [SelectItem::Wildcard(_)] => true,
         projection => {
             projection.len() == columns.len()
-                && projection.iter().zip(&columns).all(|(output, column)| {
-                    let (Some(expression), Some(column)) = (output_expression(output), column)
-                    else {
-                        return false;
-                    };
-                    match unnested(expression) {
-                        Expr::Identifier(read) => same_name(read, column),
-                        Expr::CompoundIdentifier(parts) => matches!(
-                            parts.as_slice(),
-                            [table, read] if same_name(table, exposed) && same_name(read, column)
-                        ),
-                        _ => false,
-                    }
-                })
+                && projection
+                    .iter()
+                    .zip(&columns)
+                    .all(|(output, column)| reads_column(output, *column, exposed))
         }
     }
+}
+
+/// Whether `output` returns the column named `column` of the `FROM` item
+/// exposed as `exposed`, unqualified or qualified by that name.
+fn reads_column(output: &SelectItem, column: Option<&Ident>, exposed: &Ident) -> bool {
+    column
+        .zip(output_expression(output))
+        .is_some_and(|(column, expression)| match unnested(expression) {
+            Expr::Identifier(read) => same_name(read, column),
+            Expr::CompoundIdentifier(parts) => matches!(
+                parts.as_slice(),
+                [table, read] if same_name(table, exposed) && same_name(read, column)
+            ),
+            _ => false,
+        })
 }
 
 /// Whether `expression` reads no column.
