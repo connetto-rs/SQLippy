@@ -342,6 +342,9 @@ fn a_set_reading_a_relation_that_requires_a_credential_passes() {
            ON i.invitee = me.id",
         "SELECT i.team_id FROM invitations i
          JOIN (SELECT CRED AS id EXCEPT SELECT 'dan') me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT invitee AS id FROM invitations INTERSECT SELECT CRED) me
+           ON i.invitee = me.id",
     ] {
         assert_eq!(reported(&scoped_by(scope)), Vec::<String>::new(), "{scope}");
     }
@@ -386,6 +389,8 @@ fn a_set_reading_a_relation_that_returns_rows_without_a_credential_is_reported()
         "SELECT i.team_id FROM invitations i
          JOIN (SELECT 'bob' AS id EXCEPT SELECT CRED) me ON i.invitee = me.id",
         "SELECT i.team_id FROM invitations i JOIN invitee_names me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT (SELECT min(invitee) FROM invitations) AS id) me ON i.invitee = me.id",
     ] {
         assert_eq!(reported(&scoped_by(scope)), ["Warn members.w"], "{scope}");
     }
