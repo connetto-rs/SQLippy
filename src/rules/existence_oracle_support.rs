@@ -435,6 +435,10 @@ enum ItemRows {
 struct HelperArms<'db, DB: DatabaseLike> {
     /// For each key column, the position of the item naming it.
     positions: Vec<Option<usize>>,
+    /// Each column of the written row an item names, by stored name, with
+    /// the position of that item. A key column counts under casts, any other
+    /// column only bare.
+    drawn: Vec<(String, usize)>,
     arms: Vec<Arm<'db, DB>>,
     /// For each arm, the columns of the matched row each row it reads holds
     /// the values of, read on first use.
@@ -442,11 +446,38 @@ struct HelperArms<'db, DB: DatabaseLike> {
 }
 
 impl<'db, DB: DatabaseLike> HelperArms<'db, DB> {
-    /// The arms of a helper drawing each key column from the output at its
-    /// position in `positions`.
-    fn new(positions: Vec<Option<usize>>, arms: Vec<Arm<'db, DB>>) -> Self {
+    /// The arms of a helper whose outputs `items`, written of the written
+    /// row, take by position, drawing each of `key_columns` from the item
+    /// naming it. An item counts when every arm yields an output there.
+    fn new(key_columns: &[Cow<'_, str>], items: &[Expr], arms: Vec<Arm<'db, DB>>) -> Self {
+        let yielded = |position: usize| arms.iter().all(|arm| position < arm.outputs.len());
+        let positions = key_columns
+            .iter()
+            .map(|column| {
+                items
+                    .iter()
+                    .position(|item| names_cast_column(item, column))
+                    .filter(|position| yielded(*position))
+            })
+            .collect();
+        let drawn = items
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| yielded(*position))
+            .filter_map(|(position, item)| {
+                let name = match key_columns
+                    .iter()
+                    .find(|column| names_cast_column(item, column))
+                {
+                    Some(column) => column.to_string(),
+                    None => stored_name(item)?.into_owned(),
+                };
+                Some((name, position))
+            })
+            .collect();
         Self {
             positions,
+            drawn,
             arms,
             pinned: OnceCell::new(),
         }
@@ -457,6 +488,15 @@ impl<'db, DB: DatabaseLike> HelperArms<'db, DB> {
         self.positions
             .iter()
             .map(|position| position.and_then(|position| arm.outputs.get(position)))
+            .collect()
+    }
+
+    /// The origin in `arm` of each column of the written row it draws, by
+    /// the column's stored name.
+    fn drawn<'s>(&'s self, arm: &'s Arm<'db, DB>) -> Vec<(&'s str, &'s Origin)> {
+        self.drawn
+            .iter()
+            .filter_map(|(column, output)| Some((column.as_str(), arm.outputs.get(*output)?)))
             .collect()
     }
 }
@@ -1329,9 +1369,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// is drawn from a set within the one the condition tests, or the arm
     /// reads the matched row itself and its filters imply the condition, or
     /// foreign keys pin what the condition reads in the matched row to a row
-    /// the arm reads whose filters imply it, or the condition admits key
-    /// columns from rows of a table the writer reads and the arm draws every
-    /// one of them from one such row.
+    /// the arm reads whose filters, with what `context` states of the
+    /// written columns drawn from that row, imply it, or the condition
+    /// admits key columns from rows of a table the writer reads and the arm
+    /// draws every one of them from one such row.
     fn arm_implies(
         &self,
         helper: &HelperArms<'a, DB>,
@@ -1342,6 +1383,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         role: Option<&'a DB::Role>,
     ) -> Result<bool, LookupError> {
         let origins = helper.origins(arm);
+        let drawn_columns = helper.drawn(arm);
         if let Some((operands, wider)) = &condition.membership {
             if let [Operand::Tested(mapped)] = operands.as_slice() {
                 for (position, origin) in origins.iter().enumerate() {
@@ -1381,7 +1423,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             if row.read_by_writer
                 || self.entails(
                     row,
-                    &self.row_facts(row, index, &origins, context),
+                    &Self::row_facts(row, index, &drawn_columns, context),
                     condition.original,
                 )?
             {
@@ -1390,7 +1432,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             tested[index] = true;
         }
         let pinned = &self.pinned_columns(helper)?[arm_index];
-        if self.pinned_implies(arm, pinned, &origins, &tested, condition, context)? {
+        if self.pinned_implies(arm, pinned, &drawn_columns, &tested, condition, context)? {
             return Ok(true);
         }
         let Some(Sublink {
@@ -1422,7 +1464,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if row.table != table {
             return Ok(false);
         }
-        let facts = self.row_facts(row, index, &origins, context);
+        let facts = Self::row_facts(row, index, &drawn_columns, context);
         for filter in &filters {
             if !self.entails(row, &facts, filter)? {
                 return Ok(false);
@@ -1480,14 +1522,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// Whether foreign keys pin every column `condition` reads in the
     /// matched row to a column of one row `arm` reads, whose facts imply the
     /// condition so stated. `pinned` holds the columns of the matched row
-    /// each row of the arm holds the values of, and `origins` the origin of
-    /// each key column in the arm. A row in `tested` already had its facts
-    /// tested against the condition as written.
+    /// each row of the arm holds the values of, and `drawn_columns` the
+    /// origin in the arm of each written column it draws. A row in `tested`
+    /// already had its facts tested against the condition as written.
     fn pinned_implies(
         &self,
         arm: &Arm<'a, DB>,
         pinned: &[ColumnPairs<'a, DB>],
-        origins: &[Option<&Origin>],
+        drawn_columns: &[(&str, &Origin)],
         tested: &[bool],
         condition: &Condition<'_, u64>,
         context: &[&Expr],
@@ -1499,7 +1541,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             if tested[index] && stated == *condition.original {
                 continue;
             }
-            if self.entails(row, &self.row_facts(row, index, origins, context), &stated)? {
+            if self.entails(
+                row,
+                &Self::row_facts(row, index, drawn_columns, context),
+                &stated,
+            )? {
                 return Ok(true);
             }
         }
@@ -1553,22 +1599,21 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// What `row`, at `index` among the rows of its arm, is known to meet:
     /// the filters the arm reads it under, and the conditions of `context`
-    /// on key columns the arm draws from the row, stated of its columns.
+    /// on written columns the arm draws from the row, stated of its columns.
+    /// `drawn_columns` holds the origin in the arm of each written column it
+    /// draws, by the column's stored name.
     fn row_facts(
-        &self,
         row: &Row<'a, DB>,
         index: usize,
-        origins: &[Option<&Origin>],
+        drawn_columns: &[(&str, &Origin)],
         context: &[&Expr],
     ) -> Vec<Expr> {
         let mut facts: Vec<Expr> = row.facts.iter().map(normalized).collect();
         for condition in context {
             let Some(stated) = requalified(condition, |reference| {
                 let column = stored_name(reference)?;
-                let position = self.key_columns.iter().position(|key| *key == column)?;
-                let (drawn, source) = origins
-                    .get(position)?
-                    .and_then(|origin| origin.row.as_ref())?;
+                let (_, origin) = drawn_columns.iter().find(|(drawn, _)| *drawn == column)?;
+                let (drawn, source) = origin.row.as_ref()?;
                 (*drawn == index).then(|| source.clone())
             }) else {
                 continue;
@@ -2397,7 +2442,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// the clause. The clause draws one column from a call to a
     /// set-returning `LANGUAGE sql` function, as `column IN (SELECT
     /// helper())` or `column = ANY (ARRAY(SELECT helper()))`, or draws
-    /// `(items) IN (SELECT ... FROM helper() alias)` over one such call.
+    /// `(items) IN (SELECT ... FROM relation alias)` over one such call or
+    /// one table, read as the arm of an invoker helper selecting it.
     fn helper_arms(&self, clause: &Expr) -> Result<Option<Rc<HelperArms<'a, DB>>>, LookupError> {
         let address: *const Expr = clause;
         if let Some(cached) = self.helpers.borrow().get(&address) {
@@ -2422,14 +2468,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(self
                 .helper_body_arms(function, Reader::Writer, arguments.as_deref())?
                 .filter(|arms| arms.iter().all(|arm| arm.outputs.len() == 1))
-                .map(|arms| {
-                    let positions = self
-                        .key_columns
-                        .iter()
-                        .map(|column| names_cast_column(item, column).then_some(0))
-                        .collect();
-                    HelperArms::new(positions, arms)
-                }));
+                .map(|arms| HelperArms::new(&self.key_columns, slice::from_ref(item), arms)));
         }
         let Expr::In {
             expr,
@@ -2450,25 +2489,18 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let [from] = select.from.as_slice() else {
             return Ok(None);
         };
-        if !from.joins.is_empty() || WrittenCall::relation(&from.relation).is_none() {
+        if !from.joins.is_empty()
+            || !matches!(
+                from.relation,
+                TableFactor::Table { .. } | TableFactor::Function { .. }
+            )
+        {
             return Ok(None);
         }
         let Some(arms) = self.select_arms(select, Reader::Writer)? else {
             return Ok(None);
         };
-        // Each left item pairs with the output at its position, which every
-        // arm must yield.
-        let positions = self
-            .key_columns
-            .iter()
-            .map(|column| {
-                items
-                    .iter()
-                    .position(|item| names_cast_column(item, column))
-                    .filter(|position| arms.iter().all(|arm| *position < arm.outputs.len()))
-            })
-            .collect();
-        Ok(Some(HelperArms::new(positions, arms)))
+        Ok(Some(HelperArms::new(&self.key_columns, items, arms)))
     }
 
     /// The arms of `select`, read by `reader`, or `None` when one of its
