@@ -90,6 +90,16 @@ const NODES: &str = "CREATE TABLE roots (id INT PRIMARY KEY, archived BOOLEAN NO
       CONSTRAINT node_parent FOREIGN KEY (parent_id, parent_archived)
         REFERENCES nodes (id, archived) ON UPDATE CASCADE);";
 
+const SHIFTS: &str = "CREATE TABLE roots (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, archived));
+    CREATE TABLE plans (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, archived),
+      FOREIGN KEY (id, archived) REFERENCES roots (id, archived) ON UPDATE CASCADE);
+    CREATE TABLE crews (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, archived),
+      FOREIGN KEY (id, archived) REFERENCES roots (id, archived) ON UPDATE CASCADE);
+    CREATE TABLE shifts (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false,
+      plan_id INT NOT NULL, crew_id INT NOT NULL,
+      CONSTRAINT shift_plan FOREIGN KEY (plan_id, archived) REFERENCES plans (id, archived) ON UPDATE CASCADE,
+      CONSTRAINT shift_crew FOREIGN KEY (crew_id, archived) REFERENCES crews (id, archived) ON UPDATE CASCADE);";
+
 #[test]
 fn a_key_rewritten_in_the_round_of_another_path_or_the_one_after_is_reported() {
     assert_eq!(reported(&chain(1, "")), ["runs.run_template"]);
@@ -133,6 +143,8 @@ fn keys_no_check_can_reach_between_two_actions_are_not_reported() {
         ),
         // Every delete path removes the holder, whose check then never runs.
         deleting("CASCADE"),
+        // Both paths rewrite the shared copy in one round, after both referenced tables.
+        String::from(SHIFTS),
         // A key that does not act refuses the write whatever the order.
         String::from(
             "CREATE TABLE roots (id INT PRIMARY KEY);
@@ -231,6 +243,14 @@ fn postgresql_refuses_in_some_row_order_exactly_the_reported_keys() {
             String::from("INSERT INTO roots (id) VALUES (1), (2); INSERT INTO nodes VALUES (1, false, NULL, NULL), (2, false, 1, false);"),
         ],
         "UPDATE nodes SET id = id; UPDATE roots SET archived = true;",
+    ));
+    cases.push((
+        String::from(SHIFTS),
+        [
+            String::from("INSERT INTO roots (id) VALUES (1), (2); INSERT INTO plans (id) VALUES (1); INSERT INTO crews (id) VALUES (2); INSERT INTO shifts (id, plan_id, crew_id) VALUES (5, 1, 2);"),
+            String::from("INSERT INTO roots (id) VALUES (2), (1); INSERT INTO plans (id) VALUES (1); INSERT INTO crews (id) VALUES (2); INSERT INTO shifts (id, plan_id, crew_id) VALUES (5, 1, 2);"),
+        ],
+        "UPDATE shifts SET id = id; UPDATE roots SET archived = true;",
     ));
     for (schema, orders, firing) in cases {
         let mut refused: Vec<String> = orders
