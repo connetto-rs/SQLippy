@@ -19,7 +19,7 @@ use sqlparser::ast::{
     JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
     TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
-    WildcardAdditionalOptions, With,
+    WildcardAdditionalOptions,
 };
 use sqlparser_plpgsql::embedded::{Node, NodeKind};
 
@@ -29,7 +29,7 @@ use crate::{
     rules::{
         closed_set_support::same_identity,
         cte_support::{
-            RecursiveItem, item_columns, output_expression, same_name, stored_relation,
+            Items, RecursiveItem, item_columns, output_expression, same_name, stored_relation,
             stored_table,
         },
         function_reach_support::keyword_arguments,
@@ -226,19 +226,11 @@ struct Passed {
     constants: Vec<(usize, Expr)>,
 }
 
-/// The `WITH` items a judged query can read, innermost clause first.
-struct Items<'s> {
-    clause: &'s With,
-    /// How many items, from the first, the query sees.
-    visible: usize,
-    outer: Option<&'s Items<'s>>,
-}
-
 /// Where a judged node is read: the `WITH` items in reach, `None` outside
 /// every `WITH`, and the context typing the nodes of the policy expression,
 /// function body or view definition holding it.
 struct Scope<'s, 'q, 'a, DB: DatabaseLike> {
-    items: Option<&'s Items<'s>>,
+    items: Option<&'s Items<'s, 's>>,
     types: &'s ExpressionContext<'q, 'a, DB>,
 }
 
@@ -248,46 +240,11 @@ impl<'s, 'q, 'a, DB: DatabaseLike> Scope<'s, 'q, 'a, DB> {
     fn within<R>(&self, query: &'s Query, judge: impl FnOnce(&Scope<'_, 'q, 'a, DB>) -> R) -> R {
         match &query.with {
             Some(clause) => judge(&Scope {
-                items: Some(&Items {
-                    clause,
-                    visible: clause.cte_tables.len(),
-                    outer: self.items,
-                }),
+                items: Some(&Items::all(clause, self.items)),
                 types: self.types,
             }),
             None => judge(self),
         }
-    }
-}
-
-impl<'s> Items<'s> {
-    /// The item `name` reads and the scope of its body, which sees the items
-    /// before it, or every item under `WITH RECURSIVE`, as PostgreSQL scopes
-    /// them. A schema-qualified name never reads an item.
-    fn read_by(&'s self, name: &ObjectName) -> Option<(&'s Cte, Self)> {
-        let [ObjectNamePart::Identifier(written)] = name.0.as_slice() else {
-            return None;
-        };
-        let mut frame = Some(self);
-        while let Some(items) = frame {
-            if let Some(position) = items.clause.cte_tables[..items.visible]
-                .iter()
-                .position(|item| same_name(&item.alias.name, written))
-            {
-                let body = Items {
-                    clause: items.clause,
-                    visible: if items.clause.recursive {
-                        items.clause.cte_tables.len()
-                    } else {
-                        position
-                    },
-                    outer: items.outer,
-                };
-                return Some((&items.clause.cte_tables[position], body));
-            }
-            frame = items.outer;
-        }
-        None
     }
 }
 
@@ -1757,7 +1714,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         select: &Select,
         alias: Option<&TableAlias>,
         item: &Cte,
-        body: &Items<'_>,
+        body: &Items<'_, '_>,
         member: &Member<'_, 'a, DB>,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
@@ -1800,7 +1757,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         &self,
         item: &Cte,
         recursive: &RecursiveItem<'_>,
-        body: &Items<'_>,
+        body: &Items<'_, '_>,
     ) -> Result<bool, LookupError> {
         let Some(query) = body
             .outer

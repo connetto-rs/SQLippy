@@ -157,6 +157,7 @@ mod type_support;
 mod typed_site_support;
 mod volatility_support;
 mod walk_support;
+mod walked_relation_support;
 
 #[cfg(test)]
 mod tests {

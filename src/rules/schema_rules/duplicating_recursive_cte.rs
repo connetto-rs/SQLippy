@@ -5,10 +5,10 @@ use std::borrow::Cow;
 use sql_traits::{
     errors::LookupError,
     structs::TargetName,
-    traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
+    traits::{DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableAlias,
+    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor,
     Visit,
 };
 
@@ -16,9 +16,9 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        cte_support::{RecursiveItem, same_name, stored_column, stored_table, walks},
+        cte_support::{RecursiveItem, same_name, scoped_recursive_items},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        key_support::equality_keys,
+        walked_relation_support::{Place, Reader, Rows},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -26,66 +26,68 @@ use crate::{
 /// Finds the `UNION ALL` walks that yield a row once per path reaching it.
 struct DuplicatingItems;
 
-/// What the recursive term of a walk projects of the walked table.
-struct Projection<'db, DB: DatabaseLike> {
-    /// The stored column each output holds, `None` for an output reading no
-    /// stored column.
-    held: Vec<Option<&'db DB::Column>>,
+/// What the recursive term of a walk projects of the walked relation.
+struct Projection<'q, DB: DatabaseLike> {
+    /// The walked relation's output each output holds, `None` for an output
+    /// reading none.
+    held: Vec<Option<usize>>,
     /// Whether `held` lines up with the item's columns by position, which a
     /// wildcard of unknown width breaks.
     aligned: bool,
     /// The projected stored columns as written.
     written: Vec<String>,
+    /// The stored tables holding the projected stored columns, each once.
+    tables: Vec<&'q DB::Table>,
 }
 
-/// What the recursive term of `recursive` projects of `table`, read by
-/// `exposed` through its optional column `alias`.
-fn projection<'db, DB: DatabaseLike>(
-    database: &'db DB,
-    table: &'db DB::Table,
+/// What the recursive term of `recursive` projects of `rows`, the relation
+/// it reads by `exposed`.
+fn projection<'q, DB: DatabaseLike>(
+    rows: &Rows<'q, DB>,
     recursive: &RecursiveItem<'_>,
     exposed: &Ident,
-    alias: Option<&TableAlias>,
-) -> Result<Projection<'db, DB>, LookupError> {
-    let aliases = alias.map_or(&[][..], |alias| alias.columns.as_slice());
+) -> Projection<'q, DB> {
     let mut projection = Projection {
         held: Vec::new(),
         aligned: true,
         written: Vec::new(),
+        tables: Vec::new(),
+    };
+    let hold = |projection: &mut Projection<'q, DB>, position: usize, written: String| {
+        if let Some((table, _)) = rows.outputs[position].stored {
+            projection.written.push(written);
+            if !projection.tables.contains(&table) {
+                projection.tables.push(table);
+            }
+        }
+        projection.held.push(Some(position));
     };
     for output in &recursive.term.projection {
         match output {
             SelectItem::UnnamedExpr(expression)
             | SelectItem::ExprWithAlias {
                 expr: expression, ..
-            } => {
-                let column = match recursive.walked_column(exposed, expression) {
-                    Some(column) => stored_column(database, table, alias, column)?,
-                    None => None,
-                };
-                if column.is_some() {
-                    projection.written.push(format!("`{expression}`"));
-                }
-                projection.held.push(column);
-            }
+            } => match recursive
+                .walked_column(exposed, expression)
+                .and_then(|column| rows.position(column))
+            {
+                Some(position) => hold(&mut projection, position, format!("`{expression}`")),
+                None => projection.held.push(None),
+            },
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)
                 if matches!(name.0.as_slice(), [ObjectNamePart::Identifier(written)] if same_name(written, exposed)) =>
             {
-                for (position, column) in table.columns(database)?.enumerate() {
-                    let name = aliases.get(position).map_or_else(
-                        || TargetName::new(column.column_name(), column.column_name_is_quoted()),
-                        |alias| {
-                            TargetName::new(&alias.name.value, alias.name.quote_style.is_some())
-                        },
-                    );
-                    projection.written.push(format!("`{exposed}.{name}`"));
-                    projection.held.push(Some(column));
+                for (position, output) in rows.outputs.iter().enumerate() {
+                    let written = output.name.map_or_else(String::new, |(name, quoted)| {
+                        format!("`{exposed}.{}`", TargetName::new(name, quoted))
+                    });
+                    hold(&mut projection, position, written);
                 }
             }
             _ => projection.aligned = false,
         }
     }
-    Ok(projection)
+    projection
 }
 
 /// The duplicating walks of `node`, resolving walked relations on `path`, or
@@ -96,51 +98,63 @@ fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<Vec<(String, String)>, LookupError> {
     let mut found = Vec::new();
-    walks(node, |item, recursive, name, exposed, alias| {
+    scoped_recursive_items(node, |item, recursive, items| {
         if !recursive.keeps_duplicates {
             return Ok(());
         }
-        let Some(table) = stored_table(database, name, path)? else {
+        let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let keys = equality_keys(database, table)?;
+        let Some(rows) = Reader::new(database).factor(factor, Place::new(items, path))? else {
+            return Ok(());
+        };
         let mut equated = Vec::new();
         let mut joined_positions = Vec::new();
         for (column, working) in recursive.joins(exposed) {
-            equated.extend(stored_column(database, table, alias, column)?);
+            equated.extend(rows.position(column));
             joined_positions.extend(
                 recursive
                     .working_column(working)
                     .and_then(|column| recursive.position(column)),
             );
         }
-        if keys
+        if rows
+            .keys
             .iter()
-            .any(|key| key.iter().all(|column| equated.contains(column)))
+            .any(|key| key.iter().all(|position| equated.contains(position)))
         {
             return Ok(());
         }
-        let projection = projection(database, table, recursive, exposed, alias)?;
+        let projection = projection(&rows, recursive, exposed);
         let single_key = projection
             .held
             .iter()
             .flatten()
-            .any(|column| keys.iter().any(|key| key.as_slice() == [*column]));
+            .any(|position| rows.keys.iter().any(|key| key.as_slice() == [*position]));
         let joined_key = projection.aligned
-            && keys.iter().any(|key| {
-                key.iter().all(|column| {
-                    projection.held.iter().enumerate().any(|(position, held)| {
-                        *held == Some(*column) && joined_positions.contains(&position)
+            && rows.keys.iter().any(|key| {
+                key.iter().all(|position| {
+                    projection.held.iter().enumerate().any(|(output, held)| {
+                        *held == Some(*position) && joined_positions.contains(&output)
                     })
                 })
             });
         if !single_key && !joined_key && !projection.written.is_empty() {
+            let relation = match (rows.table, factor) {
+                (Some(table), _) => format!("'{}'", table.table_name()),
+                (None, TableFactor::Table { name, .. }) => {
+                    format!("'{name}', which reads {}", quoted_names(&projection.tables))
+                }
+                (None, _) => format!(
+                    "'{exposed}', which reads {}",
+                    quoted_names(&projection.tables)
+                ),
+            };
             found.push((
                 format!(
-                    "the recursive `WITH` item '{}' combined with `UNION ALL` and projecting {} of '{}', which no key of it keeps apart along the walk",
+                    "the recursive `WITH` item '{}' combined with `UNION ALL` and projecting {} of {relation}, which no key of it keeps apart along the walk",
                     item.alias.name,
                     projection.written.join(", "),
-                    table.table_name()
                 ),
                 item.to_string(),
             ));
@@ -148,6 +162,15 @@ fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
         Ok(())
     })?;
     Ok(found)
+}
+
+/// The names of `tables`, each quoted, separated by commas.
+fn quoted_names<T: TableLike>(tables: &[&T]) -> String {
+    tables
+        .iter()
+        .map(|table| format!("'{}'", table.table_name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl ExpressionFinder for DuplicatingItems {
@@ -196,9 +219,15 @@ impl ExpressionFinder for DuplicatingItems {
 /// The rule reads views, materialized views, policies, SQL and PL/pgSQL
 /// function bodies, judging a body under the function's own `search_path`,
 /// and, as a query rule, statements.
-/// Findings require a projected column of a stored table, including columns
-/// expanded from its qualified wildcard. Constant-only projections and
-/// columns reached through derived tables or views are outside this scope.
+/// The walked relation can be a table, a `WITH` item, a derived table or a
+/// view, read down to the stored columns it projects. Its rows keep the keys
+/// of the one relation a body reads without a join or a set-returning call,
+/// and gain one from `DISTINCT`, `DISTINCT ON`, a plain `GROUP BY` or a set
+/// operation without `ALL`. A join, a set-returning call, `UNION ALL` or
+/// grouping sets can yield a row more than once, so they leave no key.
+/// Findings require a projected bare column of a stored table, including
+/// columns expanded from a qualified wildcard. Constant-only projections are
+/// outside this scope.
 ///
 /// # Example
 ///

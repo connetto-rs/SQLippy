@@ -2,10 +2,7 @@
 //! reads, and the terms of a recursive item, shared by the rules on common
 //! table expressions.
 
-use std::{
-    borrow::Cow, collections::HashMap, convert::Infallible, iter, marker::PhantomData,
-    ops::ControlFlow, ptr,
-};
+use std::{borrow::Cow, collections::HashMap, convert::Infallible, iter, ops::ControlFlow, ptr};
 
 use sql_traits::{
     errors::LookupError,
@@ -494,9 +491,9 @@ impl<'q> RecursiveItem<'q> {
         self.term.projection.iter().map(output_expression).collect()
     }
 
-    /// The one plain relation besides the working table, its exposed name,
-    /// and its optional column aliases.
-    pub(crate) fn walked(&self) -> Option<(&'q ObjectName, &'q Ident, Option<&'q TableAlias>)> {
+    /// The one plain relation or aliased derived table besides the working
+    /// table, its exposed name, and its optional column aliases.
+    pub(crate) fn walked(&self) -> Option<(&'q TableFactor, &'q Ident, Option<&'q TableAlias>)> {
         let mut others = self
             .term
             .from
@@ -516,11 +513,14 @@ impl<'q> RecursiveItem<'q> {
                         None => name.0.last()?.as_ident()?,
                     };
                     (!same_name(exposed, self.working)).then_some(Some((
-                        name,
+                        factor,
                         exposed,
                         alias.as_ref(),
                     )))
                 }
+                TableFactor::Derived {
+                    alias: Some(alias), ..
+                } => Some(Some((factor, &alias.name, Some(alias)))),
                 _ => Some(None),
             });
         let walked = others.next()??;
@@ -676,9 +676,60 @@ pub(crate) fn stored_column<'db, DB: DatabaseLike>(
     }))
 }
 
+/// The `WITH` items a query can read, innermost clause first.
+pub(crate) struct Items<'s, 'q> {
+    /// The clause holding the items.
+    pub(crate) clause: &'q With,
+    /// How many items, from the first, the query sees.
+    pub(crate) visible: usize,
+    /// The items of the clauses around this one.
+    pub(crate) outer: Option<&'s Items<'s, 'q>>,
+}
+
+impl<'s, 'q> Items<'s, 'q> {
+    /// Every item of `clause`, as the query owning it sees them, before
+    /// `outer`.
+    pub(crate) fn all(clause: &'q With, outer: Option<&'s Self>) -> Self {
+        Self {
+            clause,
+            visible: clause.cte_tables.len(),
+            outer,
+        }
+    }
+
+    /// The item `name` reads and the scope of its body, which sees the items
+    /// before it, or every item under `WITH RECURSIVE`, as PostgreSQL scopes
+    /// them. A schema-qualified name never reads an item.
+    pub(crate) fn read_by(&self, name: &ObjectName) -> Option<(&'q Cte, Items<'s, 'q>)> {
+        let [ObjectNamePart::Identifier(written)] = name.0.as_slice() else {
+            return None;
+        };
+        let mut frame = Some(self);
+        while let Some(items) = frame {
+            if let Some(position) = items.clause.cte_tables[..items.visible]
+                .iter()
+                .position(|item| same_name(&item.alias.name, written))
+            {
+                let body = Items {
+                    clause: items.clause,
+                    visible: if items.clause.recursive {
+                        items.clause.cte_tables.len()
+                    } else {
+                        position
+                    },
+                    outer: items.outer,
+                };
+                return Some((&items.clause.cte_tables[position], body));
+            }
+            frame = items.outer;
+        }
+        None
+    }
+}
+
 /// Calls `judge` with every item of a `WITH RECURSIVE` clause in `node`
-/// whose recursive term walks one relation no visible `WITH` item claims,
-/// with that relation's name, exposed name, and optional column aliases.
+/// whose recursive term walks one table no visible `WITH` item claims,
+/// with that table's name, exposed name, and optional column aliases.
 ///
 /// # Errors
 ///
@@ -688,37 +739,11 @@ where
     V: Visit + ?Sized,
     F: FnMut(&Cte, &RecursiveItem<'_>, &ObjectName, &Ident, Option<&TableAlias>) -> Result<(), E>,
 {
-    visit_items(node, |item, recursive, scopes| {
-        let Some((name, exposed, alias)) = recursive.walked() else {
+    scoped_recursive_items(node, |item, recursive, scope| {
+        let Some((TableFactor::Table { name, .. }, exposed, alias)) = recursive.walked() else {
             return Ok(());
         };
-        let term_withs = iter::successors(Some(recursive.written), |body| match body {
-            SetExpr::Query(query) => Some(&*query.body),
-            _ => None,
-        })
-        .filter_map(|body| match body {
-            SetExpr::Query(query) => query.with.as_ref(),
-            _ => None,
-        });
-        let claimed = match name.0.as_slice() {
-            [ObjectNamePart::Identifier(written)] => item
-                .query
-                .with
-                .iter()
-                .chain(term_withs)
-                .flat_map(|inner| &inner.cte_tables)
-                .map(|claimant| &claimant.alias.name)
-                .chain(
-                    scopes
-                        .frames
-                        .last()
-                        .into_iter()
-                        .flat_map(|frame| &frame.names),
-                )
-                .any(|claimant| same_name(written, claimant)),
-            _ => false,
-        };
-        if claimed || scopes.binding(name).is_some() {
+        if scope.and_then(|items| items.read_by(name)).is_some() {
             return Ok(());
         }
         judge(item, recursive, name, exposed, alias)
@@ -731,57 +756,156 @@ where
     V: Visit + ?Sized,
     F: FnMut(&Cte, &RecursiveItem<'_>) -> Result<(), E>,
 {
-    visit_items(node, |item, recursive, _| judge(item, recursive))
+    scoped_recursive_items(node, |item, recursive, _| judge(item, recursive))
 }
 
-/// Runs the shared scoped traversal of recursive items.
-fn visit_items<V, E, F>(node: &V, judge: F) -> Result<(), E>
+/// Calls `judge` with every item of a `WITH RECURSIVE` clause in `node` that
+/// [`RecursiveItem::split`] splits, with the `WITH` items its recursive term
+/// sees: those written around the term and in the item body, then the
+/// clause holding the item and the clauses around it.
+///
+/// # Errors
+///
+/// Returns the first error `judge` returns.
+pub(crate) fn scoped_recursive_items<V, E, F>(node: &V, mut judge: F) -> Result<(), E>
 where
     V: Visit + ?Sized,
-    F: FnMut(&Cte, &RecursiveItem<'_>, &WithScopes) -> Result<(), E>,
+    F: FnMut(&Cte, &RecursiveItem<'_>, Option<&Items<'_, '_>>) -> Result<(), E>,
 {
-    let mut walks = Walks {
-        scopes: WithScopes::default(),
+    below(node, None, None, &mut judge)
+}
+
+/// The judge [`scoped_recursive_items`] calls.
+type ItemJudge<'j, E> =
+    dyn FnMut(&Cte, &RecursiveItem<'_>, Option<&Items<'_, '_>>) -> Result<(), E> + 'j;
+
+/// Calls [`scoped_query`] with `scope` on every query of `node` that no
+/// other query of `node` holds, other than `owner` and the bodies of its
+/// `WITH` items.
+fn below<V: Visit + ?Sized, E>(
+    node: &V,
+    owner: Option<&Query>,
+    scope: Option<&Items<'_, '_>>,
+    judge: &mut ItemJudge<'_, E>,
+) -> Result<(), E> {
+    let mut outermost = Outermost {
+        owner,
+        depth: 0,
+        scope,
         judge,
-        error: PhantomData,
     };
-    match walk(node, &mut walks) {
+    match walk(node, &mut outermost) {
         ControlFlow::Break(error) => Err(error),
         ControlFlow::Continue(()) => Ok(()),
     }
 }
 
-/// The visitor behind [`walks`].
-struct Walks<F, E> {
-    scopes: WithScopes,
-    judge: F,
-    error: PhantomData<fn() -> E>,
-}
-
-impl<E, F> Visitor for Walks<F, E>
-where
-    F: FnMut(&Cte, &RecursiveItem<'_>, &WithScopes) -> Result<(), E>,
-{
-    type Break = E;
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<E> {
-        self.scopes.enter(query);
-        let Some(with) = query.with.as_ref().filter(|with| with.recursive) else {
-            return ControlFlow::Continue(());
-        };
-        for item in &with.cte_tables {
+/// Judges the recursive items of `query` and of every query below it, with
+/// `outer` the items in reach around `query`.
+fn scoped_query<E>(
+    query: &Query,
+    outer: Option<&Items<'_, '_>>,
+    judge: &mut ItemJudge<'_, E>,
+) -> Result<(), E> {
+    let Some(clause) = &query.with else {
+        return below(query, Some(query), outer, judge);
+    };
+    let body = |position| Items {
+        clause,
+        visible: if clause.recursive {
+            clause.cte_tables.len()
+        } else {
+            position
+        },
+        outer,
+    };
+    if clause.recursive {
+        for (position, item) in clause.cte_tables.iter().enumerate() {
             let Some(recursive) = RecursiveItem::split(item) else {
                 continue;
             };
-            if let Err(error) = (self.judge)(item, &recursive, &self.scopes) {
-                return ControlFlow::Break(error);
-            }
+            let body = body(position);
+            let inner = item
+                .query
+                .with
+                .as_ref()
+                .map(|inner| Items::all(inner, Some(&body)));
+            term_scope(
+                recursive.written,
+                Some(inner.as_ref().unwrap_or(&body)),
+                &mut |scope| judge(item, &recursive, scope),
+            )?;
         }
-        ControlFlow::Continue(())
+    }
+    for (position, item) in clause.cte_tables.iter().enumerate() {
+        scoped_query(&item.query, Some(&body(position)), judge)?;
+    }
+    below(query, Some(query), Some(&Items::all(clause, outer)), judge)
+}
+
+/// Calls `judge` with `scope` under the `WITH` clauses written around the
+/// recursive term in `written`, innermost first.
+fn term_scope<R>(
+    written: &SetExpr,
+    scope: Option<&Items<'_, '_>>,
+    judge: &mut dyn FnMut(Option<&Items<'_, '_>>) -> R,
+) -> R {
+    match written {
+        SetExpr::Query(query) => match &query.with {
+            Some(clause) => term_scope(&query.body, Some(&Items::all(clause, scope)), judge),
+            None => term_scope(&query.body, scope, judge),
+        },
+        _ => judge(scope),
+    }
+}
+
+/// The visitor behind [`below`].
+struct Outermost<'o, 's, 'q, 'j, E> {
+    owner: Option<&'o Query>,
+    /// How many queries other than `owner` hold the visited node.
+    depth: usize,
+    scope: Option<&'s Items<'s, 'q>>,
+    judge: &'o mut ItemJudge<'j, E>,
+}
+
+impl<E> Visitor for Outermost<'_, '_, '_, '_, E> {
+    type Break = E;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<E> {
+        let Some(owner) = self.owner else {
+            return self.enter(query, false);
+        };
+        if ptr::eq(owner, query) {
+            return ControlFlow::Continue(());
+        }
+        let item_body = owner.with.as_ref().is_some_and(|clause| {
+            clause
+                .cte_tables
+                .iter()
+                .any(|item| ptr::eq(item.query.as_ref(), query))
+        });
+        self.enter(query, item_body)
     }
 
     fn post_visit_query(&mut self, query: &Query) -> ControlFlow<E> {
-        self.scopes.leave(query);
+        if !self.owner.is_some_and(|owner| ptr::eq(owner, query)) {
+            self.depth -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl<E> Outermost<'_, '_, '_, '_, E> {
+    /// Judges `query` when no other query holds it, unless it is the body of
+    /// an item of `owner`, which [`scoped_query`] judges under its own scope.
+    fn enter(&mut self, query: &Query, item_body: bool) -> ControlFlow<E> {
+        if self.depth == 0
+            && !item_body
+            && let Err(error) = scoped_query(query, self.scope, self.judge)
+        {
+            return ControlFlow::Break(error);
+        }
+        self.depth += 1;
         ControlFlow::Continue(())
     }
 }
@@ -895,7 +1019,7 @@ pub(crate) fn output_expression(output: &SelectItem) -> Option<&Expr> {
 
 /// The name PostgreSQL gives a `SELECT` output, or `None` for one it leaves
 /// unnamed.
-fn output_name(output: &SelectItem) -> Option<&Ident> {
+pub(crate) fn output_name(output: &SelectItem) -> Option<&Ident> {
     match output {
         SelectItem::ExprWithAlias { alias, .. } => Some(alias),
         SelectItem::UnnamedExpr(Expr::Identifier(name)) => Some(name),
