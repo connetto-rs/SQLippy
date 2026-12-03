@@ -231,18 +231,21 @@ fn a_declared_tenant_key_scopes_the_identities_it_prefixes() {
     }
 }
 
-#[test]
-fn a_declared_external_key_groups_its_columns_into_one_participant() {
-    let sql = "CREATE TABLE installations (organization_id INT, namespace_id INT, id INT,
-            PRIMARY KEY (namespace_id, id), UNIQUE (organization_id, namespace_id, id));
-        CREATE TABLE installation_tables (organization_id INT, installation_namespace_id INT,
-            installation_id INT, table_name TEXT,
-            PRIMARY KEY (organization_id, installation_namespace_id, installation_id, table_name));";
-    let tenant = || {
-        Deployment::default().with_tenant_key("public", "installation_tables", ["organization_id"])
-    };
-    assert_eq!(reported_under(tenant(), sql).len(), 1);
-    let declared = tenant().with_external_foreign_key(
+const INSTALLATIONS: &str =
+    "CREATE TABLE installations (organization_id INT, namespace_id INT, id INT,
+        PRIMARY KEY (namespace_id, id), UNIQUE (organization_id, namespace_id, id));
+    CREATE TABLE installation_tables (organization_id INT, installation_namespace_id INT,
+        installation_id INT, table_name TEXT,
+        PRIMARY KEY (organization_id, installation_namespace_id, installation_id, table_name));";
+
+fn installation_tenant() -> Deployment {
+    Deployment::default().with_tenant_key("public", "installation_tables", ["organization_id"])
+}
+
+/// The tenant key of `installation_tables` and its declared key into
+/// `referenced`.
+fn installation_key_into(referenced: &str) -> Deployment {
+    installation_tenant().with_external_foreign_key(
         "public",
         "installation_tables",
         [
@@ -251,10 +254,44 @@ fn a_declared_external_key_groups_its_columns_into_one_participant() {
             "installation_id",
         ],
         "public",
-        "installations",
+        referenced,
         ["organization_id", "namespace_id", "id"],
+    )
+}
+
+#[test]
+fn a_declared_external_key_groups_its_columns_into_one_participant() {
+    assert_eq!(
+        reported_under(installation_tenant(), INSTALLATIONS).len(),
+        1
     );
-    assert_eq!(reported_under(declared, sql), Vec::<String>::new());
+    assert_eq!(
+        reported_under(installation_key_into("installations"), INSTALLATIONS),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_declared_key_into_a_missing_table_groups_nothing() {
+    let mut constrainer: GenericConstrainer<ParserDB> = MixedMultivaluedFacts::default().into();
+    constrainer.set_deployment(installation_key_into("installs"));
+    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(INSTALLATIONS)
+        .expect("schema parses");
+    let diagnostics = constrainer.diagnostics(&database);
+    let [
+        Error::UnresolvedForeignKey(unresolved),
+        Error::Violation(violation),
+    ] = diagnostics.as_slice()
+    else {
+        panic!("expected the unresolved key and one finding, got {diagnostics:#?}");
+    };
+    assert!(
+        unresolved
+            .to_string()
+            .ends_with("names table 'public.installs', which the schema lacks"),
+        "{unresolved}"
+    );
+    assert_eq!(violation.rule().name, "mixed_multivalued_facts");
 }
 
 #[test]
