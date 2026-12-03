@@ -601,7 +601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2011,7 +2011,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2301,7 +2301,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#ed547745459398443cad798bfc8e5a1ee07fe45e"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c6174ef37bcbb51ee2ef24032d03e45a6674b202"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2323,7 +2323,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.8.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#4d65d2241db2f2d7a6a4bf04426eb3ae196ee974"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#b858b06d914f15d3c2e4ac4d8cce4570186d36b1"
 dependencies = [
  "jiff 0.2.46",
  "thiserror",
@@ -2360,7 +2360,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#fd4807c195be15d6aa9e4060a9e53afade8eb87a"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#c7a0bf0758357b92b1d7c8dfe8dc11671d438ed0"
 dependencies = [
  "recursive",
  "seahash",
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#d314ee2652befc1bc5e102cffeaecf516e461307"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#279a42e62745f5393e3c748ea8aee9408143f86b"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
