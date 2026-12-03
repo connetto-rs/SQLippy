@@ -114,3 +114,91 @@ fn a_reference_without_a_cascaded_superkey_passes() {
         assert_eq!(reported(notes), Vec::<String>::new(), "{notes}");
     }
 }
+
+const ITEMS: &str = "CREATE TABLE resources (id INT PRIMARY KEY, organization_id INT NOT NULL,
+      archived BOOLEAN NOT NULL, UNIQUE (id, organization_id, archived));
+    CREATE TABLE items (id INT PRIMARY KEY, resource_id INT NOT NULL,
+      organization_id INT NOT NULL, archived BOOLEAN NOT NULL,
+      FOREIGN KEY (resource_id, organization_id, archived)
+        REFERENCES resources (id, organization_id, archived) ON UPDATE CASCADE);";
+
+#[test]
+fn copies_read_by_a_policy_of_their_secured_host_pass() {
+    for policies in [
+        "ALTER TABLE items ENABLE ROW LEVEL SECURITY; ALTER TABLE items FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p ON items FOR SELECT USING (NOT archived AND organization_id = 7);",
+        "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON items AS RESTRICTIVE FOR UPDATE
+           USING (items.organization_id = 7) WITH CHECK (NOT items.archived);",
+        "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON items FOR INSERT WITH CHECK (organization_id = 7 AND archived IS FALSE);",
+        // Each copy may be read by a different policy.
+        "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON items FOR DELETE USING (organization_id = 7);
+         CREATE POLICY q ON items FOR ALL USING (true) WITH CHECK (NOT archived);",
+        // A sublink correlated to the checked row, qualified or not.
+        "CREATE TABLE memberships (organization_id INT NOT NULL, member TEXT NOT NULL);
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON items USING (EXISTS (SELECT 1 FROM memberships
+           WHERE memberships.organization_id = items.organization_id AND NOT archived
+             AND member = current_user));",
+    ] {
+        assert_eq!(
+            reported(&format!("{ITEMS} {policies}")),
+            Vec::<String>::new(),
+            "{policies}"
+        );
+    }
+}
+
+#[test]
+fn copies_no_policy_of_their_secured_host_reads_are_reported() {
+    let cases: [(&str, &[&str], &[&str]); 5] = [
+        (
+            "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p ON items USING (NOT archived);",
+            &["'organization_id'"],
+            &["'archived'"],
+        ),
+        // Policies of a table without row-level security filter nothing.
+        (
+            "CREATE POLICY p ON items USING (NOT archived AND organization_id = 7);",
+            &["'organization_id'", "'archived'"],
+            &[],
+        ),
+        (
+            "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p ON resources USING (NOT archived AND organization_id = 7);",
+            &["'organization_id'", "'archived'"],
+            &[],
+        ),
+        // The sublink's own relation binds the unqualified names.
+        (
+            "CREATE TABLE archives (organization_id INT NOT NULL, archived BOOLEAN NOT NULL);
+             ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p ON items USING (EXISTS (SELECT 1 FROM archives
+               WHERE archived AND organization_id = 7 AND items.id > 0));",
+            &["'organization_id'", "'archived'"],
+            &[],
+        ),
+        (
+            r#"ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY "archived" ON items
+               USING (id > 0 /* archived, organization_id */
+                 AND current_setting('app.organization_id') <> 'archived');"#,
+            &["'organization_id'", "'archived'"],
+            &[],
+        ),
+    ];
+    for (policies, copies, read) in cases {
+        let messages = reported(&format!("{ITEMS} {policies}"));
+        assert_eq!(messages.len(), 1, "{policies}: {messages:?}");
+        for copy in copies {
+            assert!(messages[0].contains(copy), "{policies}: {}", messages[0]);
+        }
+        for copy in read {
+            assert!(!messages[0].contains(copy), "{policies}: {}", messages[0]);
+        }
+    }
+}
