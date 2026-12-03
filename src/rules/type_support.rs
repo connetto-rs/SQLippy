@@ -282,7 +282,7 @@ impl<DB: DatabaseLike> TypeUse<'_, DB> {
 }
 
 /// Parses a type name written in a signature.
-fn parse_type(name: &str) -> Option<DataType> {
+pub(crate) fn parse_type(name: &str) -> Option<DataType> {
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(name)
         .ok()?
