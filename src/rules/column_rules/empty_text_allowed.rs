@@ -3,7 +3,10 @@
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{json_support::holds_json_document, key_support::holds_through_references},
+    rules::{
+        json_support::holds_json_document, key_support::holds_through_references,
+        regex_support::pattern_rejects_empty,
+    },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };
 use sql_traits::{
@@ -16,11 +19,14 @@ fn rejects_empty<DB: DatabaseLike>(
     database: &DB,
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
+    let stored = column.stored_column_name();
     for check in column
         .check_constraints(database)?
         .filter(|check| check.is_enforced())
     {
-        if check.is_not_empty_text_constraint(database)? {
+        if check.is_not_empty_text_constraint(database)?
+            || pattern_rejects_empty(check.expression(database), &stored)
+        {
             return Ok(true);
         }
     }
@@ -33,7 +39,8 @@ fn rejects_empty<DB: DatabaseLike>(
 ///
 /// A textual column a check holds to a JSON document, with `json_valid` or
 /// `IS JSON`, never stores the empty string, since no JSON document is
-/// empty.
+/// empty. Neither does one a check holds to a PostgreSQL regular expression
+/// the empty string fails, with `~` or `~*`, or matches, with `!~` or `!~*`.
 ///
 /// # Example
 ///
@@ -62,6 +69,10 @@ fn rejects_empty<DB: DatabaseLike>(
 /// // Valid: a JSON document, as SQLite stores one
 /// let document = ParserDB::parse::<GenericDialect>("CREATE TABLE events (payload TEXT CHECK (json_valid(payload)));").unwrap();
 /// assert!(constrainer.validate_schema(&document).is_ok());
+///
+/// // Valid: a regular expression the empty string fails
+/// let pattern = ParserDB::parse::<GenericDialect>("CREATE TABLE tables (name TEXT CHECK (name ~ '^[a-z_][a-z0-9_]*$'));").unwrap();
+/// assert!(constrainer.validate_schema(&pattern).is_ok());
 /// ```
 pub struct EmptyTextAllowed<DB>(std::marker::PhantomData<DB>);
 

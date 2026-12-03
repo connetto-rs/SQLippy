@@ -113,6 +113,7 @@ mod recursive_steps_over_unions;
 mod redundant_checks;
 mod redundant_terms;
 mod reference_id_suffixes;
+mod regex_text_columns;
 mod repeated_policy_calls;
 mod repeated_setting_reads;
 mod replica_identities;
