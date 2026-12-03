@@ -19,6 +19,7 @@ use crate::{
     rules::{
         index_support::{indexed, shape},
         key_support::key_pairs,
+        policy_support::{reads_row, walked_clauses},
     },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
@@ -36,7 +37,9 @@ rule_definition!(
     /// tenant column does, and is not reported. Neither is one a check of the
     /// referencing table reads in a form the referenced table does not
     /// declare, as a subtype discriminator does to limit which parents may be
-    /// referenced.
+    /// referenced, nor one a policy of the referencing table reads while
+    /// row-level security is enabled on it. A join would hand that policy's
+    /// decision to the policies of the referenced table.
     ///
     /// # Example
     ///
@@ -169,6 +172,28 @@ fn narrowed<DB: DatabaseLike>(
     Ok(false)
 }
 
+/// Whether `host` has row-level security enabled and a policy of it reads
+/// `column` in its `USING` or `WITH CHECK` clause.
+fn policed<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    host: &'db DB::Table,
+    column: &'db DB::Column,
+) -> Result<bool, LookupError> {
+    if !host.has_row_level_security(database)? {
+        return Ok(false);
+    }
+    for policy in host.policies(database)? {
+        for (_, clause) in walked_clauses(database, policy)? {
+            if let Some(expression) = clause
+                && reads_row(database, host, Some(column), expression)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl<DB: DatabaseLike> ForeignKeyRule for CopiedColumnThroughSuperkey<DB> {
     type Database = DB;
 
@@ -196,6 +221,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for CopiedColumnThroughSuperkey<DB> {
             if !primary_key.contains(&source)
                 && !keyed(database, host, column, foreign_key)?
                 && !narrowed(database, host, column, source, foreign_key)?
+                && !policed(database, host, column)?
             {
                 copied.push(format!("'{}'", column.column_name()));
             }
