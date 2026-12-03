@@ -285,21 +285,302 @@ fn postgresql_refuses_in_some_row_order_exactly_the_reported_keys() {
         ));
     }
     for (schema, orders, firing) in cases {
-        let mut refused: Vec<String> = orders
+        let reported = reported(&schema);
+        assert_refused_where_reported(&mut connection, &schema, &orders, firing, reported);
+    }
+}
+
+/// Asserts that `firing` violates exactly the keys among `reported` on
+/// `schema` holding the rows of some of `orders`, and succeeds holding the
+/// rows of another.
+fn assert_refused_where_reported(
+    connection: &mut PgConnection,
+    schema: &str,
+    orders: &[String],
+    firing: &str,
+    reported: Vec<String>,
+) {
+    let mut refused: Vec<String> = orders
+        .iter()
+        .filter_map(|rows| violated(connection, &format!("{schema}{rows}"), firing))
+        .collect();
+    refused.dedup();
+    let reported: Vec<String> = reported
+        .into_iter()
+        .map(|object| object.rsplit('.').next().expect("named key").to_owned())
+        .collect();
+    assert_eq!(refused, reported, "{schema}{firing}");
+    assert!(
+        orders
             .iter()
-            .filter_map(|rows| violated(&mut connection, &format!("{schema}{rows}"), firing))
-            .collect();
-        refused.dedup();
-        let reported: Vec<String> = reported(&schema)
+            .any(|rows| violated(connection, &format!("{schema}{rows}"), firing).is_none()),
+        "some order succeeds: {schema}{firing}"
+    );
+}
+
+const CLIENTS: &str =
+    "CREATE ROLE app; CREATE ROLE visitor; CREATE ROLE writers; GRANT writers TO app;";
+
+/// Level, object and message of every finding on `sql`, created after
+/// [`CLIENTS`], under a deployment declaring the app role `app` and the
+/// anonymous role `visitor`.
+fn client_findings(sql: &str) -> Vec<(Level, String, String)> {
+    let mut constrainer: GenericConstrainer<ParserDB> =
+        ImmediateKeyBetweenCascades::default().into();
+    constrainer.set_deployment(
+        Deployment::default()
+            .with_app_role("app")
+            .with_anonymous_role("visitor"),
+    );
+    findings(
+        &constrainer,
+        "immediate_key_between_cascades",
+        &format!("{CLIENTS}{sql}"),
+    )
+}
+
+/// The objects of every finding of [`client_findings`].
+fn reported_to_clients(sql: &str) -> Vec<String> {
+    client_findings(sql)
+        .into_iter()
+        .map(|(_, object, _)| object)
+        .collect()
+}
+
+/// `resources` copying the archive state of their parent through
+/// `resources_parent`, and `templates` copying the archive state of their
+/// own resource through a deferred key and its parent through
+/// `templates_project`, followed by `grants`.
+fn projects(grants: &str) -> String {
+    format!(
+        "CREATE TABLE resources (id INT PRIMARY KEY, parent_id INT, parent_archived BOOLEAN NOT NULL DEFAULT false,
+           archived BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, archived), UNIQUE (id, parent_id),
+           CONSTRAINT resources_parent FOREIGN KEY (parent_id, parent_archived) REFERENCES resources (id, archived) ON UPDATE CASCADE);
+         CREATE TABLE templates (id INT PRIMARY KEY, project_id INT NOT NULL, archived BOOLEAN NOT NULL DEFAULT false,
+           CONSTRAINT templates_archive FOREIGN KEY (id, archived) REFERENCES resources (id, archived) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
+           CONSTRAINT templates_project FOREIGN KEY (id, project_id) REFERENCES resources (id, parent_id) ON UPDATE CASCADE);
+         {grants}"
+    )
+}
+
+/// The rows of [`projects`], storing the parent resource `first` or after
+/// the resource of the template.
+fn projects_rows(first: bool) -> String {
+    let resources = if first {
+        "(1, NULL), (10, 1), (2, NULL)"
+    } else {
+        "(10, 1), (1, NULL), (2, NULL)"
+    };
+    format!(
+        "INSERT INTO resources (id, parent_id) VALUES {resources}; INSERT INTO templates VALUES (10, 1, false);"
+    )
+}
+
+/// [`chain`] with one hop, where `templates` copies `a` and `runs` copies
+/// `b` of `roots`, followed by `grants`.
+fn splitting(grants: &str) -> String {
+    format!(
+        "CREATE TABLE roots (id INT PRIMARY KEY, a BOOLEAN NOT NULL DEFAULT false, b BOOLEAN NOT NULL DEFAULT false,
+           UNIQUE (id, a), UNIQUE (id, b));
+         CREATE TABLE templates (id INT PRIMARY KEY, a BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, a),
+           FOREIGN KEY (id, a) REFERENCES roots (id, a) ON UPDATE CASCADE);
+         CREATE TABLE runs (id INT PRIMARY KEY, b BOOLEAN NOT NULL DEFAULT false,
+           FOREIGN KEY (id, b) REFERENCES roots (id, b) ON UPDATE CASCADE,
+           template_id INT NOT NULL, template_a BOOLEAN NOT NULL DEFAULT false,
+           CONSTRAINT run_template FOREIGN KEY (template_id, template_a) REFERENCES templates (id, a) ON UPDATE CASCADE);
+         {grants}"
+    )
+}
+
+/// [`chain`] with one hop, where `archived` of `roots` is generated from
+/// `archived_at`, followed by `grants`.
+fn archiving(grants: &str) -> String {
+    format!(
+        "CREATE TABLE roots (id INT PRIMARY KEY, label TEXT, archived_at TIMESTAMPTZ,
+           archived BOOLEAN NOT NULL GENERATED ALWAYS AS (archived_at IS NOT NULL) STORED, UNIQUE (id, archived));
+         CREATE TABLE templates (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, archived),
+           FOREIGN KEY (id, archived) REFERENCES roots (id, archived) ON UPDATE CASCADE);
+         CREATE TABLE runs (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false,
+           FOREIGN KEY (id, archived) REFERENCES roots (id, archived) ON UPDATE CASCADE,
+           template_id INT NOT NULL, template_archived BOOLEAN NOT NULL DEFAULT false,
+           CONSTRAINT run_template FOREIGN KEY (template_id, template_archived)
+             REFERENCES templates (id, archived) ON UPDATE CASCADE);
+         {grants}"
+    )
+}
+
+#[test]
+fn under_declared_client_roles_only_writes_one_of_them_may_make_are_followed() {
+    for (sql, expected) in [
+        (
+            projects("GRANT SELECT, UPDATE (archived, id) ON resources TO app;"),
+            &["templates.templates_project"][..],
+        ),
+        (
+            projects("GRANT SELECT, UPDATE (archived) ON resources TO app;"),
+            &[],
+        ),
+        (
+            projects("GRANT SELECT, UPDATE (archived, parent_id) ON resources TO app;"),
+            &[],
+        ),
+        (
+            splitting("GRANT UPDATE (a, b) ON roots TO app;"),
+            &["runs.run_template"],
+        ),
+        (
+            splitting("GRANT UPDATE (a, b) ON roots TO writers;"),
+            &["runs.run_template"],
+        ),
+        (
+            splitting("GRANT UPDATE ON roots TO PUBLIC;"),
+            &["runs.run_template"],
+        ),
+        // One statement runs as one role, which changes only one of the two copies.
+        (
+            splitting("GRANT UPDATE (a) ON roots TO app; GRANT UPDATE (b) ON roots TO visitor;"),
+            &[],
+        ),
+        (splitting("GRANT SELECT ON roots TO app;"), &[]),
+        (
+            archiving("GRANT UPDATE (archived_at) ON roots TO app;"),
+            &["runs.run_template"],
+        ),
+        (archiving("GRANT UPDATE (label) ON roots TO app;"), &[]),
+        (
+            format!("{} GRANT DELETE ON roots TO visitor;", deleting("SET NULL")),
+            &["holders.holder_target"],
+        ),
+        (
+            format!("{} GRANT UPDATE ON roots TO visitor;", deleting("SET NULL")),
+            &[],
+        ),
+    ] {
+        assert_eq!(reported_to_clients(&sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn without_declared_client_roles_every_write_is_followed() {
+    for (sql, expected) in [
+        (
+            projects("GRANT SELECT, UPDATE (archived) ON resources TO app;"),
+            "templates.templates_project",
+        ),
+        (
+            splitting("GRANT UPDATE (a) ON roots TO app; GRANT UPDATE (b) ON roots TO visitor;"),
+            "runs.run_template",
+        ),
+    ] {
+        assert_eq!(reported(&format!("{CLIENTS}{sql}")), [expected], "{sql}");
+    }
+}
+
+#[test]
+fn the_finding_names_the_client_roles_that_may_make_the_write() {
+    let messages = |sql: &str| -> Vec<String> {
+        client_findings(sql)
             .into_iter()
-            .map(|object| object.rsplit('.').next().expect("named key").to_owned())
-            .collect();
-        assert_eq!(refused, reported, "{schema}");
-        assert!(
-            orders.iter().any(
-                |rows| violated(&mut connection, &format!("{schema}{rows}"), firing).is_none()
+            .map(|(_, _, message)| message)
+            .collect()
+    };
+    let [message] = &messages(&splitting(
+        "GRANT UPDATE (a, b) ON roots TO app; GRANT UPDATE (a) ON roots TO visitor;",
+    ))[..] else {
+        panic!("one finding expected");
+    };
+    assert!(
+        message.starts_with("An update of 'roots' by 'app' rewrites rows of 'runs' through referential actions in the same round as"),
+        "{message}"
+    );
+    let [message] = &messages(&format!(
+        "{} GRANT DELETE ON roots TO app, visitor;",
+        deleting("SET NULL")
+    ))[..] else {
+        panic!("one finding expected");
+    };
+    assert!(
+        message
+            .starts_with("A delete from 'roots' by 'app' or 'visitor' rewrites rows of 'holders'"),
+        "{message}"
+    );
+}
+
+#[test]
+fn postgresql_refuses_in_some_row_order_exactly_the_keys_reported_to_clients() {
+    let (_container, mut connection) = crate::live_catalog::postgres();
+    connection
+        .batch_execute(CLIENTS)
+        .expect("roles are created");
+    let as_role = |role: &str, rewrite: &str, statement: &str| {
+        format!("{rewrite} SET ROLE {role}; {statement}; RESET ROLE;")
+    };
+    let projects_orders = [projects_rows(true), projects_rows(false)];
+    let chain_orders = [chain_rows(1, true), chain_rows(1, false)];
+    let rewrite_templates = "UPDATE templates SET id = id;";
+    let rewrite_runs = "UPDATE runs SET id = id;";
+    let cases = [
+        (
+            projects("GRANT SELECT, UPDATE (archived, id) ON resources TO app;"),
+            &projects_orders,
+            as_role(
+                "app",
+                rewrite_templates,
+                "UPDATE resources SET id = CASE WHEN id = 1 THEN 1001 ELSE id END, archived = CASE WHEN id = 10 THEN true ELSE archived END",
             ),
-            "some order succeeds: {schema}"
+        ),
+        (
+            projects("GRANT SELECT, UPDATE (archived) ON resources TO app;"),
+            &projects_orders,
+            as_role(
+                "app",
+                rewrite_templates,
+                "UPDATE resources SET archived = NOT archived",
+            ),
+        ),
+        (
+            projects("GRANT SELECT, UPDATE (archived, parent_id) ON resources TO app;"),
+            &projects_orders,
+            as_role(
+                "app",
+                rewrite_templates,
+                "UPDATE resources SET archived = CASE WHEN id = 1 THEN true ELSE archived END, parent_id = CASE WHEN id = 10 THEN 2 ELSE parent_id END",
+            ),
+        ),
+        (
+            splitting("GRANT UPDATE (a, b) ON roots TO app;"),
+            &chain_orders,
+            as_role("app", rewrite_runs, "UPDATE roots SET a = true, b = true"),
+        ),
+        (
+            splitting("GRANT UPDATE (a) ON roots TO app; GRANT UPDATE (b) ON roots TO visitor;"),
+            &chain_orders,
+            as_role("app", rewrite_runs, "UPDATE roots SET a = true"),
+        ),
+        (
+            splitting("GRANT UPDATE (a) ON roots TO app; GRANT UPDATE (b) ON roots TO visitor;"),
+            &chain_orders,
+            as_role("visitor", rewrite_runs, "UPDATE roots SET b = true"),
+        ),
+        (
+            archiving("GRANT UPDATE (archived_at) ON roots TO app;"),
+            &chain_orders,
+            as_role("app", rewrite_runs, "UPDATE roots SET archived_at = now()"),
+        ),
+        (
+            archiving("GRANT UPDATE (label) ON roots TO app;"),
+            &chain_orders,
+            as_role("app", rewrite_runs, "UPDATE roots SET label = 'moved'"),
+        ),
+    ];
+    for (schema, orders, firing) in cases {
+        let reported = reported_to_clients(&schema);
+        assert_refused_where_reported(
+            &mut connection,
+            &format!("GRANT USAGE ON SCHEMA case_under_test TO PUBLIC; {schema}"),
+            orders,
+            &firing,
+            reported,
         );
     }
 }
