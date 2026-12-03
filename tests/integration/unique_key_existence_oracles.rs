@@ -1848,6 +1848,17 @@ fn a_restrictive_read_a_deferred_key_the_writer_may_break_is_reported() {
             deferred(),
             granting("GRANT UPDATE (organization_id) ON resources TO app;"),
         ],
+        // `SET DEFAULT` points the grant at the default resource, which the
+        // commit checks only later.
+        vec![
+            (
+                DEFERRED_RESOURCE.0,
+                DEFERRED_RESOURCE
+                    .1
+                    .replace(" DEFERRABLE", " ON UPDATE SET DEFAULT DEFERRABLE"),
+            ),
+            granting("GRANT UPDATE (organization_id) ON resources TO app;"),
+        ],
         // A deleted resource may come back with another organization.
         vec![
             deferred(),
