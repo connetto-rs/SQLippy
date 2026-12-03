@@ -294,3 +294,114 @@ fn tenant_keys_of_different_lengths_are_never_equal() {
     .unwrap();
     assert!(constrainer.validate_schema(&schema).is_err());
 }
+
+const ACCEPTANCES: &str = "CREATE TABLE installations (namespace_id UUID NOT NULL, id UUID NOT NULL,
+    organization_namespace_id UUID NOT NULL, organization_id UUID NOT NULL,
+    PRIMARY KEY (namespace_id, id),
+    UNIQUE (organization_namespace_id, organization_id, namespace_id, id),
+    UNIQUE (organization_id, namespace_id, id));
+CREATE TABLE acceptances (installation_namespace_id UUID NOT NULL, installation_id UUID NOT NULL,
+    organization_namespace_id UUID NOT NULL, organization_id UUID NOT NULL, table_name TEXT NOT NULL,
+    PRIMARY KEY (installation_namespace_id, installation_id, table_name),
+    FOREIGN KEY (organization_namespace_id, organization_id, installation_namespace_id, installation_id)
+      REFERENCES installations (organization_namespace_id, organization_id, namespace_id, id));";
+
+const ACCEPTANCE_JOIN: &str = "SELECT acceptance.table_name FROM acceptances acceptance
+    JOIN installations installation ON installation.namespace_id = acceptance.installation_namespace_id
+      AND installation.id = acceptance.installation_id
+    WHERE acceptance.installation_namespace_id = target_namespace
+      AND acceptance.installation_id = target_installation";
+
+/// Checks `body` over `schema` with composite tenant keys on both tables.
+fn acceptance_reported(schema: &str, body: &str) -> bool {
+    let tenant = ["organization_namespace_id", "organization_id"];
+    let mut constrainer: GenericConstrainer<ParserDB> = CrossTenantCap::default().into();
+    constrainer.set_deployment(
+        Deployment::default()
+            .with_tenant_key("public", "installations", tenant)
+            .with_tenant_key("public", "acceptances", tenant),
+    );
+    let schema = ParserDB::parse::<PostgreSqlDialect>(&format!(
+        "{schema} CREATE FUNCTION accepted_tables(target_namespace UUID, target_installation UUID)
+           RETURNS SETOF TEXT LANGUAGE sql AS $$ {body} $$;"
+    ))
+    .unwrap();
+    constrainer.validate_schema(&schema).is_err()
+}
+
+#[test]
+fn enforced_foreign_key_binds_tenant_of_joined_unique_row() {
+    assert!(!acceptance_reported(ACCEPTANCES, ACCEPTANCE_JOIN));
+    assert!(!acceptance_reported(
+        ACCEPTANCES,
+        "SELECT acceptance.table_name FROM installations installation
+           JOIN acceptances acceptance ON acceptance.installation_namespace_id = installation.namespace_id
+             AND acceptance.installation_id = installation.id
+           WHERE installation.namespace_id = target_namespace AND installation.id = target_installation"
+    ));
+    for join in [
+        "installation.id = acceptance.installation_id",
+        "installation.namespace_id = acceptance.installation_id
+           AND installation.id = acceptance.installation_namespace_id",
+    ] {
+        let body = ACCEPTANCE_JOIN.replace(
+            "installation.namespace_id = acceptance.installation_namespace_id
+      AND installation.id = acceptance.installation_id",
+            join,
+        );
+        assert!(acceptance_reported(ACCEPTANCES, &body), "{join}");
+    }
+}
+
+#[test]
+fn tenant_foreign_key_must_check_every_joined_row() {
+    let key = "FOREIGN KEY (organization_namespace_id, organization_id, installation_namespace_id, installation_id)
+      REFERENCES installations (organization_namespace_id, organization_id, namespace_id, id)";
+    let nullable_tenant = (
+        "organization_id UUID NOT NULL, table_name",
+        "organization_id UUID, table_name",
+    );
+    for edits in [
+        vec![(key, &*format!("{key} DEFERRABLE"))],
+        vec![(
+            "PRIMARY KEY (namespace_id, id),",
+            "PRIMARY KEY (namespace_id, id) DEFERRABLE,",
+        )],
+        vec![nullable_tenant],
+        vec![(
+            key,
+            "FOREIGN KEY (installation_namespace_id, installation_id) REFERENCES installations (namespace_id, id)",
+        )],
+        vec![(
+            "REFERENCES installations (organization_namespace_id, organization_id, namespace_id, id));",
+            "REFERENCES installations (organization_namespace_id, organization_id, namespace_id, id));
+             CREATE TABLE archived_installations () INHERITS (installations);",
+        )],
+    ] {
+        let schema = edits
+            .iter()
+            .fold(ACCEPTANCES.to_owned(), |schema, (from, to)| schema.replace(from, to));
+        assert!(acceptance_reported(&schema, ACCEPTANCE_JOIN), "{edits:?}");
+    }
+    let match_full = ACCEPTANCES
+        .replace(nullable_tenant.0, nullable_tenant.1)
+        .replace(key, &format!("{key} MATCH FULL"));
+    assert!(!acceptance_reported(&match_full, ACCEPTANCE_JOIN));
+}
+
+#[test]
+fn foreign_key_and_join_equalities_combine_per_tenant_column() {
+    let schema = ACCEPTANCES.replace(
+        "FOREIGN KEY (organization_namespace_id, organization_id, installation_namespace_id, installation_id)
+      REFERENCES installations (organization_namespace_id, organization_id, namespace_id, id)",
+        "FOREIGN KEY (organization_id, installation_namespace_id, installation_id)
+      REFERENCES installations (organization_id, namespace_id, id)",
+    );
+    assert!(acceptance_reported(&schema, ACCEPTANCE_JOIN));
+    assert!(!acceptance_reported(
+        &schema,
+        &format!(
+            "{ACCEPTANCE_JOIN} AND installation.organization_namespace_id = acceptance.organization_namespace_id"
+        )
+    ));
+}

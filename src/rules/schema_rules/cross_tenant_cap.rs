@@ -4,7 +4,7 @@ use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
-    traits::{ColumnLike, DatabaseLike, FunctionLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
     Expr, Ident, JoinConstraint, Query, Select, TableAlias, TableFactor, TableWithJoins, Visitor,
@@ -20,6 +20,9 @@ use crate::{
         cte_support::{WithScopes, join_constraint, same_name, stored_column, stored_table},
         function_body_support::{function_body, parameter},
         grant_support::schema_of,
+        key_support::{
+            checked_each_statement, checked_whenever_set, equality_keys, key_pairs, no_inheritors,
+        },
         policy_support::{conjuncts, equated, unwrapped},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -34,6 +37,12 @@ struct TenantRelation<'query, 'database, DB: DatabaseLike> {
     from: &'query TableWithJoins,
     position: usize,
 }
+
+/// Pairs of a column of one relation and the column of another it equals.
+type EqualColumns<'database, DB> = Vec<(
+    &'database <DB as DatabaseLike>::Column,
+    &'database <DB as DatabaseLike>::Column,
+)>;
 
 /// Resolves a column against one relation instance.
 fn column<'database, DB: DatabaseLike>(
@@ -153,24 +162,111 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
 
     /// Whether the select equates every column of the tenant key of `first`
     /// with the column in the same position of the tenant key of `second`,
-    /// through a `USING` or `NATURAL` join or one of the equality `pairs`.
+    /// directly or through a foreign key between their tables.
     fn tenants_equal(
         &self,
         pairs: &[(&Expr, &Expr)],
-        first: &TenantRelation<'_, '_, DB>,
-        second: &TenantRelation<'_, '_, DB>,
+        first: &TenantRelation<'_, 'database, DB>,
+        second: &TenantRelation<'_, 'database, DB>,
     ) -> Result<bool, LookupError> {
         if first.tenant.len() != second.tenant.len() {
             return Ok(false);
         }
+        let mut bound = None;
         for (first_key, second_key) in first.tenant.iter().zip(second.tenant) {
-            if !self.implicit_equality((first, first_key), (second, second_key))?
-                && !self.explicit_equality(pairs, (first, first_key), (second, second_key))?
-            {
+            if self.columns_equal(pairs, (first, first_key), (second, second_key))? {
+                continue;
+            }
+            if bound.is_none() {
+                bound = Some(self.bound_by_reference(pairs, first, second)?);
+            }
+            if !bound.iter().flatten().any(|(first_column, second_column)| {
+                first_column.stored_column_name() == first_key.as_str()
+                    && second_column.stored_column_name() == second_key.as_str()
+            }) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// The `(first column, second column)` pairs of every foreign key between
+    /// the tables of `first` and `second` that makes each joined row of the
+    /// referenced table the row the other one references. Such a key is
+    /// checked at the end of every statement and checks every row whose
+    /// joined columns hold values, and the select equates its pairs over a
+    /// unique key of a referenced table no table inherits from.
+    fn bound_by_reference(
+        &self,
+        pairs: &[(&Expr, &Expr)],
+        first: &TenantRelation<'_, 'database, DB>,
+        second: &TenantRelation<'_, 'database, DB>,
+    ) -> Result<EqualColumns<'database, DB>, LookupError> {
+        let mut bound = Vec::new();
+        for (host, referenced, host_first) in [(first, second, true), (second, first, false)] {
+            if !no_inheritors(self.database, referenced.table)? {
+                continue;
+            }
+            for foreign_key in host.table.foreign_keys(self.database)? {
+                if foreign_key.referenced_table(self.database)? != referenced.table
+                    || !checked_each_statement(self.database, foreign_key)?
+                {
+                    continue;
+                }
+                let key_pairs = key_pairs(self.database, foreign_key)?;
+                let mut joined = Vec::new();
+                for &(host_column, referenced_column) in &key_pairs {
+                    if self.columns_equal(
+                        pairs,
+                        (host, &host_column.stored_column_name()),
+                        (referenced, &referenced_column.stored_column_name()),
+                    )? {
+                        joined.push((host_column, referenced_column));
+                    }
+                }
+                if joined.is_empty()
+                    || !equality_keys(self.database, referenced.table)?
+                        .iter()
+                        .any(|key| {
+                            key.iter().all(|column| {
+                                joined
+                                    .iter()
+                                    .any(|(_, referenced_column)| referenced_column == column)
+                            })
+                        })
+                {
+                    continue;
+                }
+                let hosts: Vec<&DB::Column> = joined.iter().map(|&(host, _)| host).collect();
+                if checked_whenever_set(self.database, foreign_key, &hosts)? {
+                    bound.extend(
+                        key_pairs
+                            .into_iter()
+                            .map(|(host_column, referenced_column)| {
+                                if host_first {
+                                    (host_column, referenced_column)
+                                } else {
+                                    (referenced_column, host_column)
+                                }
+                            }),
+                    );
+                }
+            }
+        }
+        Ok(bound)
+    }
+
+    /// Whether the select equates column `first_key` of `first` with column
+    /// `second_key` of `second`, through a `USING` or `NATURAL` join or one
+    /// of the equality `pairs`.
+    fn columns_equal(
+        &self,
+        pairs: &[(&Expr, &Expr)],
+        first: (&TenantRelation<'_, '_, DB>, &str),
+        second: (&TenantRelation<'_, '_, DB>, &str),
+    ) -> Result<bool, LookupError> {
+        Ok(self.implicit_equality(first, second)?
+            || self.explicit_equality(pairs, first, second)?)
     }
 
     /// Whether one of the equality `pairs` equates column `first_key` of the
@@ -272,6 +368,11 @@ impl<DB: DatabaseLike> Visitor for TenantJoins<'_, '_, DB> {
 
 /// Reports request-selected tenant rows joined without matching tenant keys, allowing another tenant's cap to change authorization.
 ///
+/// A tenant column also matches when an enforced, not deferrable foreign key
+/// between the two tables pairs it and the join equates key columns covering
+/// a unique key of the referenced table, since the joined row is then the
+/// referenced row and carries the referencing row's tenant.
+///
 /// The rule does not run on SQLite, which has no stored functions.
 ///
 /// ```rust
@@ -351,7 +452,7 @@ impl<DB: DatabaseLike> SchemaRule for CrossTenantCap<DB> {
                 node.walk(&mut visitor).break_value().map_or(Ok(()), Err)
             })?;
             if let Some([first, second]) = visitor.found {
-                reporter.function(function, format!("Function '{}' joins request-selected table '{}' with table '{}' without matching their declared tenant keys.", signature(function, database), first.table_name(), second.table_name()), "Equate both declared tenant keys in a conjunct of the join or filter.".to_owned())?;
+                reporter.function(function, format!("Function '{}' joins request-selected table '{}' with table '{}' without matching their declared tenant keys.", signature(function, database), first.table_name(), second.table_name()), "Equate both declared tenant keys in a conjunct of the join or filter, or join on a unique key through a foreign key that pairs them.".to_owned())?;
             }
         }
         Ok(())
