@@ -1,14 +1,17 @@
 //! The row a subtype table's foreign key references in its parent table,
 //! inserted by a row-level `BEFORE INSERT` trigger of the subtype table from
 //! `NEW`'s key, which a deferred constraint trigger on the parent table
-//! refuses at commit while no subtype row holds its key.
+//! refuses at commit while no subtype row holds its key, or which a subtype
+//! row holds the key of whenever an `ON CONFLICT` clause skips the insert.
 
 use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
     structs::ConstraintDeferral,
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike, TriggerLike},
+    traits::{
+        ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, TableIndexLike, TableLike, TriggerLike,
+    },
     utils::scalar_family::ScalarFamily,
 };
 use sqlparser::ast::{
@@ -24,7 +27,7 @@ use crate::rules::{
     closed_set_support::{Identity, checked_values, identity, kept_literal},
     cte_support::stored_table,
     function_reach_support::Reach,
-    key_support::{KeyPairs, equality_keys, key_pairs},
+    key_support::{KeyPairs, equality_keys, key_pairs, no_inheritors},
     null_support::may_hold_null,
     plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
     policy_read_support::reads_every_row,
@@ -118,8 +121,28 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// column, failing when a row already holds the key or, when `skips`,
     /// doing nothing then.
     pub(crate) fn inserts(&self, statement: &Statement, skips: bool) -> bool {
+        self.keyed_source(statement, skips)
+            .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)))
+    }
+
+    /// The source of `statement` when it inserts into the referenced table
+    /// the row holding `NEW`'s value of each host column in its referenced
+    /// column or nothing, failing or doing nothing when a row already holds
+    /// the key. The source is one `VALUES` row or a `SELECT` whose every row
+    /// projects those values, so a second row it yields is the row the first
+    /// one inserted.
+    pub(crate) fn writes<'s>(&self, statement: &'s Statement) -> Option<&'s Query> {
+        self.keyed_source(statement, true)
+    }
+
+    /// The source of `statement` when it inserts into the referenced table
+    /// rows holding `NEW`'s value of each host column in its referenced
+    /// column, from one `VALUES` row or a `SELECT` projecting no wildcard,
+    /// failing when a row already holds the key or, when `skips`, doing
+    /// nothing then.
+    fn keyed_source<'s>(&self, statement: &'s Statement, skips: bool) -> Option<&'s Query> {
         let Statement::Insert(insert) = statement else {
-            return false;
+            return None;
         };
         let conflict = match &insert.on {
             None => true,
@@ -129,10 +152,31 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             })) => skips,
             Some(_) => false,
         };
-        if let TableObject::TableName(name) = &insert.table
-            && let Some(source) = insert.source.as_deref()
-            && let SetExpr::Values(values) = source.body.as_ref()
-            && let [values] = values.rows.as_slice()
+        let TableObject::TableName(name) = &insert.table else {
+            return None;
+        };
+        let source = insert.source.as_deref()?;
+        let shaped = match source.body.as_ref() {
+            SetExpr::Values(values) => values.rows.len() == 1,
+            SetExpr::Select(select) => select.projection.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                )
+            }),
+            _ => false,
+        };
+        let value = |at: usize| match source.body.as_ref() {
+            SetExpr::Values(values) => values.rows.first()?.get(at),
+            SetExpr::Select(select) => match select.projection.get(at)? {
+                SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => {
+                    Some(value)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let keyed = shaped
             && conflict
             && insert.or.is_none()
             && !insert.ignore
@@ -143,8 +187,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                 stored_table(self.database, name, None),
                 Ok(Some(table)) if table == self.referenced
             )
-        {
-            return self.pairs.iter().all(|&(host, referenced)| {
+            && self.pairs.iter().all(|&(host, referenced)| {
                 let at = if insert.columns.is_empty() {
                     self.order.iter().position(|column| *column == referenced)
                 } else {
@@ -156,11 +199,10 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                             .is_some_and(|ident| names_column(referenced, ident))
                     })
                 };
-                at.and_then(|at| values.get(at))
+                at.and_then(value)
                     .is_some_and(|value| self.field(value, true) == Some(host))
             });
-        }
-        false
+        keyed.then_some(source)
     }
 
     /// Whether an enabled deferred constraint trigger on the referenced
@@ -217,6 +259,47 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             .map(|(host, _)| host.stored_column_name())
             .collect();
         before_triggers_leave(self.database, self.table, fires_on_insert, &hosts)
+    }
+
+    /// Whether every insert into the subtype table an `ON CONFLICT` clause
+    /// skips leaves a subtype row holding the skipped row's value of each
+    /// host column, which then references the row written from `NEW`'s key,
+    /// whether the write inserted it or found it. No host column holds
+    /// `NULL`, and every unique key of the table, partial or over
+    /// expressions, has each host column no check pins as a plain key
+    /// column. An exclusion constraint, whose operators need not compare by
+    /// equality, or an inheriting table, whose own keys a row inserted there
+    /// conflicts on, may skip the insert otherwise.
+    pub(crate) fn skip_leaves_reference(&self) -> Result<bool, LookupError> {
+        if self
+            .table
+            .exclusion_indices(self.database)?
+            .next()
+            .is_some()
+            || !no_inheritors(self.database, self.table)?
+        {
+            return Ok(false);
+        }
+        let mut unpinned = Vec::new();
+        for &(host, referenced) in &self.pairs {
+            if may_hold_null(self.database, host)? {
+                return Ok(false);
+            }
+            if !self.pinned.iter().any(|pin| pin.column == referenced) {
+                unpinned.push(host);
+            }
+        }
+        for index in self.table.unique_indices(self.database)? {
+            if !keyed_by(self.database, index, &unpinned)? {
+                return Ok(false);
+            }
+        }
+        for index in self.table.indices(self.database)? {
+            if index.is_unique() && !keyed_by(self.database, index, &unpinned)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether a referenced row can neither outlive the subtype row
@@ -652,6 +735,31 @@ fn fires_on_every_update<T: TriggerLike>(trigger: &T) -> bool {
         .events()
         .iter()
         .any(|event| matches!(event, TriggerEvent::Update(columns) if columns.is_empty()))
+}
+
+/// Whether each of `columns` is a key of `index` naming the column alone,
+/// so two rows conflicting on the index hold one value in it.
+fn keyed_by<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
+    database: &DB,
+    index: &I,
+    columns: &[&DB::Column],
+) -> Result<bool, LookupError> {
+    fn plain<C: ColumnLike>(expression: &Expr, column: &C) -> bool {
+        match expression {
+            Expr::Nested(inner) => plain(inner, column),
+            Expr::Identifier(ident) => names_column(column, ident),
+            _ => false,
+        }
+    }
+    for column in columns {
+        if !index
+            .keys(database)?
+            .any(|key| plain(key.expression(), *column))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `column` is the one `ident` names.
