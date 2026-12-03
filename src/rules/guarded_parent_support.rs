@@ -15,9 +15,10 @@ use sql_traits::{
     utils::scalar_family::ScalarFamily,
 };
 use sqlparser::ast::{
-    BinaryOperator, Delete, Expr, FromTable, GroupByExpr, Ident, InTarget, Insert, ObjectNamePart,
-    OnConflict, OnConflictAction, OnInsert, Query, Select, SelectItem, SetExpr, Statement,
-    TableFactor, TableInheritance, TableObject, TriggerEvent, TriggerPeriod, UnaryOperator, Visit,
+    BinaryOperator, ConflictTarget, Delete, Expr, FromTable, GroupByExpr, Ident, InTarget, Insert,
+    ObjectNamePart, OnConflict, OnConflictAction, OnInsert, Query, Select, SelectItem, SetExpr,
+    Statement, TableFactor, TableInheritance, TableObject, TriggerEvent, TriggerPeriod,
+    UnaryOperator, Visit,
 };
 use sqlparser_plpgsql::embedded::{
     AliasTarget, Block, DeclarationKind, Loop, LoopControl, Node, NodeKind, Target,
@@ -256,6 +257,62 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             .map(|(host, _)| host.stored_column_name())
             .collect();
         before_triggers_leave(self.database, self.table, fires_on_insert, &hosts)
+    }
+
+    /// Whether every row inserted into the subtype table references, once
+    /// its statement ends, a row of the referenced table holding the row's
+    /// value of each host column in its referenced column, whatever the
+    /// deferral of the key. An enabled row-level `AFTER INSERT` trigger of
+    /// the subtype table without a `WHEN` condition and not deferrable runs,
+    /// on every path that returns, an insert [`Self::inserts_or_finds`]
+    /// accepts, and no `BEFORE INSERT` row trigger of the referenced table
+    /// may rewrite the row it inserts.
+    pub(crate) fn written_after_insert(&self) -> Result<bool, LookupError> {
+        for trigger in self.referenced.triggers(self.database)? {
+            if row_trigger(trigger, TriggerPeriod::Before)
+                && fires_on_insert(trigger)
+                && fires_for_clients(self.database, trigger)?
+            {
+                return Ok(false);
+            }
+        }
+        for trigger in self.table.triggers(self.database)? {
+            if row_trigger(trigger, TriggerPeriod::After)
+                && fires_on_insert(trigger)
+                && trigger.condition().is_none()
+                && trigger
+                    .deferral()
+                    .is_none_or(|deferral| deferral == ConstraintDeferral::NotDeferrable)
+                && fires_for_clients(self.database, trigger)?
+                && let Some(block) = trigger.function(self.database).and_then(plpgsql_block)
+                && always_runs(&block, "new", |statement| self.inserts_or_finds(statement))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `statement` inserts one `VALUES` row into the referenced
+    /// table holding `NEW`'s value of each host column in its referenced
+    /// column, failing when a row already holds a key, or doing nothing when
+    /// a row already holds those values in every referenced column, as a
+    /// conflict target naming each of them tells.
+    fn inserts_or_finds(&self, statement: &Statement) -> bool {
+        let Statement::Insert(insert) = statement else {
+            return false;
+        };
+        let found = match &insert.on {
+            None => true,
+            Some(OnInsert::OnConflict(OnConflict {
+                conflict_target: Some(ConflictTarget::Columns { columns, .. }),
+                action: OnConflictAction::DoNothing,
+            })) => self.pairs.iter().all(|(_, referenced)| {
+                columns.iter().any(|ident| names_column(*referenced, ident))
+            }),
+            Some(_) => false,
+        };
+        found && self.inserts(statement, true)
     }
 
     /// Whether every insert into the subtype table an `ON CONFLICT` clause

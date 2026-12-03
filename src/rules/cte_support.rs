@@ -15,11 +15,15 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    Cte, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select,
-    SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, Visit, Visitor,
+    BinaryOperator, Cte, Expr, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    TableAlias, TableFactor, TableWithJoins, Visit, Visitor, With,
 };
 
-use crate::rules::policy_support::{conjuncts, equated, unnested};
+use crate::rules::{
+    plpgsql_flow_support::rows_query,
+    policy_support::{conjuncts, equated, unnested},
+};
 
 /// The `WITH` items visible where a walk over a query stands, scoped as
 /// PostgreSQL scopes them.
@@ -219,6 +223,9 @@ pub(crate) struct RecursiveItem<'q> {
     pub(crate) seed: &'q SetExpr,
     /// The recursive term.
     pub(crate) term: &'q Select,
+    /// The recursive term as written, [`Self::term`] maybe within
+    /// parenthesized queries.
+    pub(crate) written: &'q SetExpr,
     /// The name the recursive term reads the working table by.
     pub(crate) working: &'q Ident,
     /// The item's output column names by position, `None` where the
@@ -262,30 +269,158 @@ impl<'q> RecursiveItem<'q> {
                 },
                 _ => None,
             })?;
-        let columns = if item.alias.columns.is_empty() {
-            leftmost_select(left)
-                .and_then(|anchor| {
-                    anchor
-                        .projection
-                        .iter()
-                        .map(|output| output_expression(output).map(|_| output_name(output)))
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            item.alias
-                .columns
-                .iter()
-                .map(|column| Some(&column.name))
-                .collect()
-        };
         Some(Self {
             keeps_duplicates,
             seed: left,
             term,
+            written: right,
             working,
-            columns,
+            columns: item_columns(item),
         })
+    }
+
+    /// A query returning a row whenever the recursive term returns one while
+    /// the item holds the rows of its non-recursive term alone, so that
+    /// PostgreSQL stops after that term when it returns none. The query reads
+    /// the term's other relations under `with`, the clause holding `item`
+    /// with `item` reduced to its non-recursive term, and keeps the term's
+    /// conditions. The equalities of a working table column with an
+    /// expression over the other relations become one membership test of
+    /// their expressions in the item's columns when they equate each column
+    /// once, and one test per equality otherwise. `None` unless neither the
+    /// item nor the term writes a `WITH` of its own, and the term is a
+    /// `SELECT` with no `GROUP BY` and no `HAVING`, joins its relations by
+    /// inner joins with `ON`, reads the working table under no column
+    /// aliases, and reads it in one such equality at least and in no other
+    /// condition.
+    pub(crate) fn first_round(&self, item: &Cte, with: &With) -> Option<Query> {
+        let [from] = self.term.from.as_slice() else {
+            return None;
+        };
+        let (working, others): (Vec<&TableFactor>, Vec<&TableFactor>) = iter::once(&from.relation)
+            .chain(from.joins.iter().map(|join| &join.relation))
+            .partition(|factor| {
+                matches!(factor, TableFactor::Table { name, .. } if matches!(
+                    name.0.as_slice(),
+                    [ObjectNamePart::Identifier(written)]
+                        if same_name(written, &item.alias.name)
+                ))
+            });
+        if item.query.with.is_some()
+            || writes_with(self.written)
+            || self.term.having.is_some()
+            || !matches!(
+                &self.term.group_by,
+                GroupByExpr::Expressions(grouped, modifiers)
+                    if grouped.is_empty() && modifiers.is_empty()
+            )
+            || !matches!(
+                working.as_slice(),
+                [TableFactor::Table { alias, .. }]
+                    if alias.as_ref().is_none_or(|alias| alias.columns.is_empty())
+            )
+            || !from.joins.iter().all(|join| {
+                matches!(
+                    join.join_operator,
+                    JoinOperator::Join(JoinConstraint::On(_))
+                        | JoinOperator::Inner(JoinConstraint::On(_))
+                )
+            })
+        {
+            return None;
+        }
+        let others: Vec<TableWithJoins> = others
+            .into_iter()
+            .map(|factor| TableWithJoins {
+                relation: factor.clone(),
+                joins: Vec::new(),
+            })
+            .collect();
+        let mut kept = Vec::new();
+        let mut equalities = Vec::new();
+        for condition in self.conditions() {
+            if !self.reads_working(condition) {
+                kept.push(condition.clone());
+                continue;
+            }
+            let pairs = equated(condition);
+            if pairs.is_empty() {
+                return None;
+            }
+            for (left, right) in pairs {
+                equalities.push([(left, right), (right, left)].into_iter().find_map(
+                    |(working, other)| {
+                        let column = self.working_column(working)?;
+                        let position = self.position(column)?;
+                        (!self.reads_working(other)).then_some((position, column, other))
+                    },
+                )?);
+            }
+        }
+        if equalities.is_empty() {
+            return None;
+        }
+        equalities.sort_by_key(|(position, ..)| *position);
+        let groups = if equalities
+            .iter()
+            .map(|(position, ..)| *position)
+            .eq(0..self.columns.len())
+        {
+            vec![equalities]
+        } else {
+            equalities
+                .into_iter()
+                .map(|equality| vec![equality])
+                .collect()
+        };
+        kept.extend(
+            groups
+                .into_iter()
+                .map(|group| membership_test(group, working[0])),
+        );
+        let selection = kept.into_iter().reduce(|left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinaryOperator::And,
+            right: Box::new(right),
+        })?;
+        let mut query = rows_query(Vec::new(), others, Some(selection));
+        query.with = Some(self.seed_only(item, with));
+        Some(query)
+    }
+
+    /// The clause `with` with `item` reduced to its non-recursive term.
+    fn seed_only(&self, item: &Cte, with: &With) -> With {
+        With {
+            with_token: with.with_token.clone(),
+            recursive: with.recursive,
+            cte_tables: with
+                .cte_tables
+                .iter()
+                .map(|other| {
+                    if !ptr::eq(other, item) {
+                        return other.clone();
+                    }
+                    Cte {
+                        alias: other.alias.clone(),
+                        query: Box::new(Query {
+                            with: None,
+                            body: Box::new(self.seed.clone()),
+                            order_by: None,
+                            limit_clause: None,
+                            fetch: None,
+                            locks: Vec::new(),
+                            for_clause: None,
+                            settings: None,
+                            format_clause: None,
+                            pipe_operators: Vec::new(),
+                        }),
+                        from: other.from.clone(),
+                        materialized: other.materialized,
+                        closing_paren_token: other.closing_paren_token.clone(),
+                    }
+                })
+                .collect(),
+        }
     }
 
     /// The working table column `expression` reads as it stands.
@@ -426,6 +561,28 @@ impl<'q> RecursiveItem<'q> {
                             .map(|column| (column, working))
                     })
             })
+            .collect()
+    }
+}
+
+/// The output column names of `item` by position, `None` where its query
+/// leaves one unnamed.
+pub(crate) fn item_columns(item: &Cte) -> Vec<Option<&Ident>> {
+    if item.alias.columns.is_empty() {
+        leftmost_select(&item.query.body)
+            .and_then(|anchor| {
+                anchor
+                    .projection
+                    .iter()
+                    .map(|output| output_expression(output).map(|_| output_name(output)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        item.alias
+            .columns
+            .iter()
+            .map(|column| Some(&column.name))
             .collect()
     }
 }
@@ -662,6 +819,45 @@ fn single_select(body: &SetExpr) -> Option<&Select> {
         SetExpr::Query(query) => single_select(&query.body),
         _ => None,
     }
+}
+
+/// The test that the expressions of `group`, each paired with a column of
+/// the item `working` reads, match those columns of one row of the item.
+fn membership_test(group: Vec<(usize, &Ident, &Expr)>, working: &TableFactor) -> Expr {
+    let (columns, mut tested): (Vec<SelectItem>, Vec<Expr>) = group
+        .into_iter()
+        .map(|(_, column, other)| {
+            (
+                SelectItem::UnnamedExpr(Expr::Identifier(column.clone())),
+                other.clone(),
+            )
+        })
+        .unzip();
+    let tested = if tested.len() == 1 {
+        tested.remove(0)
+    } else {
+        Expr::Tuple(tested)
+    };
+    let read = rows_query(
+        columns,
+        vec![TableWithJoins {
+            relation: working.clone(),
+            joins: Vec::new(),
+        }],
+        None,
+    );
+    Expr::In {
+        expr: Box::new(tested),
+        target: InTarget::Subquery(Box::new(read)),
+        negated: false,
+        global: false,
+    }
+}
+
+/// Whether `body` is a parenthesized query writing its own `WITH`, around
+/// a `SELECT` or another such query.
+fn writes_with(body: &SetExpr) -> bool {
+    matches!(body, SetExpr::Query(query) if query.with.is_some() || writes_with(&query.body))
 }
 
 /// The `SELECT` that names the columns of a set expression.
