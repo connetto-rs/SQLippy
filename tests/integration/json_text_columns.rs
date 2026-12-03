@@ -6,28 +6,11 @@
 use sqlippy::prelude::*;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 
-/// Objects of every finding of `constrainer` over `sql` parsed in `D`,
-/// sorted.
-fn raised<D: Dialect + Default>(
-    constrainer: &GenericConstrainer<ParserDB>,
-    sql: &str,
-) -> Vec<String> {
-    let database = ParserDB::parse::<D>(sql).expect("schema parses");
-    let mut objects: Vec<String> = constrainer
-        .diagnostics(&database)
-        .into_iter()
-        .map(|error| match error {
-            Error::Violation(violation) => violation.object().to_owned(),
-            other => panic!("unexpected failure: {other}"),
-        })
-        .collect();
-    objects.sort();
-    objects
-}
+use crate::common::raised;
 
 /// Asserts that `unbounded_text_column` and `empty_text_allowed` each raise
 /// exactly `expected` over `sql` parsed in `D`.
-fn assert_raised<D: Dialect + Default>(sql: &str, expected: &[&str]) {
+fn assert_raised<D: Dialect + Default + 'static>(sql: &str, expected: &[&str]) {
     let unbounded: GenericConstrainer<ParserDB> = UnboundedTextColumn::default().into();
     let empty: GenericConstrainer<ParserDB> = EmptyTextAllowed::default().into();
     assert_eq!(
