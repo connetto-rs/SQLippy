@@ -4,23 +4,78 @@ use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, ViewLike},
 };
-use sqlparser::ast::{Statement, Visit};
+use sqlparser::ast::{Statement, TableFactor, Visit};
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        cte_support::{stored_column, stored_table, walks},
+        cte_support::scoped_recursive_items,
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        index_support::indexed,
+        index_support::{indexed, snapshot_indexed},
+        walked_relation_support::{Fence, Leaf, Place, Reader},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 
 /// Finds the recursive walks that join the walked table on no index.
 struct UnindexedJoins;
+
+/// What a step joining on one column of the walked relation is left with
+/// when no index serves it.
+enum Verdict<'q, DB: DatabaseLike> {
+    /// PostgreSQL evaluates the relation whole for this reason.
+    Fenced(Fence),
+    /// The lookup reaches this stored column, which no index leads with.
+    Unindexed(Leaf<'q, DB>),
+    /// Every stored column the lookup reaches without an index hosts a
+    /// single-column foreign key, which `unindexed_foreign_key` reports.
+    HandedOff,
+}
+
+/// Whether `column` of `table` hosts a single-column foreign key.
+fn hosts_foreign_key<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    column: &DB::Column,
+) -> Result<bool, LookupError> {
+    for foreign_key in table.foreign_keys(database)? {
+        if foreign_key.host_column(database)? == Some(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a step joining on `leaves`, the stored columns one join column
+/// reaches, is left with, `None` when an index serves every one of them.
+fn judge_leaves<'q, DB: DatabaseLike>(
+    database: &DB,
+    leaves: &[Leaf<'q, DB>],
+) -> Result<Option<Verdict<'q, DB>>, LookupError> {
+    let mut handed_off = false;
+    for leaf in leaves {
+        match leaf {
+            Leaf::Column(table, column) => {
+                if indexed(database, table, column)? {
+                    continue;
+                }
+                if !hosts_foreign_key(database, table, column)? {
+                    return Ok(Some(Verdict::Unindexed(leaf.clone())));
+                }
+                handed_off = true;
+            }
+            Leaf::Snapshot(view, name, quoted) => {
+                if !snapshot_indexed(database, view, name, *quoted)? {
+                    return Ok(Some(Verdict::Unindexed(leaf.clone())));
+                }
+            }
+        }
+    }
+    Ok(handed_off.then_some(Verdict::HandedOff))
+}
 
 /// The unindexed recursive joins of `node`, resolving walked relations on
 /// `path`, or on the database's search path when `None`.
@@ -30,36 +85,61 @@ fn unindexed<DB: DatabaseLike, V: Visit + ?Sized>(
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<Vec<(String, String)>, LookupError> {
     let mut found = Vec::new();
-    walks(node, |item, recursive, name, exposed, alias| {
-        let Some(table) = stored_table(database, name, path)? else {
+    scoped_recursive_items(node, |item, recursive, items, root| {
+        let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let mut unindexed = None;
+        let rows = Reader::new(database).factor(factor, Place::new(items, path, root))?;
+        let Some(rows) = rows else {
+            return Ok(());
+        };
+        let mut verdict = None;
         for (column, _) in recursive.joins(exposed) {
-            let Some(column) = stored_column(database, table, alias, column)? else {
+            let Some(output) = rows
+                .position(column)
+                .map(|position| &rows.outputs[position])
+            else {
                 continue;
             };
-            if indexed(database, table, column)? {
-                return Ok(());
+            if output.leaves.is_empty() {
+                continue;
             }
-            unindexed.get_or_insert(column);
+            let judged = match rows.fence.or(output.fence) {
+                Some(fence) => Verdict::Fenced(fence),
+                None => match judge_leaves(database, &output.leaves)? {
+                    Some(judged) => judged,
+                    None => return Ok(()),
+                },
+            };
+            verdict.get_or_insert(judged);
         }
-        let Some(column) = unindexed else {
-            return Ok(());
+        let relation = match factor {
+            TableFactor::Table { name, .. } => name.to_string(),
+            _ => exposed.to_string(),
         };
-        // `unindexed_foreign_key` already reports a single-column foreign key.
-        for foreign_key in table.foreign_keys(database)? {
-            if foreign_key.host_column(database)? == Some(column) {
-                return Ok(());
+        let joined = match verdict {
+            Some(Verdict::Fenced(fence)) => format!(
+                "to '{relation}', which PostgreSQL evaluates whole on every step because {fence}"
+            ),
+            Some(Verdict::Unindexed(leaf)) => {
+                let (holder, column) = match leaf {
+                    Leaf::Column(table, column) => (table.table_name(), column.column_name()),
+                    Leaf::Snapshot(view, name, _) => (view.view_name(), name),
+                };
+                if rows.table.is_some() || rows.snapshot.is_some() {
+                    format!("to '{holder}' on '{column}', which no index of '{holder}' leads with")
+                } else {
+                    format!(
+                        "to '{relation}', which reads '{holder}', on '{column}', which no index of '{holder}' leads with"
+                    )
+                }
             }
-        }
+            Some(Verdict::HandedOff) | None => return Ok(()),
+        };
         found.push((
             format!(
-                "the recursive `WITH` item '{}' joining its working table to '{}' on '{}', which no index of '{}' leads with",
-                item.alias.name,
-                table.table_name(),
-                column.column_name(),
-                table.table_name()
+                "the recursive `WITH` item '{}' joining its working table {joined}",
+                item.alias.name
             ),
             item.to_string(),
         ));
@@ -91,22 +171,28 @@ impl ExpressionFinder for UnindexedJoins {
     }
 
     fn resolution(&self) -> &'static str {
-        "Create an index on the walked table leading with the column the recursive term joins on."
+        "Create an index on the walked table leading with the column the recursive term joins on, and keep a view, derived table or `WITH` item in between simple enough for PostgreSQL to pull up into the recursive term."
     }
 }
 
 /// Struct defining a rule that reports a `WITH RECURSIVE` item whose
-/// recursive term joins the walked table on a column no index leads with.
+/// recursive term joins the walked relation on a column no index serves.
 ///
 /// Each step of a recursive walk joins the rows the last step produced to
-/// the walked table, so without an index leading with the join column every
+/// the walked relation, so without an index leading with the join column every
 /// step scans the table. Walking a 111-row subtree of 200,000 groups took
 /// 26.8 ms with a hash join scanning the table on each of three steps, and
-/// 0.120 ms with an index on the parent column. A join column that is a
-/// single-column foreign key is left to `unindexed_foreign_key`, so it is
-/// reported once. The rule reads views, materialized views, policies, SQL
-/// and PL/pgSQL function bodies, judging a body under the function's own
-/// `search_path`, and, as a query rule, statements.
+/// 0.120 ms with an index on the parent column. A view, derived table or
+/// `WITH` item between the walk and the table reaches the table's indexes
+/// only when PostgreSQL pulls it up into the recursive term. One it
+/// evaluates whole, such as a `DISTINCT` view or a `MATERIALIZED` item, is
+/// scanned on every step whatever indexes exist, and is reported for that.
+/// A materialized view is judged on its own indexes. A join column that is
+/// a single-column foreign key is left to `unindexed_foreign_key`, so it is
+/// reported once, and a join column the relation computes is out of reach.
+/// The rule reads views, materialized views, policies, SQL and PL/pgSQL
+/// function bodies, judging a body under the function's own `search_path`,
+/// and, as a query rule, statements.
 ///
 /// # Example
 ///

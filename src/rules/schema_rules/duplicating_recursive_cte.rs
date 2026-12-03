@@ -98,14 +98,15 @@ fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<Vec<(String, String)>, LookupError> {
     let mut found = Vec::new();
-    scoped_recursive_items(node, |item, recursive, items| {
+    scoped_recursive_items(node, |item, recursive, items, root| {
         if !recursive.keeps_duplicates {
             return Ok(());
         }
         let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let Some(rows) = Reader::new(database).factor(factor, Place::new(items, path))? else {
+        let Some(rows) = Reader::new(database).factor(factor, Place::new(items, path, root))?
+        else {
             return Ok(());
         };
         let mut equated = Vec::new();

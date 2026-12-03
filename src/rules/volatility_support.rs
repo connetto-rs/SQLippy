@@ -10,7 +10,7 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
 use sqlparser::ast::{
-    ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionBehavior, InTarget, Visitor,
+    ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionBehavior, InTarget, Visit, Visitor,
 };
 
 /// Whether an operator written `name` may run a `VOLATILE` function, `custom`
@@ -179,11 +179,11 @@ impl<DB: DatabaseLike> Visitor for VolatileTerm<'_, DB> {
     }
 }
 
-/// Whether evaluating `expression` may run a `VOLATILE` function, directly
-/// or through an operator or an explicit cast, a call or operator the
-/// schema does not declare included.
-pub(crate) fn runs_volatile<DB: DatabaseLike>(database: &DB, expression: &Expr) -> bool {
-    walk(expression, &mut VolatileTerm(database)).is_break()
+/// Whether evaluating `node` may run a `VOLATILE` function, directly or
+/// through an operator or an explicit cast, a call or operator the schema
+/// does not declare included.
+pub(crate) fn runs_volatile<DB: DatabaseLike, V: Visit + ?Sized>(database: &DB, node: &V) -> bool {
+    walk(node, &mut VolatileTerm(database)).is_break()
 }
 
 #[cfg(test)]
