@@ -4,7 +4,10 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{json_support::holds_json_document, key_support::holds_through_references},
+    rules::{
+        json_support::holds_json_document, key_support::holds_through_references,
+        regex_support::pattern_bounds_length,
+    },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };
 use sql_traits::{
@@ -22,11 +25,14 @@ fn is_bounded<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Result<bo
     {
         return Ok(true);
     }
+    let stored = column.stored_column_name();
     for check in column
         .check_constraints(database)?
         .filter(|check| check.is_enforced())
     {
-        if check.is_upper_bounded_text_constraint(database)?.is_some() {
+        if check.is_upper_bounded_text_constraint(database)?.is_some()
+            || pattern_bounds_length(check.expression(database), &stored)
+        {
             return Ok(true);
         }
     }
@@ -43,7 +49,9 @@ fn is_bounded<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Result<bo
 ///
 /// A textual column a check holds to a JSON document, with `json_valid` or
 /// `IS JSON`, stores what a `json` or `jsonb` column would, and passes as
-/// those do.
+/// those do. So does one a check holds to a PostgreSQL regular expression
+/// with `~` or `~*`, when the pattern is anchored at both ends and its
+/// longest match is finite.
 ///
 /// # Example
 ///
@@ -84,6 +92,10 @@ fn is_bounded<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Result<bo
 /// // Valid: a JSON document, as SQLite stores one
 /// let document = ParserDB::parse::<GenericDialect>("CREATE TABLE events (payload TEXT CHECK (json_valid(payload)));").unwrap();
 /// assert!(constrainer.validate_schema(&document).is_ok());
+///
+/// // Valid: a regular expression whose every match spans the value
+/// let pattern = ParserDB::parse::<GenericDialect>("CREATE TABLE logins (provider TEXT CHECK (provider ~ '^[a-z][a-z0-9_]{0,62}$'));").unwrap();
+/// assert!(constrainer.validate_schema(&pattern).is_ok());
 /// ```
 pub struct UnboundedTextColumn<DB>(std::marker::PhantomData<DB>);
 
