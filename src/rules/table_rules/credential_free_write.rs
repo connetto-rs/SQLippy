@@ -31,8 +31,11 @@ use crate::{
 /// an `INTERSECT` when one arm does and an `EXCEPT` when its left arm does,
 /// reading the set-returning `LANGUAGE sql` helpers an arm projects or calls
 /// in `FROM` and the derived tables, views and `WITH` items it joins the same
-/// way, and a `WITH RECURSIVE` item by its non-recursive term. The rule is
-/// inactive until the deployment declares a credential.
+/// way, and a `WITH RECURSIVE` item by its non-recursive term. A subquery
+/// also returns no row when the validated checks of the stored tables it
+/// reads keep its filters from passing without a credential, and a call to
+/// a scalar `LANGUAGE sql` helper is `NULL` without one when its body is.
+/// The rule is inactive until the deployment declares a credential.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///

@@ -5,16 +5,19 @@ use std::{borrow::Cow, cell::RefCell, ops::ControlFlow, ptr};
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ExpressionContext, ExpressionScope, IdentifierCase, WrittenCall},
-    traits::{DatabaseLike, FunctionLike, PolicyLike, Relation, ViewLike},
+    structs::{
+        Assumption, ExpressionContext, ExpressionScope, IdentifierCase, Outcomes, WrittenCall,
+    },
+    traits::{DatabaseLike, FunctionLike, PolicyLike, Relation, TableLike, ViewLike},
     utils::identifier_resolution::SearchPath,
-    utils::walk::walk,
+    utils::walk::{walk, walk_mut},
 };
 use sqlparser::ast::{
     ArgMode, BinaryOperator, Cte, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
-    ObjectNamePart, OrderBy, Query, Select, SelectItem, SetExpr, SetOperator, TableFactor,
-    TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, With,
+    FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem, SetExpr, SetOperator,
+    TableFactor, TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
+    With,
 };
 
 use crate::rules::null_support::strictness;
@@ -22,9 +25,10 @@ use crate::{
     deployment::Deployment,
     engine::Engine,
     rules::{
-        cte_support::{same_name, stored_relation},
+        cte_support::{same_name, stored_relation, stored_table},
         function_reach_support::calls_builtin,
-        policy_support::{may_aggregate, sql_set_body},
+        plpgsql_flow_support::rows_query,
+        policy_support::{may_aggregate, sql_query_body, sql_set_body},
     },
 };
 
@@ -38,6 +42,62 @@ impl Visitor for CredentialTerm<'_> {
         if self.0.is_credential(expression) {
             return ControlFlow::Break(());
         }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Finds, by their positions in post-order, the expressions outside nested
+/// queries that are `NULL` when every credential is `NULL`.
+struct NullParts<'j, 's, 'q, 'a, DB: DatabaseLike> {
+    judge: &'j CredentialJudge<'a, DB>,
+    scope: &'j Scope<'s, 'q, 'a, DB>,
+    depth: usize,
+    visited: usize,
+    found: Vec<usize>,
+}
+
+impl<DB: DatabaseLike> Visitor for NullParts<'_, '_, '_, '_, DB> {
+    type Break = LookupError;
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<LookupError> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<LookupError> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
+        let position = self.visited;
+        self.visited += 1;
+        if self.depth == 0 {
+            match self.judge.is_null(expression, self.scope) {
+                Ok(true) => self.found.push(position),
+                Ok(false) => {}
+                Err(error) => return ControlFlow::Break(error),
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Writes as `NULL` the expressions at the post-order positions
+/// [`NullParts`] found in the same expression.
+struct Nulling<'n> {
+    nulls: &'n [usize],
+    visited: usize,
+}
+
+impl VisitorMut for Nulling<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
+        if self.nulls.binary_search(&self.visited).is_ok() {
+            *expression = Expr::Value(Value::Null.into());
+        }
+        self.visited += 1;
         ControlFlow::Continue(())
     }
 }
@@ -241,23 +301,32 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     self.call_is_null(call, scope)?
                 }
             }
-            Expr::Subquery(query) => {
-                self.projects_null(query, scope)?
-                    || scope.within(query, |scope| match single_select(query) {
-                        Some(select)
-                            if !self.may_yield_row_from_no_input(
-                                select,
-                                query.order_by.as_ref(),
-                                scope,
-                            )? =>
-                        {
-                            self.select_returns_no_row(select, scope)
-                        }
-                        _ => Ok(false),
-                    })?
-            }
+            Expr::Subquery(query) => self.query_is_null(query, scope)?,
             _ => false,
         })
+    }
+
+    /// Whether a scalar subquery, or the body of a scalar `LANGUAGE sql`
+    /// function, is `NULL` when every credential is `NULL`, because each row
+    /// it returns holds `NULL` or it returns none.
+    fn query_is_null(
+        &self,
+        query: &Query,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<bool, LookupError> {
+        Ok(self.projects_null(query, scope)?
+            || scope.within(query, |scope| match single_select(query) {
+                Some(select)
+                    if !self.may_yield_row_from_no_input(
+                        select,
+                        query.order_by.as_ref(),
+                        scope,
+                    )? =>
+                {
+                    self.select_returns_no_row(select, scope)
+                }
+                _ => Ok(false),
+            })?)
     }
 
     /// Whether the expression cannot be true when every credential is
@@ -519,8 +588,10 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             .position(|(_, stored)| stored.as_deref() == Some(name.as_ref()))
     }
 
-    /// Whether every function the call may reach returns `NULL` for a
-    /// positional argument that is `NULL`.
+    /// Whether every function the call may reach returns `NULL` when every
+    /// credential is `NULL`, as a strict one does for a positional argument
+    /// that is `NULL` then and a scalar `LANGUAGE sql` one does when its body
+    /// is `NULL` then.
     fn call_is_null(
         &self,
         call: &Function,
@@ -530,15 +601,13 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             return Ok(false);
         };
         let null_arguments = self.null_arguments(&list.args, scope)?;
-        if null_arguments.is_empty() {
-            return Ok(false);
-        }
         let mut reached_any = false;
         for function in self.reached(call)? {
             reached_any = true;
             if !null_arguments
                 .iter()
                 .any(|&index| function.returns_null_on_null_argument(self.database, index))
+                && !self.body_is_null(function, &null_arguments)?
             {
                 return Ok(false);
             }
@@ -707,6 +776,44 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         function: &'a DB::Function,
         null_arguments: &[usize],
     ) -> Result<bool, LookupError> {
+        let Some(query) = sql_set_body(self.database, function)? else {
+            return Ok(false);
+        };
+        self.read_body(function, &query, null_arguments, |query, scope| {
+            self.subquery_requires(query, scope)
+        })
+    }
+
+    /// Whether a `LANGUAGE sql` function returning one value, whose body is
+    /// one query, returns `NULL` when every credential is `NULL`, as are the
+    /// input parameters at `null_arguments`.
+    fn body_is_null(
+        &self,
+        function: &'a DB::Function,
+        null_arguments: &[usize],
+    ) -> Result<bool, LookupError> {
+        if function.returns_set() {
+            return Ok(false);
+        }
+        let Some(query) = sql_query_body(self.database, function)? else {
+            return Ok(false);
+        };
+        self.read_body(function, &query, null_arguments, |query, scope| {
+            self.query_is_null(query, scope)
+        })
+    }
+
+    /// What `judge` answers for `query`, the body of `function`, read under
+    /// the function's search path with the input parameters at
+    /// `null_arguments` `NULL`. A body already being read answers `false`,
+    /// so a recursive function is not read again.
+    fn read_body(
+        &self,
+        function: &'a DB::Function,
+        query: &Query,
+        null_arguments: &[usize],
+        judge: impl FnOnce(&Query, &Scope<'_, '_, 'a, DB>) -> Result<bool, LookupError>,
+    ) -> Result<bool, LookupError> {
         let reading = self
             .reading
             .borrow()
@@ -715,25 +822,22 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         if reading {
             return Ok(false);
         }
-        let Some(query) = sql_set_body(self.database, function)? else {
-            return Ok(false);
-        };
-        let types = ExpressionContext::new(&query, self.database, IdentifierCase::Folded)?;
+        let types = ExpressionContext::new(query, self.database, IdentifierCase::Folded)?;
         let path = function.search_path(self.database)?;
         self.reading.borrow_mut().push(Reading {
             function: Some(function),
             path,
             null_arguments: null_arguments.to_vec(),
         });
-        let requires = self.subquery_requires(
-            &query,
+        let answer = judge(
+            query,
             &Scope {
                 items: None,
                 types: &types,
             },
         );
         self.reading.borrow_mut().pop();
-        requires
+        answer
     }
 
     /// Whether a `SELECT`'s filter or one of the relations every output row
@@ -743,7 +847,220 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         select: &Select,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<bool, LookupError> {
-        Ok(self.filter_requires(select, scope)? || self.reads_no_row(select, scope)?)
+        Ok(self.filter_requires(select, scope)?
+            || self.reads_no_row(select, scope)?
+            || self.checks_refuse_filter(select, scope)?)
+    }
+
+    /// Whether the checks of the tables a `SELECT` reads keep every row from
+    /// making its `WHERE` and the `ON` of its inner joins true when every
+    /// credential is `NULL`, as `CHECK (audience <> 'everyone' OR role <>
+    /// 'admin')` keeps `role = 'admin' AND (grantee = auth.uid() OR audience
+    /// = 'everyone')` from passing without a credential.
+    ///
+    /// The filters are read again as [`Self::without_credential`] writes
+    /// them, over the same tables named by their schemas, and assumed true,
+    /// so that the checks meet the values the filters leave each column
+    /// rather than every value of its type. A `SELECT` reading a relation
+    /// other than a stored table, or whose filters read no credential, is
+    /// not read.
+    fn checks_refuse_filter(
+        &self,
+        select: &Select,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<bool, LookupError> {
+        let mut changed = false;
+        let mut from = Vec::with_capacity(select.from.len());
+        for table in &select.from {
+            let Some(relation) = self.stored_factor(&table.relation, scope)? else {
+                return Ok(false);
+            };
+            let mut joins = Vec::with_capacity(table.joins.len());
+            for join in &table.joins {
+                let Some(relation) = self.stored_factor(&join.relation, scope)? else {
+                    return Ok(false);
+                };
+                let join_operator = match &join.join_operator {
+                    JoinOperator::Join(JoinConstraint::On(condition)) => {
+                        JoinOperator::Join(JoinConstraint::On(self.without_credential(
+                            condition,
+                            scope,
+                            &mut changed,
+                        )?))
+                    }
+                    JoinOperator::Inner(JoinConstraint::On(condition)) => {
+                        JoinOperator::Inner(JoinConstraint::On(self.without_credential(
+                            condition,
+                            scope,
+                            &mut changed,
+                        )?))
+                    }
+                    operator => operator.clone(),
+                };
+                joins.push(Join {
+                    relation,
+                    global: join.global,
+                    join_operator,
+                });
+            }
+            from.push(TableWithJoins { relation, joins });
+        }
+        let selection = match &select.selection {
+            Some(selection) => self.without_credential(selection, scope, &mut changed)?,
+            None => Expr::Value(Value::Boolean(true).into()),
+        };
+        if !changed {
+            return Ok(false);
+        }
+        let query = rows_query(Vec::new(), from, Some(selection));
+        let read = query.body.as_select();
+        let selection = read.and_then(|read| read.selection.as_ref());
+        let assumptions: Vec<Assumption<'_, DB>> = read
+            .into_iter()
+            .flat_map(|read| &read.from)
+            .flat_map(|table| &table.joins)
+            .filter_map(|join| match &join.join_operator {
+                JoinOperator::Join(JoinConstraint::On(condition))
+                | JoinOperator::Inner(JoinConstraint::On(condition)) => Some(condition),
+                _ => None,
+            })
+            .chain(selection)
+            .map(|expression| Assumption::Expression {
+                expression,
+                outcomes: Outcomes::TRUE,
+            })
+            .collect();
+        let types = ExpressionContext::new(&query, self.database, IdentifierCase::Folded)?;
+        selection.map_or(Ok(false), |selection| {
+            Ok(!types.truth_under(selection, &assumptions)?.outcomes.truth)
+        })
+    }
+
+    /// `filter` as it reads when every credential is `NULL`. Each operand of
+    /// its `AND` and `OR` that cannot be true then is written `FALSE`, which
+    /// leaves whether the filter can be true unchanged since no `NOT` sits
+    /// above it, and each other part that is `NULL` then is written `NULL`.
+    /// Sets `changed` when it writes either.
+    fn without_credential(
+        &self,
+        filter: &Expr,
+        scope: &Scope<'_, '_, 'a, DB>,
+        changed: &mut bool,
+    ) -> Result<Expr, LookupError> {
+        Ok(match filter {
+            Expr::Nested(inner) => {
+                Expr::Nested(Box::new(self.without_credential(inner, scope, changed)?))
+            }
+            Expr::BinaryOp {
+                left,
+                op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                right,
+            } => Expr::BinaryOp {
+                left: Box::new(self.without_credential(left, scope, changed)?),
+                op: op.clone(),
+                right: Box::new(self.without_credential(right, scope, changed)?),
+            },
+            _ if self.requires_within(filter, scope)? => {
+                *changed = true;
+                Expr::Value(Value::Boolean(false).into())
+            }
+            _ => self.nulled(filter, scope, changed)?,
+        })
+    }
+
+    /// `factor` naming the stored table it reads by its schema, so that a
+    /// query outside the `WITH` items and the search path in reach reads the
+    /// same table, or `None` when it reads anything else.
+    fn stored_factor(
+        &self,
+        factor: &TableFactor,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<TableFactor>, LookupError> {
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } = factor
+        else {
+            return Ok(None);
+        };
+        if scope.items.and_then(|items| items.read_by(name)).is_some() {
+            return Ok(None);
+        }
+        let table = {
+            let reading = self.reading.borrow();
+            let path = reading.last().and_then(|reading| reading.path.as_deref());
+            stored_table(self.database, name, path)?
+        };
+        let Some(table) = table else {
+            return Ok(None);
+        };
+        let qualified = ObjectName(
+            table
+                .stored_table_schema()
+                .into_iter()
+                .chain([table.stored_table_name()])
+                .map(|part| ObjectNamePart::Identifier(Ident::with_quote('"', part)))
+                .collect(),
+        );
+        if !stored_table(self.database, &qualified, None)?.is_some_and(|read| ptr::eq(read, table))
+        {
+            return Ok(None);
+        }
+        Ok(Some(TableFactor::Table {
+            name: qualified,
+            alias: alias.clone(),
+            args: None,
+            with_hints: with_hints.clone(),
+            version: version.clone(),
+            with_ordinality: *with_ordinality,
+            partitions: partitions.clone(),
+            json_path: json_path.clone(),
+            sample: sample.clone(),
+            index_directives: index_directives.clone(),
+            inheritance: *inheritance,
+        }))
+    }
+
+    /// `expression` with each part outside nested queries that is `NULL`
+    /// when every credential is `NULL` written as `NULL`, setting `nulled`
+    /// when there is one.
+    fn nulled(
+        &self,
+        expression: &Expr,
+        scope: &Scope<'_, '_, 'a, DB>,
+        nulled: &mut bool,
+    ) -> Result<Expr, LookupError> {
+        let mut parts = NullParts {
+            judge: self,
+            scope,
+            depth: 0,
+            visited: 0,
+            found: Vec::new(),
+        };
+        if let ControlFlow::Break(error) = walk(expression, &mut parts) {
+            return Err(error);
+        }
+        let mut written = expression.clone();
+        if !parts.found.is_empty() {
+            *nulled = true;
+            let _ = walk_mut(
+                &mut written,
+                &mut Nulling {
+                    nulls: &parts.found,
+                    visited: 0,
+                },
+            );
+        }
+        Ok(written)
     }
 
     /// Whether the `WHERE` or the `ON` of an inner join requires a

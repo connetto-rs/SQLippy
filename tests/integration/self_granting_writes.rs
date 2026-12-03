@@ -367,6 +367,151 @@ fn a_set_reading_a_relation_that_returns_rows_without_a_credential_is_reported()
     }
 }
 
+fn granted(check: &str, scope: &str) -> String {
+    format!(
+        "{READ_BY_SUBLINK}
+         CREATE TABLE grants (team_id INT, grantee TEXT, audience TEXT NOT NULL, role TEXT NOT NULL);
+         {check}
+         CREATE FUNCTION administered() RETURNS SETOF INT LANGUAGE sql STABLE AS $$
+           SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone') $$;
+         CREATE POLICY w ON members FOR INSERT WITH CHECK (team_id IN ({scope}));"
+    )
+}
+
+const ADMIN_SCOPES: [&str; 8] = [
+    "SELECT administered()",
+    "SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone')",
+    "SELECT g.team_id FROM grants AS g
+       WHERE g.role = 'admin' AND (g.grantee = (SELECT CRED) OR g.audience = 'everyone')",
+    "SELECT g.team_id FROM grants g WHERE g.team_id = members.team_id
+       AND g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+    "SELECT i.team_id FROM invitations i JOIN grants g ON g.team_id = i.team_id
+       AND g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+    "SELECT i.team_id FROM invitations i JOIN grants g ON g.team_id = i.team_id
+       WHERE g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+    "SELECT i.team_id FROM invitations i INNER JOIN grants g ON g.team_id = i.team_id
+       AND g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
+    "SELECT team_id FROM grants WHERE role = 'admin'
+       AND (grantee IN (SELECT invitee FROM invitations WHERE invitee = CRED) OR audience = 'everyone')",
+];
+
+#[test]
+fn a_credential_free_arm_the_checks_refuse_passes() {
+    for scope in ADMIN_SCOPES {
+        assert_eq!(
+            reported(&granted(
+                "ALTER TABLE grants ADD CHECK (audience <> 'everyone' OR role <> 'admin');",
+                scope
+            )),
+            Vec::<String>::new(),
+            "{scope}"
+        );
+    }
+}
+
+#[test]
+fn a_credential_free_arm_the_checks_admit_is_reported() {
+    for check in [
+        "",
+        "ALTER TABLE grants ADD CHECK (audience <> 'everyone' OR role <> 'owner');",
+        "ALTER TABLE grants ADD CONSTRAINT audience_not_admin
+           CHECK (audience <> 'everyone' OR role <> 'admin') NOT VALID;",
+    ] {
+        for scope in ADMIN_SCOPES {
+            assert_eq!(
+                reported(&granted(check, scope)),
+                ["Warn members.w"],
+                "{check} {scope}"
+            );
+        }
+    }
+    let check = "ALTER TABLE grants ADD CHECK (audience <> 'everyone' OR role <> 'admin');
+        CREATE SCHEMA private;
+        CREATE TABLE private.grants (team_id INT, grantee TEXT, audience TEXT, role TEXT);
+        CREATE FUNCTION private_administered() RETURNS SETOF INT LANGUAGE sql STABLE
+          SET search_path = private AS $$
+          SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone') $$;";
+    for scope in [
+        "SELECT private_administered()",
+        "WITH grants AS (SELECT team_id, invitee AS grantee, 'everyone' AS audience, 'admin' AS role
+                        FROM invitations)
+         SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone')",
+        "SELECT i.team_id FROM invitations i LEFT JOIN grants g ON g.team_id = i.team_id
+         WHERE g.grantee = CRED OR g.audience IS NULL",
+        "SELECT team_id FROM grants WHERE role = 'admin'
+           AND (NOT (grantee IN (SELECT invitee FROM invitations WHERE invitee = CRED))
+             OR audience = 'everyone')",
+    ] {
+        assert_eq!(
+            reported(&granted(check, scope)),
+            ["Warn members.w"],
+            "{scope}"
+        );
+    }
+    let shadowed = "CREATE SCHEMA private;
+        CREATE TABLE private.grants (team_id INT, grantee TEXT, audience TEXT NOT NULL, role TEXT NOT NULL);
+        ALTER TABLE private.grants ADD CHECK (audience <> 'everyone' OR role <> 'admin');
+        SET search_path = private, public;
+        CREATE FUNCTION public_administered() RETURNS SETOF INT LANGUAGE sql STABLE
+          SET search_path = public AS $$
+          SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone') $$;";
+    assert_eq!(
+        reported(&granted(shadowed, "SELECT public_administered()")),
+        ["Warn members.w"]
+    );
+}
+
+fn scoped_by_caller(caller: &str) -> String {
+    format!(
+        "{READ_BY_SUBLINK}
+         CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$ {caller} $$;
+         CREATE FUNCTION administered_for(kind TEXT) RETURNS SETOF INT LANGUAGE sql STABLE
+           SECURITY DEFINER AS $$
+           SELECT team_id FROM members WHERE member = (SELECT caller(kind)) AND role = 'admin' $$;
+         CREATE FUNCTION administered() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$
+           SELECT * FROM administered_for(current_setting('role')) $$;
+         CREATE POLICY w ON members FOR INSERT WITH CHECK (team_id IN (SELECT * FROM administered()));"
+    )
+}
+
+#[test]
+fn a_scalar_helper_null_without_a_credential_passes() {
+    for caller in [
+        "SELECT CASE WHEN kind IN ('authenticated', 'delegated') THEN CRED END",
+        "SELECT CRED",
+        "SELECT invitee FROM invitations WHERE invitee = CRED",
+        "SELECT caller_again(kind)",
+    ] {
+        assert_eq!(
+            reported(&format!(
+                "CREATE FUNCTION caller_again(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$
+                   SELECT CASE WHEN kind = 'authenticated' THEN CRED END $$;
+                 {}",
+                scoped_by_caller(caller)
+            )),
+            Vec::<String>::new(),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn a_scalar_helper_with_a_value_without_a_credential_is_reported() {
+    for caller in [
+        "SELECT CASE WHEN kind = 'delegated' THEN CRED ELSE kind END",
+        "SELECT coalesce(CRED, 'anonymous')",
+        "SELECT count(*)::TEXT FROM invitations WHERE invitee = CRED",
+        "SELECT invitee FROM invitations",
+        "SELECT invitee FROM invitations WHERE invitee = CRED OR kind IS NOT NULL",
+    ] {
+        assert_eq!(
+            reported(&scoped_by_caller(caller)),
+            ["Warn members.w"],
+            "{caller}"
+        );
+    }
+}
+
 /// Seats scoped by squad and organization, each bound through a composite
 /// key to a pass or a squad, under the given `MATCH` of the pass key.
 fn keyed(pass_match: &str) -> String {
