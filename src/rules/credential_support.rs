@@ -149,8 +149,6 @@ impl VisitorMut for Rewriting {
 /// An expression as [`Rewrites`] reads it.
 struct Rewritten {
     expression: Expr,
-    /// Whether a part of it was written otherwise.
-    changed: bool,
     /// Whether it reads something [`Rewrites`] cannot carry.
     opaque: bool,
 }
@@ -1077,14 +1075,12 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     /// them, over the same tables named by their schemas, and assumed true,
     /// so that the checks meet the values the filters leave each column
     /// rather than every value of its type. A `SELECT` reading a relation
-    /// other than a stored table, or whose filters read as written without
-    /// a credential, is not read.
+    /// other than a stored table is not read.
     fn checks_refuse_filter(
         &self,
         select: &Select,
         scope: &Scope<'_, '_, 'a, DB>,
     ) -> Result<bool, LookupError> {
-        let mut changed = false;
         let mut from = Vec::with_capacity(select.from.len());
         for table in &select.from {
             let Some(relation) = self.stored_factor(&table.relation, scope)? else {
@@ -1096,22 +1092,12 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     return Ok(false);
                 };
                 let join_operator = match &join.join_operator {
-                    JoinOperator::Join(JoinConstraint::On(condition)) => {
-                        JoinOperator::Join(JoinConstraint::On(self.without_credential(
-                            condition,
-                            select,
-                            scope,
-                            &mut changed,
-                        )?))
-                    }
-                    JoinOperator::Inner(JoinConstraint::On(condition)) => {
-                        JoinOperator::Inner(JoinConstraint::On(self.without_credential(
-                            condition,
-                            select,
-                            scope,
-                            &mut changed,
-                        )?))
-                    }
+                    JoinOperator::Join(JoinConstraint::On(condition)) => JoinOperator::Join(
+                        JoinConstraint::On(self.without_credential(condition, select, scope)?),
+                    ),
+                    JoinOperator::Inner(JoinConstraint::On(condition)) => JoinOperator::Inner(
+                        JoinConstraint::On(self.without_credential(condition, select, scope)?),
+                    ),
                     operator => operator.clone(),
                 };
                 joins.push(Join {
@@ -1123,12 +1109,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             from.push(TableWithJoins { relation, joins });
         }
         let selection = match &select.selection {
-            Some(selection) => self.without_credential(selection, select, scope, &mut changed)?,
+            Some(selection) => self.without_credential(selection, select, scope)?,
             None => Expr::Value(Value::Boolean(true).into()),
         };
-        if !changed {
-            return Ok(false);
-        }
         let query = rows_query(Vec::new(), from, Some(selection));
         let read = query.body.as_select();
         let selection = read.and_then(|read| read.selection.as_ref());
@@ -1158,35 +1141,29 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     /// is written `FALSE`, which leaves whether the filter can be true
     /// unchanged since no `NOT` sits above it, and each other operand as
     /// [`Rewrites`] reads it, a membership test also stating what
-    /// [`Self::membership_implies`] tells of the tested row. Sets `changed`
-    /// when it writes anything.
+    /// [`Self::membership_implies`] tells of the tested row.
     fn without_credential(
         &self,
         filter: &Expr,
         select: &Select,
         scope: &Scope<'_, '_, 'a, DB>,
-        changed: &mut bool,
     ) -> Result<Expr, LookupError> {
         Ok(match filter {
-            Expr::Nested(inner) => Expr::Nested(Box::new(
-                self.without_credential(inner, select, scope, changed)?,
-            )),
+            Expr::Nested(inner) => {
+                Expr::Nested(Box::new(self.without_credential(inner, select, scope)?))
+            }
             Expr::BinaryOp {
                 left,
                 op: op @ (BinaryOperator::And | BinaryOperator::Or),
                 right,
             } => Expr::BinaryOp {
-                left: Box::new(self.without_credential(left, select, scope, changed)?),
+                left: Box::new(self.without_credential(left, select, scope)?),
                 op: op.clone(),
-                right: Box::new(self.without_credential(right, select, scope, changed)?),
+                right: Box::new(self.without_credential(right, select, scope)?),
             },
-            _ if self.requires_within(filter, scope)? => {
-                *changed = true;
-                Expr::Value(Value::Boolean(false).into())
-            }
+            _ if self.requires_within(filter, scope)? => Expr::Value(Value::Boolean(false).into()),
             _ => {
                 let written = self.rewritten(filter, scope, None)?;
-                *changed |= written.changed;
                 let implied = match filter {
                     Expr::In {
                         expr: tested,
@@ -1197,14 +1174,11 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     _ => None,
                 };
                 match implied {
-                    Some(implied) => {
-                        *changed = true;
-                        Expr::BinaryOp {
-                            left: Box::new(written.expression),
-                            op: BinaryOperator::And,
-                            right: Box::new(implied),
-                        }
-                    }
+                    Some(implied) => Expr::BinaryOp {
+                        left: Box::new(written.expression),
+                        op: BinaryOperator::And,
+                        right: Box::new(implied),
+                    },
                     None => written.expression,
                 }
             }
@@ -1616,8 +1590,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             return Err(error);
         }
         let mut written = expression.clone();
-        let changed = !rewrites.found.is_empty();
-        if changed {
+        if !rewrites.found.is_empty() {
             let _ = walk_mut(
                 &mut written,
                 &mut Rewriting {
@@ -1628,7 +1601,6 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         }
         Ok(Rewritten {
             expression: written,
-            changed,
             opaque: rewrites.opaque,
         })
     }

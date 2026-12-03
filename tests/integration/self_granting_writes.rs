@@ -378,7 +378,7 @@ fn granted(check: &str, scope: &str) -> String {
     )
 }
 
-const ADMIN_SCOPES: [&str; 8] = [
+const ADMIN_SCOPES: [&str; 10] = [
     "SELECT administered()",
     "SELECT team_id FROM grants WHERE role = 'admin' AND (grantee = CRED OR audience = 'everyone')",
     "SELECT g.team_id FROM grants AS g
@@ -393,6 +393,11 @@ const ADMIN_SCOPES: [&str; 8] = [
        AND g.role = 'admin' AND (g.grantee = CRED OR g.audience = 'everyone')",
     "SELECT team_id FROM grants WHERE role = 'admin'
        AND (grantee IN (SELECT invitee FROM invitations WHERE invitee = CRED) OR audience = 'everyone')",
+    "SELECT team_id FROM grants WHERE role = 'admin' AND grantee = CRED
+     UNION SELECT team_id FROM grants WHERE role = 'admin' AND audience = 'everyone'",
+    "SELECT team_id FROM invitations
+     WHERE team_id IN (SELECT team_id FROM grants WHERE role = 'admin' AND grantee = CRED)
+       OR team_id IN (SELECT team_id FROM grants WHERE role = 'admin' AND audience = 'everyone')",
 ];
 
 #[test]
