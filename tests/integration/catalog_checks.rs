@@ -314,6 +314,116 @@ fn an_update_of_a_column_a_generated_referenced_column_reads_is_reported() {
     }
 }
 
+/// Parents whose `archived` flag `kids` copies along with `org` through a
+/// superkey, granted by `grant`, with `action` on the key and `policies` on
+/// `kids`.
+fn archive_copy(grant: &str, action: &str, policies: &str) -> String {
+    format!(
+        "CREATE TABLE parents (
+           id INT PRIMARY KEY,
+           org TEXT NOT NULL,
+           archived_at TIMESTAMPTZ,
+           archived BOOLEAN GENERATED ALWAYS AS (archived_at IS NOT NULL) STORED NOT NULL,
+           UNIQUE (id, org, archived)
+         );
+         {grant}
+         CREATE TABLE kids (
+           id INT PRIMARY KEY,
+           parent_id INT NOT NULL,
+           org TEXT NOT NULL DEFAULT '',
+           archived BOOLEAN NOT NULL DEFAULT false,
+           FOREIGN KEY (parent_id, org, archived) REFERENCES parents (id, org, archived) {action}
+         );
+         ALTER TABLE kids ENABLE ROW LEVEL SECURITY;
+         {policies}"
+    )
+}
+
+const ARCHIVE_GRANT: &str =
+    "GRANT SELECT, DELETE, UPDATE (archived_at) ON parents TO authenticated;";
+
+const ARCHIVE_VETO: &str = "CREATE POLICY kids_write ON kids USING (true);
+    CREATE POLICY kids_archived ON kids AS RESTRICTIVE USING (NOT archived) WITH CHECK (NOT archived);";
+
+#[test]
+fn an_update_cascade_into_columns_only_restrictive_policies_read_is_not_reported() {
+    for policies in [
+        ARCHIVE_VETO,
+        "CREATE POLICY kids_update ON kids FOR UPDATE USING (true);
+         CREATE POLICY kids_archived ON kids AS RESTRICTIVE FOR UPDATE USING (NOT archived);
+         CREATE POLICY kids_read ON kids FOR SELECT USING (org = current_user);",
+    ] {
+        assert_eq!(
+            findings(
+                CascadeIntoRowLevelSecurityTable::default(),
+                supabase(),
+                &archive_copy(ARCHIVE_GRANT, "ON UPDATE CASCADE", policies),
+            ),
+            [],
+            "{policies}"
+        );
+    }
+}
+
+#[test]
+fn an_update_cascade_into_columns_a_permissive_or_no_policy_reads_is_reported() {
+    for (grant, policies) in [
+        (
+            ARCHIVE_GRANT,
+            "CREATE POLICY kids_update ON kids FOR UPDATE USING (NOT archived);
+             CREATE POLICY kids_archived ON kids AS RESTRICTIVE FOR UPDATE USING (NOT archived);",
+        ),
+        (
+            "GRANT UPDATE (org, archived_at) ON parents TO authenticated;",
+            "CREATE POLICY kids_update ON kids FOR UPDATE USING (true);
+             CREATE POLICY kids_archived ON kids AS RESTRICTIVE FOR UPDATE USING (NOT archived);
+             CREATE POLICY kids_read ON kids FOR SELECT USING (org = current_user);",
+        ),
+        (
+            ARCHIVE_GRANT,
+            "CREATE POLICY kids_update ON kids FOR UPDATE USING (true);
+             CREATE POLICY kids_owned ON kids AS RESTRICTIVE FOR UPDATE USING (id > 0);",
+        ),
+    ] {
+        assert_eq!(
+            findings(
+                CascadeIntoRowLevelSecurityTable::default(),
+                supabase(),
+                &archive_copy(grant, "ON UPDATE CASCADE", policies),
+            ),
+            [finding(
+                "cascade_into_row_level_security_table",
+                Level::Warn,
+                "kids.kids_parent_id_org_archived_fkey ON UPDATE"
+            )],
+            "{grant} {policies}"
+        );
+    }
+}
+
+#[test]
+fn a_delete_or_a_nulling_update_action_into_restrictive_only_columns_is_reported() {
+    for (action, event) in [
+        ("ON DELETE CASCADE ON UPDATE CASCADE", "ON DELETE"),
+        ("ON UPDATE SET NULL", "ON UPDATE"),
+        ("ON UPDATE SET DEFAULT", "ON UPDATE"),
+    ] {
+        assert_eq!(
+            findings(
+                CascadeIntoRowLevelSecurityTable::default(),
+                supabase(),
+                &archive_copy(ARCHIVE_GRANT, action, ARCHIVE_VETO),
+            ),
+            [finding(
+                "cascade_into_row_level_security_table",
+                Level::Warn,
+                &format!("kids.kids_parent_id_org_archived_fkey {event}")
+            )],
+            "{action}"
+        );
+    }
+}
+
 #[test]
 fn an_extension_key_no_client_may_delete_the_parent_of_cascades_unreported() {
     let mut constrainer: GenericConstrainer<ParserDB> =
