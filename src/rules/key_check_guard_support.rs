@@ -15,8 +15,8 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionSecurity, Query, ReferentialAction, TriggerEvent, TriggerPeriod,
-    UnaryOperator,
+    BinaryOperator, Expr, Function, FunctionSecurity, Query, ReferentialAction, TriggerEvent,
+    TriggerPeriod, UnaryOperator, Value,
 };
 use sqlparser_plpgsql::embedded::{Block, Loop, LoopControl, Node, NodeKind, Target};
 
@@ -25,6 +25,7 @@ use crate::{
     rules::{
         existence_oracle_support::resolves_alike,
         expression_site_support::is_null_literal,
+        function_reach_support::keyword_arguments,
         key_support::key_pairs,
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         policy_support::{acting, client_roles, sets_only_search_path},
@@ -306,6 +307,9 @@ impl Guard<'_> {
     /// unchanged. A case known to keep fewer columns than another stands for
     /// both.
     fn checked(&self, condition: &Expr, holds: bool) -> Vec<u64> {
+        if let Some((operand, holds)) = decided(condition, holds) {
+            return self.checked(operand, holds);
+        }
         match (condition, holds) {
             (Expr::Nested(inner), _) => self.checked(inner, holds),
             (
@@ -405,6 +409,9 @@ impl Guard<'_> {
     /// The conditions every checked row on which `condition` evaluated to
     /// true when `holds` is set, and to false or `NULL` otherwise, meets.
     fn facts(&self, condition: &Expr, holds: bool) -> Vec<Expr> {
+        if let Some((operand, holds)) = decided(condition, holds) {
+            return self.facts(operand, holds);
+        }
         match (condition, holds) {
             (Expr::Nested(inner), _) => self.facts(inner, holds),
             (
@@ -531,6 +538,53 @@ fn old_field(expression: &Expr) -> Option<Cow<'_, str>> {
             [record, field] if row(record) == Some(false) => Some(stored(field)),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The operand whose value decides `condition` evaluating to true when
+/// `holds` is set, and to false or `NULL` otherwise, with what it then
+/// evaluates to. `coalesce(operand, false)` is true where its operand is
+/// true and false where it is false or `NULL`, and a negation of an operand
+/// never `NULL` is false or `NULL` only where that operand is true.
+fn decided(condition: &Expr, holds: bool) -> Option<(&Expr, bool)> {
+    match condition {
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } if !holds && never_null(expr) => Some((expr, true)),
+        Expr::Function(call) => false_coalesced(call).map(|operand| (operand, holds)),
+        _ => None,
+    }
+}
+
+/// Whether `expression` evaluates to true or false on every row, never to
+/// `NULL`.
+fn never_null(expression: &Expr) -> bool {
+    match expression {
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: inner,
+        } => never_null(inner),
+        Expr::IsNull { .. }
+        | Expr::IsNotNull { .. }
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..) => true,
+        Expr::Function(call) => false_coalesced(call).is_some(),
+        _ => false,
+    }
+}
+
+/// The operand of `call` when it is `coalesce(operand, false)`.
+fn false_coalesced(call: &Function) -> Option<&Expr> {
+    let mut arguments = keyword_arguments(call, "coalesce")?;
+    match (arguments.next(), arguments.next(), arguments.next()) {
+        (Some(operand), Some(Expr::Value(fallback)), None)
+            if fallback.value == Value::Boolean(false) =>
+        {
+            Some(operand)
+        }
         _ => None,
     }
 }

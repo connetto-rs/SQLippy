@@ -2090,6 +2090,104 @@ fn a_key_column_another_key_may_rewrite_needs_a_guard_of_its_own() {
     }
 }
 
+#[test]
+fn a_negated_guard_confines_the_key_only_under_an_operand_never_null() {
+    for (body, reported) in [
+        (
+            "IF NOT coalesce(NEW.performed_by_id = caller_id(), false) THEN
+               RAISE EXCEPTION 'not the caller';
+             END IF;",
+            false,
+        ),
+        (
+            "IF coalesce(NEW.performed_by_id = caller_id(), false) THEN RETURN NEW; END IF;
+             RAISE EXCEPTION 'not the caller';",
+            false,
+        ),
+        (
+            "IF NOT (NEW.performed_by_id IS NOT DISTINCT FROM caller_id()) THEN
+               RAISE EXCEPTION 'not the caller';
+             END IF;",
+            false,
+        ),
+        (
+            "IF NOT coalesce(NEW.performed_by_id = caller_id(), true) THEN
+               RAISE EXCEPTION 'not the caller';
+             END IF;",
+            true,
+        ),
+        (
+            "IF NOT coalesce(NEW.performed_by_id = caller_id(), NEW.note IS NULL, false) THEN
+               RAISE EXCEPTION 'not the caller';
+             END IF;",
+            true,
+        ),
+        (
+            "IF NOT \"coalesce\"(NEW.performed_by_id = caller_id(), false) THEN
+               RAISE EXCEPTION 'not the caller';
+             END IF;",
+            true,
+        ),
+    ] {
+        let expected: &[&str] = if reported {
+            &["runs.runs_performer"]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            confined_runs("", body, "UPDATE", "", ""),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+const EITHER_PERFORMER: &str =
+    "(NEW.performed_by_id = caller_id() AND NEW.installation_namespace_id IS NULL)
+    OR (NEW.performed_by_id IS NULL AND NEW.owner_id = caller_id()
+        AND NEW.installation_namespace_id = installation_namespace()
+        AND NEW.installation_id = installation_id())";
+
+#[test]
+fn a_negated_guard_confines_either_performer_only_under_a_false_coalesce() {
+    let updatable = format!("{PERFORMERS}, note");
+    for (body, reported) in [
+        (
+            format!(
+                "IF NOT coalesce({EITHER_PERFORMER}, false) THEN RAISE EXCEPTION 'not a performer'; END IF;"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "IF coalesce({EITHER_PERFORMER}, false) THEN RETURN NEW; END IF; RAISE EXCEPTION 'not a performer';"
+            ),
+            false,
+        ),
+        (
+            format!("IF NOT ({EITHER_PERFORMER}) THEN RAISE EXCEPTION 'not a performer'; END IF;"),
+            true,
+        ),
+        (
+            format!(
+                "IF NOT coalesce({EITHER_PERFORMER}, true) THEN RAISE EXCEPTION 'not a performer'; END IF;"
+            ),
+            true,
+        ),
+    ] {
+        let expected: &[&str] = if reported {
+            &["runs.runs_user", "runs.runs_installation"]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            guarded_runs("", &updatable, &[(PERFORMERS, PERFORMERS_SET, &body)]),
+            expected,
+            "{body}"
+        );
+    }
+}
+
 /// Object of every finding of the rule on `sql`, under `deployment`.
 fn objects_under(deployment: Deployment, sql: &str) -> Vec<String> {
     let mut constrainer: GenericConstrainer<ParserDB> = ForeignKeyExistenceOracle::default().into();
