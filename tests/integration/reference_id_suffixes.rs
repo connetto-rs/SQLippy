@@ -70,3 +70,42 @@ fn a_column_reaching_the_primary_key_through_a_foreign_key_names_both_columns() 
         ]
     );
 }
+
+#[test]
+fn a_column_named_after_the_natural_key_column_it_references_is_not_reported() {
+    assert_eq!(
+        findings(
+            "CREATE TABLE app_list_versions (
+                 app_id UUID NOT NULL,
+                 version BIGINT NOT NULL,
+                 PRIMARY KEY (app_id, version)
+             );
+             CREATE TABLE app_list_entries (
+                 app_id UUID NOT NULL,
+                 version BIGINT NOT NULL,
+                 FOREIGN KEY (app_id, version) REFERENCES app_list_versions (app_id, version)
+             );
+             CREATE TABLE app_installations (
+                 app_id UUID NOT NULL,
+                 accepted_version BIGINT NOT NULL,
+                 FOREIGN KEY (app_id, accepted_version) REFERENCES app_list_versions (app_id, version)
+             );",
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_natural_key_name_glued_to_a_longer_word_is_reported() {
+    assert_eq!(
+        findings(
+            "CREATE TABLE versions (version BIGINT PRIMARY KEY);
+             CREATE TABLE releases (subversion BIGINT REFERENCES versions (version));",
+        ),
+        vec![
+            "Foreign key host column 'releases.subversion' references primary key column \
+             'versions.version' but does not end with 'id'."
+                .to_owned()
+        ]
+    );
+}

@@ -1,6 +1,7 @@
 //! Submodule providing the `ReferenceWithoutIdSuffix` constraint, which
 //! enforces that foreign key host columns that reference primary key columns
-//! (directly or indirectly) must have names ending with "id".
+//! (directly or indirectly) must have names ending with "id", unless they are
+//! named after a referenced natural-key column.
 
 use sql_traits::{
     errors::LookupError,
@@ -16,6 +17,10 @@ use crate::{
 /// Struct defining a constraint that enforces that foreign key host columns
 /// that reference primary key columns (directly or indirectly) must have names
 /// ending with "id".
+///
+/// A host column named after the referenced column is exempt when that name
+/// does not end with "id", as in `accepted_version` referencing the natural
+/// key column `version`, since the suffix would misname the value.
 ///
 /// # Example
 ///
@@ -75,6 +80,16 @@ use crate::{
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema_other_fk).is_ok());
+///
+/// // `accepted_version` is named after the natural key column `version`
+/// let valid_schema_natural_key = ParserDB::parse::<GenericDialect>(
+///     "
+/// CREATE TABLE versions (version INT PRIMARY KEY);
+/// CREATE TABLE installations (accepted_version INT REFERENCES versions (version));
+/// ",
+/// )
+/// .unwrap();
+/// assert!(constrainer.validate_schema(&valid_schema_natural_key).is_ok());
 /// ```
 pub struct ReferenceWithoutIdSuffix<C>(std::marker::PhantomData<C>);
 
@@ -97,7 +112,7 @@ impl<C> Rule for ReferenceWithoutIdSuffix<C> {
         static METADATA: RuleMetadata = RuleMetadata {
             name: rule_name!(ReferenceWithoutIdSuffix),
             group: LintGroup::Style,
-            rationale: "Ending every column that references a primary key in `_id` shows at a glance which columns are references.",
+            rationale: "Ending a column that references a primary key in `_id`, or naming it after the natural key column it references, shows at a glance which columns are references.",
             source: None,
             basis: Basis::Declared,
             example: RuleExample {
@@ -109,6 +124,14 @@ CREATE TABLE children (parent_id INT REFERENCES parents (id));",
         };
         &METADATA
     }
+}
+
+/// Returns whether `host_name` is `referenced_name`, alone or as its last
+/// underscore-separated word.
+fn is_named_after(host_name: &str, referenced_name: &str) -> bool {
+    host_name
+        .strip_suffix(referenced_name)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
 }
 
 impl<DB: DatabaseLike> ReferenceWithoutIdSuffix<DB> {
@@ -149,7 +172,11 @@ impl<DB: DatabaseLike> ForeignKeyRule for ReferenceWithoutIdSuffix<DB> {
             .host_columns(database)?
             .zip(foreign_key.referenced_columns(database)?)
         {
-            if host_column.column_name().ends_with("id") {
+            // A host named after an "id" column already passes the first test,
+            // so the second only exempts names of natural-key columns.
+            if host_column.column_name().ends_with("id")
+                || is_named_after(host_column.column_name(), referenced_column.column_name())
+            {
                 continue;
             }
             let reference =
