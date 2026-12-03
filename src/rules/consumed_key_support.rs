@@ -4,7 +4,7 @@ use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
-    structs::{IdentifierCase, TriggerRow},
+    structs::{ConstraintDeferral, IdentifierCase, TriggerRow},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
     utils::walk::walk_mut,
 };
@@ -12,9 +12,9 @@ use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, FunctionArg,
     FunctionArgExpr, FunctionArguments, FunctionCalledOnNull, FunctionSecurity, Ident, InTarget,
     ObjectName, Query, ReferentialAction, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, TriggerEvent, TriggerPeriod, Update, VisitorMut,
+    TableWithJoins, TriggerEvent, TriggerPeriod, UnaryOperator, Update, VisitorMut,
 };
-use sqlparser_plpgsql::embedded::{Node, NodeKind};
+use sqlparser_plpgsql::embedded::{Block, Loop, Node, NodeKind};
 
 use crate::{
     deployment::Deployment,
@@ -24,16 +24,16 @@ use crate::{
         expression_site_support::parsed_body_statements,
         function_body_support::parameter,
         function_reach_support::Reach,
-        guarded_parent_support::always_runs_unless,
+        guarded_parent_support::{always_runs_unless, lone_select, qualified},
         key_support::{checked_whenever_set, equality_keys, key_pairs},
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         policy_read_support::reads_every_row,
         policy_support::{
             acting, client_roles, conjuncts, equated, is_column_reference, is_contradiction,
-            sets_only_search_path, unwrapped,
+            only_equalities, sets_only_search_path, unwrapped,
         },
         trigger_support::{
-            WritesTable, fires_for_clients, fires_on_insert, names_new_field, new_field,
+            WritesTable, evaluated, fires_for_clients, fires_on_insert, names_new_field, new_field,
             new_fields_as_columns, row, row_trigger, stored, stored_parts,
         },
     },
@@ -192,7 +192,9 @@ pub(crate) fn consumptions<'db, DB: DatabaseLike>(
                 .is_none_or(|condition| skips_null_key(condition, false))
             || !always_runs_unless(&block, "new", |run| run == statement, skips_null_key)
             || !reads_every_row(database, runner, consumption.table)?
-            || !stays_written(database, deployment, trigger, &consumption)?
+            || !stays_written(database, deployment, trigger, &consumption, || {
+                !body.asserts && new_rows.is_none() && raises_unless_found(&block, statement)
+            })?
         {
             continue;
         }
@@ -716,13 +718,15 @@ fn substituted(fact: &Expr, assignments: &[(String, Expr)]) -> Option<Expr> {
 }
 
 /// Whether no client role can bring a row `consumption` writes back or store
-/// a key that bypasses `trigger`. A function a client calls that writes the
-/// named table is not followed.
+/// a key that bypasses `trigger`, `refuses_missed` telling whether the
+/// trigger raises when its consuming statement changes no row. A function a
+/// client calls that writes the named table is not followed.
 fn stays_written<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     trigger: &DB::Trigger,
     consumption: &Consumption<'_, DB>,
+    refuses_missed: impl FnOnce() -> bool,
 ) -> Result<bool, LookupError> {
     let named = consumption.table;
     let deletes = matches!(consumption.effect, Effect::Delete);
@@ -790,16 +794,10 @@ fn stays_written<DB: DatabaseLike>(
         inserts |= on_named.insert.on_any_column();
         removes |= on_named.delete || on_named.truncate;
     }
-    // A client inserting a row naming a deleted key brings it back.
-    if deletes {
-        return Ok(!inserts);
-    }
     if !inserts {
         return Ok(true);
     }
-    // A client inserting a second row with the naming values names the key
-    // again, and a removed row comes back only once its referencing rows are
-    // gone.
+    // A second row naming the key would stay unconsumed beside the first.
     let unique = equality_keys(database, named)?.iter().any(|columns| {
         columns
             .iter()
@@ -808,7 +806,149 @@ fn stays_written<DB: DatabaseLike>(
     if !unique {
         return Ok(false);
     }
-    Ok(!removes || held_while_referenced(database, consumption.written, named, &keys)?)
+    if !deletes && (!removes || held_while_referenced(database, consumption.written, named, &keys)?)
+    {
+        return Ok(true);
+    }
+    // A consumption skipping a row deleted under it stores the key beside its reissued row.
+    Ok(refuses_missed() && reissue_refused(database, consumption.written, named, &keys)?)
+}
+
+/// Whether an immediate `AFTER INSERT` row trigger of `named` raises
+/// whenever a row of `written` holds the inserted row's values of `keys`.
+fn reissue_refused<DB: DatabaseLike>(
+    database: &DB,
+    written: &DB::Table,
+    named: &DB::Table,
+    keys: &[(&DB::Column, &DB::Column)],
+) -> Result<bool, LookupError> {
+    for trigger in named.triggers(database)? {
+        // A deferred check lets the inserting transaction reach the key first.
+        if !row_trigger(trigger, TriggerPeriod::After)
+            || !fires_on_insert(trigger)
+            || trigger.condition().is_some()
+            || trigger
+                .deferral()
+                .is_some_and(|deferral| deferral != ConstraintDeferral::NotDeferrable)
+            || !fires_for_clients(database, trigger)?
+        {
+            continue;
+        }
+        let Some((function, block)) = trigger
+            .function(database)
+            .and_then(|function| Some((function, plpgsql_block(function)?)))
+        else {
+            continue;
+        };
+        let mut body = Body::default();
+        walk_block(&mut body, &block, Untracked);
+        let writes_either = [written, named].into_iter().any(|table| {
+            let mut reach = Reach::new(database, WritesTable::new(database, table));
+            body.statements
+                .iter()
+                .any(|statement| !reach.occurrences(statement).is_empty())
+                || body
+                    .queries
+                    .iter()
+                    .any(|query| !reach.occurrences(query).is_empty())
+        });
+        if !body.dynamic
+            && !body.asserts
+            && !writes_either
+            && reads_every_row(database, function, written)?
+            && always_runs_unless(
+                &block,
+                "new",
+                |_| false,
+                |condition, holds| refutes_holder(database, written, keys, condition, holds),
+            )
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `condition` evaluated to `holds` shows that no row of `written`
+/// holds the inserted row's values of `keys`.
+fn refutes_holder<DB: DatabaseLike>(
+    database: &DB,
+    written: &DB::Table,
+    keys: &[(&DB::Column, &DB::Column)],
+    condition: &Expr,
+    holds: bool,
+) -> bool {
+    match condition {
+        Expr::Nested(inner) => refutes_holder(database, written, keys, inner, holds),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => refutes_holder(database, written, keys, expr, !holds),
+        Expr::Exists { subquery, negated } => {
+            *negated == holds && finds_holder(database, written, keys, subquery)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `query` finds every row of `written` holding the inserted row's
+/// values of `keys`, each conjunct of its filter equating a key column with
+/// `NEW`'s field it names.
+fn finds_holder<DB: DatabaseLike>(
+    database: &DB,
+    written: &DB::Table,
+    keys: &[(&DB::Column, &DB::Column)],
+    query: &Query,
+) -> bool {
+    let Some((select, name)) = lone_select(database, query, written) else {
+        return false;
+    };
+    select
+        .selection
+        .as_ref()
+        .map_or(Some(Vec::new()), only_equalities)
+        .is_some_and(|pairs| {
+            pairs.into_iter().all(|(left, right)| {
+                [(left, right), (right, left)]
+                    .into_iter()
+                    .any(|(column, value)| {
+                        qualified(database, column, &name, written)
+                            .zip(new_field(value))
+                            .is_some_and(|(column, field)| {
+                                keys.iter().any(|&(key, referenced)| {
+                                    key == column && field == referenced.stored_column_name()
+                                })
+                            })
+                    })
+            })
+        })
+}
+
+/// Whether every path past `statement`, a consuming `UPDATE` or `DELETE`,
+/// raises unless `FOUND` shows it changed a row, before running another.
+fn raises_unless_found(block: &Block, statement: &Statement) -> bool {
+    if !matches!(statement, Statement::Update(_) | Statement::Delete(_)) {
+        return false;
+    }
+    let mut refusal = Refusal {
+        consuming: statement,
+        unchecked: false,
+    };
+    walk_block(&mut refusal, block, Unconfirmed(false));
+    !refusal.unchecked
+}
+
+/// Whether `condition` evaluated to `holds` shows `FOUND` true.
+fn shows_found(condition: &Expr, holds: bool) -> bool {
+    match condition {
+        Expr::Nested(inner) => shows_found(inner, holds),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => shows_found(expr, !holds),
+        Expr::Identifier(name) => holds && stored(name) == "found",
+        _ => false,
+    }
 }
 
 /// Whether a foreign key of `written` onto `named` over every pair of
@@ -861,6 +1001,59 @@ impl FlowState for Untracked {
     fn join(&mut self, _other: Self) {}
 }
 
+/// Whether a path has run the consuming statement without passing a
+/// condition showing `FOUND` true since.
+#[derive(Clone, Copy)]
+struct Unconfirmed(bool);
+
+impl FlowState for Unconfirmed {
+    fn join(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// Follows a consumption trigger's function to whether a path leaves the
+/// consuming statement's `FOUND` unchecked.
+struct Refusal<'s> {
+    consuming: &'s Statement,
+    unchecked: bool,
+}
+
+impl FlowVisitor for Refusal<'_> {
+    type State = Unconfirmed;
+
+    fn enter(&mut self, block: &Block, _state: &mut Unconfirmed) {
+        self.unchecked |= block
+            .declarations
+            .iter()
+            .any(|declaration| declaration.name == "found");
+    }
+
+    fn repeat(&mut self, _repeated: &Loop, state: &mut Unconfirmed) {
+        self.unchecked |= state.0;
+    }
+
+    fn query(&mut self, _query: &Query, _state: &mut Unconfirmed) {}
+
+    fn statement(&mut self, statement: &Statement, state: &mut Unconfirmed) {
+        self.unchecked |= state.0;
+        state.0 = statement == self.consuming;
+    }
+
+    fn step(&mut self, node: &Node, state: &mut Unconfirmed) {
+        if matches!(
+            node.kind,
+            NodeKind::Return { .. } | NodeKind::Fetch(_) | NodeKind::Move { .. }
+        ) {
+            self.unchecked |= state.0;
+        }
+    }
+
+    fn assume(&mut self, condition: &Query, holds: bool, state: &mut Unconfirmed) {
+        state.0 &= !evaluated(condition).is_some_and(|condition| shows_found(condition, holds));
+    }
+}
+
 /// The statements and queries a trigger function's body runs.
 #[derive(Default)]
 struct Body {
@@ -868,6 +1061,9 @@ struct Body {
     queries: Vec<Query>,
     /// Whether the body runs dynamic SQL, which may write any table.
     dynamic: bool,
+    /// Whether the body asserts, which a session skips by turning
+    /// `plpgsql.check_asserts` off.
+    asserts: bool,
 }
 
 impl FlowVisitor for Body {
@@ -887,5 +1083,6 @@ impl FlowVisitor for Body {
 
     fn step(&mut self, node: &Node, _state: &mut Untracked) {
         self.dynamic |= matches!(node.kind, NodeKind::Dynamic { .. });
+        self.asserts |= matches!(node.kind, NodeKind::Assert(_));
     }
 }

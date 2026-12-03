@@ -299,7 +299,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                     [(left, right), (right, left)]
                         .into_iter()
                         .any(|(column, value)| {
-                            self.qualified(column, &name, self.referenced)
+                            qualified(self.database, column, &name, self.referenced)
                                 .zip(self.field(value, false))
                                 .is_some_and(|(referenced, host)| {
                                     self.pairs.contains(&(host, referenced))
@@ -481,7 +481,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// table, the other host columns are `NOT NULL` so the foreign key checks
     /// the row, and other conjuncts only narrow it.
     fn finds_subtype_row(&self, query: &Query) -> bool {
-        let Some((select, name)) = self.lone_select(query, self.table) else {
+        let Some((select, name)) = lone_select(self.database, query, self.table) else {
             return false;
         };
         let mut matched = Vec::new();
@@ -492,7 +492,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             .flat_map(equated)
         {
             for (column, value) in [(left, right), (right, left)] {
-                if let Some(host) = self.qualified(column, &name, self.table)
+                if let Some(host) = qualified(self.database, column, &name, self.table)
                     && let Some(referenced) = self.referenced_field(value)
                     && self.pairs.contains(&(host, referenced))
                 {
@@ -517,7 +517,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// exists, since each conjunct of its filter equates a column of the
     /// referenced table no row holds `NULL` in with `NEW`'s value of it.
     fn finds_referenced_row(&self, query: &Query) -> bool {
-        let Some((select, name)) = self.lone_select(query, self.referenced) else {
+        let Some((select, name)) = lone_select(self.database, query, self.referenced) else {
             return false;
         };
         select
@@ -529,85 +529,16 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                     [(left, right), (right, left)]
                         .into_iter()
                         .any(|(column, value)| {
-                            self.qualified(column, &name, self.referenced)
-                                .is_some_and(|column| {
+                            qualified(self.database, column, &name, self.referenced).is_some_and(
+                                |column| {
                                     self.referenced_field(value) == Some(column)
                                         && may_hold_null(self.database, column)
                                             .is_ok_and(|nullable| !nullable)
-                                })
+                                },
+                            )
                         })
                 })
             })
-    }
-
-    /// The `SELECT` of `query` with the name it reads `table` by, when it
-    /// reads that table alone, without a child table's rows, and returns a
-    /// row for each row its filter keeps, with no grouping, aggregate,
-    /// window, set operation or limit.
-    fn lone_select<'q>(&self, query: &'q Query, table: &DB::Table) -> Option<(&'q Select, String)> {
-        if query.with.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
-            return None;
-        }
-        let SetExpr::Select(select) = query.body.as_ref() else {
-            return None;
-        };
-        let [from] = select.from.as_slice() else {
-            return None;
-        };
-        let plain = select.top.is_none()
-            && select.into.is_none()
-            && select.prewhere.is_none()
-            && select.having.is_none()
-            && select.qualify.is_none()
-            && select.lateral_views.is_empty()
-            && select.connect_by.is_empty()
-            && select.named_window.is_empty()
-            && from.joins.is_empty()
-            && matches!(&select.group_by, GroupByExpr::Expressions(grouped, modifiers)
-                if grouped.is_empty() && modifiers.is_empty())
-            && select.projection.iter().all(|item| match item {
-                SelectItem::UnnamedExpr(expression)
-                | SelectItem::ExprWithAlias {
-                    expr: expression, ..
-                } => {
-                    matches!(
-                        expression,
-                        Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-                    )
-                }
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
-                SelectItem::ExprWithAliases { .. } => false,
-            });
-        if !plain {
-            return None;
-        }
-        Some((
-            select.as_ref(),
-            sole_relation(self.database, &from.relation, table)?,
-        ))
-    }
-
-    /// The column of `table` that `expression` names, bare or qualified by
-    /// `name`.
-    fn qualified(
-        &self,
-        expression: &Expr,
-        name: &str,
-        table: &'db DB::Table,
-    ) -> Option<&'db DB::Column> {
-        let column = match expression {
-            Expr::Nested(inner) => return self.qualified(inner, name, table),
-            Expr::Identifier(column) => column,
-            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [relation, column] if stored(relation) == name => column,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        table
-            .columns(self.database)
-            .ok()?
-            .find(|candidate| names_column(candidate, column))
     }
 }
 
@@ -644,6 +575,80 @@ pub(crate) fn sole_relation<DB: DatabaseLike>(
         Some(_) => None,
         None => stored_parts(name).pop().map(Cow::into_owned),
     }
+}
+
+/// The `SELECT` of `query` with the name it reads `table` by, when it reads
+/// that table alone, without a child table's rows, and returns a row for
+/// each row its filter keeps, with no grouping, aggregate, window, set
+/// operation or limit.
+pub(crate) fn lone_select<'q, DB: DatabaseLike>(
+    database: &DB,
+    query: &'q Query,
+    table: &DB::Table,
+) -> Option<(&'q Select, String)> {
+    if query.with.is_some() || query.limit_clause.is_some() || query.fetch.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let [from] = select.from.as_slice() else {
+        return None;
+    };
+    let plain = select.top.is_none()
+        && select.into.is_none()
+        && select.prewhere.is_none()
+        && select.having.is_none()
+        && select.qualify.is_none()
+        && select.lateral_views.is_empty()
+        && select.connect_by.is_empty()
+        && select.named_window.is_empty()
+        && from.joins.is_empty()
+        && matches!(&select.group_by, GroupByExpr::Expressions(grouped, modifiers)
+            if grouped.is_empty() && modifiers.is_empty())
+        && select.projection.iter().all(|item| match item {
+            SelectItem::UnnamedExpr(expression)
+            | SelectItem::ExprWithAlias {
+                expr: expression, ..
+            } => {
+                matches!(
+                    expression,
+                    Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                )
+            }
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
+            SelectItem::ExprWithAliases { .. } => false,
+        });
+    if !plain {
+        return None;
+    }
+    Some((
+        select.as_ref(),
+        sole_relation(database, &from.relation, table)?,
+    ))
+}
+
+/// The column of `table` that `expression` names, bare or qualified by
+/// `name`.
+pub(crate) fn qualified<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    expression: &Expr,
+    name: &str,
+    table: &'db DB::Table,
+) -> Option<&'db DB::Column> {
+    let column = match expression {
+        Expr::Nested(inner) => return qualified(database, inner, name, table),
+        Expr::Identifier(column) => column,
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [relation, column] if stored(relation) == name => column,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    table
+        .columns(database)
+        .ok()?
+        .find(|candidate| names_column(candidate, column))
 }
 
 /// Whether `trigger` fires on every `UPDATE`, naming no columns.
