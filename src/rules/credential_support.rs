@@ -409,6 +409,61 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 }
             }
             Expr::Subquery(query) => self.query_is_null(query, scope)?,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                match scope.types.reference(expression)? {
+                    Some((definition, _)) => self.column_is_null(&definition, scope)?,
+                    None => false,
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the column `definition` defines is `NULL` in every row its
+    /// relation returns when every credential is `NULL`. An expression
+    /// defining it counts only where `scope` types it and it holds no nested
+    /// query.
+    fn column_is_null(
+        &self,
+        definition: &ColumnDefinition<'_, '_, 'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<bool, LookupError> {
+        Ok(match definition {
+            ColumnDefinition::Expression { expression, .. } => {
+                walk(*expression, &mut NestedQuery).is_continue()
+                    && match scope.types.reference(expression) {
+                        Err(LookupError::ExpressionNotInQuery { .. }) => false,
+                        result => {
+                            result?;
+                            self.is_null(expression, scope)?
+                        }
+                    }
+            }
+            ColumnDefinition::Values { rows } => {
+                for row in rows.iter() {
+                    if !self.column_is_null(&row.definition(), scope)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            ColumnDefinition::SetOperation {
+                operator,
+                left,
+                right,
+            } => match operator {
+                SetOperator::Union => {
+                    self.column_is_null(&left.definition(), scope)?
+                        && self.column_is_null(&right.definition(), scope)?
+                }
+                SetOperator::Intersect => {
+                    self.column_is_null(&left.definition(), scope)?
+                        || self.column_is_null(&right.definition(), scope)?
+                }
+                SetOperator::Except | SetOperator::Minus => {
+                    self.column_is_null(&left.definition(), scope)?
+                }
+            },
             _ => false,
         })
     }
@@ -1837,6 +1892,17 @@ fn may_group_by_nothing(item: &Expr) -> bool {
         Expr::Rollup(_) | Expr::Cube(_) => true,
         Expr::GroupingSets(sets) => sets.iter().any(|set| set.iter().all(may_group_by_nothing)),
         _ => false,
+    }
+}
+
+/// Stops at a nested query.
+struct NestedQuery;
+
+impl Visitor for NestedQuery {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
     }
 }
 

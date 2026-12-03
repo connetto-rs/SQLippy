@@ -287,7 +287,8 @@ fn a_helper_reading_with_items_that_return_rows_without_a_credential_is_reported
     }
 }
 
-/// Helpers and views returning the caller's teams, and every team.
+/// Helpers and views returning the caller's teams, every team, and the
+/// invitees' names.
 const RELATIONS: &str = "
     CREATE FUNCTION my_teams() RETURNS SETOF INT LANGUAGE sql STABLE
       AS $$ SELECT team_id FROM members WHERE member = current_setting('app.user_id', true) $$;
@@ -298,7 +299,8 @@ const RELATIONS: &str = "
     CREATE VIEW my_memberships AS SELECT team_id FROM members WHERE member = CRED;
     CREATE VIEW my_team_ids AS SELECT my_teams() AS team_id;
     CREATE VIEW from_my_teams AS SELECT t AS team_id FROM my_teams() t;
-    CREATE VIEW all_memberships AS SELECT team_id FROM members;";
+    CREATE VIEW all_memberships AS SELECT team_id FROM members;
+    CREATE VIEW invitee_names AS SELECT lower(invitee) AS id FROM invitations;";
 
 /// A write scoped by the set `scope` returns.
 fn scoped_by(scope: &str) -> String {
@@ -327,6 +329,22 @@ fn a_set_reading_a_relation_that_requires_a_credential_passes() {
          INTERSECT SELECT team_id FROM members WHERE member = CRED",
         "SELECT team_id FROM members WHERE member = CRED
          EXCEPT SELECT team_id FROM invitations",
+        "SELECT i.team_id FROM invitations i JOIN (SELECT CRED AS id) me ON i.invitee = me.id",
+        "WITH me AS (SELECT CRED AS id)
+         SELECT i.team_id FROM invitations i, me WHERE i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i CROSS JOIN LATERAL (SELECT CRED AS id) me
+         WHERE i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i JOIN (VALUES (CRED)) me (id) ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT CRED AS id UNION SELECT NULL) me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT CRED AS id INTERSECT SELECT invitee FROM invitations) me
+           ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT CRED AS id EXCEPT SELECT 'dan') me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT invitee AS id FROM invitations INTERSECT SELECT CRED) me
+           ON i.invitee = me.id",
     ] {
         assert_eq!(reported(&scoped_by(scope)), Vec::<String>::new(), "{scope}");
     }
@@ -362,6 +380,17 @@ fn a_set_reading_a_relation_that_returns_rows_without_a_credential_is_reported()
         "SELECT team_id FROM all_memberships",
         "SELECT team_id FROM invitations
          EXCEPT SELECT team_id FROM members WHERE member = CRED",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT coalesce(CRED, 'bob') AS id) me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (VALUES (CRED), ('bob')) me (id) ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT CRED AS id UNION SELECT 'bob') me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT 'bob' AS id EXCEPT SELECT CRED) me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i JOIN invitee_names me ON i.invitee = me.id",
+        "SELECT i.team_id FROM invitations i
+         JOIN (SELECT (SELECT min(invitee) FROM invitations) AS id) me ON i.invitee = me.id",
     ] {
         assert_eq!(reported(&scoped_by(scope)), ["Warn members.w"], "{scope}");
     }
@@ -466,16 +495,24 @@ fn a_credential_free_arm_the_checks_admit_is_reported() {
     );
 }
 
-fn scoped_by_caller(caller: &str) -> String {
+/// The administrators' write through a caller's name `caller` returns,
+/// read by a definer as `administered_for`.
+fn scoped_by_caller_in(caller: &str, administered_for: &str) -> String {
     format!(
         "{READ_BY_SUBLINK}
          CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$ {caller} $$;
          CREATE FUNCTION administered_for(kind TEXT) RETURNS SETOF INT LANGUAGE sql STABLE
-           SECURITY DEFINER AS $$
-           SELECT team_id FROM members WHERE member = (SELECT caller(kind)) AND role = 'admin' $$;
+           SECURITY DEFINER AS $$ {administered_for} $$;
          CREATE FUNCTION administered() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$
            SELECT * FROM administered_for(current_setting('role')) $$;
          CREATE POLICY w ON members FOR INSERT WITH CHECK (team_id IN (SELECT * FROM administered()));"
+    )
+}
+
+fn scoped_by_caller(caller: &str) -> String {
+    scoped_by_caller_in(
+        caller,
+        "SELECT team_id FROM members WHERE member = (SELECT caller(kind)) AND role = 'admin'",
     )
 }
 
@@ -485,6 +522,7 @@ fn a_scalar_helper_null_without_a_credential_passes() {
         "SELECT CASE WHEN kind IN ('authenticated', 'delegated') THEN CRED END",
         "SELECT CRED",
         "SELECT invitee FROM invitations WHERE invitee = CRED",
+        "WITH me AS (SELECT CRED AS id) SELECT id FROM me WHERE kind = 'authenticated'",
         "SELECT caller_again(kind)",
     ] {
         assert_eq!(
@@ -508,6 +546,7 @@ fn a_scalar_helper_with_a_value_without_a_credential_is_reported() {
         "SELECT count(*)::TEXT FROM invitations WHERE invitee = CRED",
         "SELECT invitee FROM invitations",
         "SELECT invitee FROM invitations WHERE invitee = CRED OR kind IS NOT NULL",
+        "WITH me AS (SELECT coalesce(CRED, 'anonymous') AS id) SELECT id FROM me",
     ] {
         assert_eq!(
             reported(&scoped_by_caller(caller)),
@@ -515,6 +554,38 @@ fn a_scalar_helper_with_a_value_without_a_credential_is_reported() {
             "{caller}"
         );
     }
+}
+
+/// A caller's name, `NULL` without a credential.
+const NULL_CALLER: &str = "SELECT CASE WHEN kind = 'authenticated' THEN CRED END";
+
+#[test]
+fn a_definer_reading_a_null_caller_through_a_relation_passes() {
+    for administered_for in [
+        "WITH me AS (SELECT caller(kind) AS id)
+         SELECT m.team_id FROM members m, me WHERE m.member = me.id AND m.role = 'admin'",
+        "SELECT m.team_id FROM members m JOIN (SELECT caller(kind) AS id) me ON m.member = me.id
+         WHERE m.role = 'admin'",
+    ] {
+        assert_eq!(
+            reported(&scoped_by_caller_in(NULL_CALLER, administered_for)),
+            Vec::<String>::new(),
+            "{administered_for}"
+        );
+    }
+}
+
+#[test]
+fn a_definer_reading_a_caller_with_a_value_through_a_relation_is_reported() {
+    assert_eq!(
+        reported(&scoped_by_caller_in(
+            NULL_CALLER,
+            "SELECT m.team_id FROM members m
+             JOIN (SELECT coalesce(caller(kind), 'anonymous') AS id) me ON m.member = me.id
+             WHERE m.role = 'admin'"
+        )),
+        ["Warn members.w"]
+    );
 }
 
 const GRANTEE_KINDS: &str = "
