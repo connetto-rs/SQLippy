@@ -149,6 +149,8 @@ mod trigger_filter_in_body;
 pub use trigger_filter_in_body::TriggerFilterInBody;
 mod deferred_check_deleted_row;
 pub use deferred_check_deleted_row::DeferredCheckDeletedRow;
+mod immediate_key_between_cascades;
+pub use immediate_key_between_cascades::ImmediateKeyBetweenCascades;
 mod timestamp_date_equality;
 pub use timestamp_date_equality::TimestampDateEquality;
 mod current_time_equality;
