@@ -17,10 +17,11 @@ use sqlparser::ast::{
     ArgMode, BinaryOperator, CastKind, Cte, DataType, Distinct, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint,
     JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor,
     TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
     WildcardAdditionalOptions, With,
 };
+use sqlparser_plpgsql::embedded::{Node, NodeKind};
 
 use crate::rules::null_support::strictness;
 use crate::{
@@ -30,7 +31,7 @@ use crate::{
         closed_set_support::same_identity,
         cte_support::{same_name, stored_relation, stored_table},
         function_reach_support::calls_builtin,
-        plpgsql_flow_support::rows_query,
+        plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, rows_query, walk_block},
         policy_support::{may_aggregate, sql_query_body, sql_set_body},
         row_equality_support::{RowEqualities, TableFacts},
         type_support::parse_type,
@@ -1044,9 +1045,11 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         })
     }
 
-    /// Whether a `LANGUAGE sql` function returning one value, whose body is
-    /// one query, returns `NULL` when every credential is `NULL`, with the
-    /// input parameters holding what `passed` tells.
+    /// Whether a function returning one value returns `NULL` when every
+    /// credential is `NULL`: a `LANGUAGE sql` function whose body is one
+    /// query or a `RETURN` expression, with the input parameters holding
+    /// what `passed` tells, or a PL/pgSQL function each of whose `RETURN`s
+    /// returns a value `NULL` whatever its parameters and variables hold.
     fn body_is_null(
         &self,
         function: &'a DB::Function,
@@ -1055,8 +1058,36 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         if function.returns_set() {
             return Ok(false);
         }
-        let Some(query) = sql_query_body(self.database, function)? else {
-            return Ok(false);
+        if let Some(block) = plpgsql_block(function) {
+            let mut returned = Returned(Some(Vec::new()));
+            walk_block(&mut returned, &block, Untracked);
+            let Some(values) = returned.0.filter(|values| !values.is_empty()) else {
+                return Ok(false);
+            };
+            for value in &values {
+                let null = self.read_body(
+                    function,
+                    value,
+                    &Passed::default(),
+                    false,
+                    |query, scope| self.query_is_null(query, scope),
+                )?;
+                if !null {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let query = match sql_query_body(self.database, function)? {
+            Some(query) => query,
+            None => match function.body_expression(self.database)? {
+                Some(returned) => Cow::Owned(rows_query(
+                    vec![SelectItem::UnnamedExpr(returned.into_owned())],
+                    Vec::new(),
+                    None,
+                )),
+                None => return Ok(false),
+            },
         };
         self.read_body(function, &query, passed, false, |query, scope| {
             self.query_is_null(query, scope)
@@ -2171,6 +2202,28 @@ impl Visitor for NestedQuery {
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
         ControlFlow::Break(())
+    }
+}
+
+/// The value each `RETURN` of a PL/pgSQL body returns, `None` once a
+/// `RETURN` returns none.
+struct Returned(Option<Vec<Query>>);
+
+impl FlowVisitor for Returned {
+    type State = Untracked;
+
+    fn query(&mut self, _query: &Query, _state: &mut Untracked) {}
+
+    fn statement(&mut self, _statement: &Statement, _state: &mut Untracked) {}
+
+    fn step(&mut self, node: &Node, _state: &mut Untracked) {
+        let NodeKind::Return { value } = &node.kind else {
+            return;
+        };
+        match (value, &mut self.0) {
+            (Some(value), Some(values)) => values.push(Query::clone(value)),
+            _ => self.0 = None,
+        }
     }
 }
 

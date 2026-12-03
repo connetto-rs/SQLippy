@@ -26,7 +26,7 @@ use crate::{
         function_reach_support::Reach,
         guarded_parent_support::{always_runs_unless, lone_select, qualified},
         key_support::{checked_whenever_set, equality_keys, key_pairs},
-        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, Untracked, plpgsql_block, walk_block},
         policy_read_support::reads_every_row,
         policy_support::{
             acting, client_roles, conjuncts, equated, is_column_reference, is_contradiction,
@@ -991,14 +991,6 @@ fn column_named<'db, DB: DatabaseLike>(
     Ok(table
         .columns(database)?
         .find(|column| column.stored_column_name() == Cow::Borrowed(name)))
-}
-
-/// A path state carrying nothing.
-#[derive(Clone)]
-struct Untracked;
-
-impl FlowState for Untracked {
-    fn join(&mut self, _other: Self) {}
 }
 
 /// Whether a path has run the consuming statement without passing a

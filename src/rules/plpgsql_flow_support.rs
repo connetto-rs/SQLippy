@@ -587,6 +587,14 @@ pub(crate) trait FlowState: Clone {
     fn join(&mut self, other: Self);
 }
 
+/// A path state carrying nothing.
+#[derive(Clone)]
+pub(crate) struct Untracked;
+
+impl FlowState for Untracked {
+    fn join(&mut self, _other: Self) {}
+}
+
 /// The steps a rule reads, each seen with the state of a path reaching it.
 pub(crate) trait FlowVisitor {
     /// What the rule carries along each path.
