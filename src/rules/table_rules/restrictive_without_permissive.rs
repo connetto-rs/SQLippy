@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use sql_traits::traits::{DatabaseLike, PolicyLike, TableLike};
+use sql_traits::{
+    structs::{ActingRole, TablePrivileges},
+    traits::{DatabaseLike, PolicyLike, TableLike},
+};
 use sqlparser::ast::CreatePolicyType;
 
 use crate::{
@@ -20,7 +23,8 @@ use crate::{
 /// it with every restrictive policy, so a restrictive policy matters only for
 /// a caller and command some permissive policy also covers. A restrictive
 /// policy is reported when no caller is reached both by it and by a
-/// permissive policy for one of its commands. The callers considered are
+/// permissive policy for one of its commands, and some caller it reaches may
+/// hold the table privilege for one of them. The callers considered are
 /// every declared role with the roles it inherits through memberships
 /// granted with `INHERIT`, as PostgreSQL follows them, every role a policy
 /// names without declaring it, and a caller holding only `PUBLIC`. The
@@ -28,6 +32,12 @@ use crate::{
 /// condition never decides anything. A restrictive policy over every command
 /// beside a permissive policy for one of them is the usual floor of a
 /// read-only table and is not reported.
+///
+/// A caller the schema proves lacks the privilege for a command, through a
+/// `REVOKE` naming its role, is refused by the privilege system before any
+/// policy runs. A restrictive policy over only such callers and commands is a
+/// cap installed ahead of the grant, which takes effect once a grant and a
+/// permissive policy arrive beneath it, and is not reported.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
@@ -54,6 +64,15 @@ use crate::{
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&narrowed).is_ok());
+///
+/// let ahead_of_grants = ParserDB::parse::<PostgreSqlDialect>(
+///     "CREATE ROLE bot;
+///      CREATE TABLE docs (is_public BOOL);
+///      REVOKE ALL ON docs FROM bot;
+///      CREATE POLICY cap ON docs AS RESTRICTIVE FOR UPDATE TO bot USING (is_public);",
+/// )
+/// .unwrap();
+/// assert!(constrainer.validate_schema(&ahead_of_grants).is_ok());
 /// ```
 pub struct RestrictiveWithoutPermissive<DB>(std::marker::PhantomData<DB>);
 
@@ -103,6 +122,27 @@ fn applies(roles: Option<&[String]>, held: &BTreeSet<String>) -> bool {
     roles.is_none_or(|roles| roles.iter().any(|role| held.contains(role)))
 }
 
+/// One caller a policy may reach.
+struct Caller<C> {
+    /// The roles the caller holds.
+    held: BTreeSet<String>,
+    /// The privileges the caller may hold on the table, `None` for a role no
+    /// statement declares, which may hold any.
+    possible: Option<TablePrivileges<C>>,
+}
+
+impl<C: PartialEq> Caller<C> {
+    /// Whether the caller may hold the table privilege `command` needs.
+    fn may_run(&self, command: Command) -> bool {
+        self.possible.as_ref().is_none_or(|possible| match command {
+            Command::Select => possible.select.on_any_column(),
+            Command::Insert => possible.insert.on_any_column(),
+            Command::Update => possible.update.on_any_column(),
+            Command::Delete => possible.delete,
+        })
+    }
+}
+
 impl<DB: DatabaseLike> TableRule for RestrictiveWithoutPermissive<DB> {
     type Database = DB;
 
@@ -113,18 +153,33 @@ impl<DB: DatabaseLike> TableRule for RestrictiveWithoutPermissive<DB> {
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
         let policies: Vec<_> = table.policies(database)?.collect();
-        let mut callers: Vec<BTreeSet<String>> = database
-            .roles()
-            .map(|role| held_roles(database, role))
-            .collect();
+        if policies
+            .iter()
+            .all(|policy| policy.policy_type() != CreatePolicyType::Restrictive)
+        {
+            return Ok(());
+        }
+        let mut callers = Vec::new();
+        for role in database.roles() {
+            callers.push(Caller {
+                held: held_roles(database, role),
+                possible: Some(table.possible_privileges(role, database)?),
+            });
+        }
         for policy in &policies {
             for role in policy_roles(database, policy).unwrap_or_default() {
                 if database.role(&role).is_none() {
-                    callers.push(BTreeSet::from([role]));
+                    callers.push(Caller {
+                        held: BTreeSet::from([role]),
+                        possible: None,
+                    });
                 }
             }
         }
-        callers.push(BTreeSet::new());
+        callers.push(Caller {
+            held: BTreeSet::new(),
+            possible: Some(table.possible_privileges(ActingRole::Public, database)?),
+        });
         let permissive: Vec<_> = policies
             .iter()
             .filter(|policy| policy.policy_type() != CreatePolicyType::Restrictive)
@@ -135,17 +190,25 @@ impl<DB: DatabaseLike> TableRule for RestrictiveWithoutPermissive<DB> {
                 continue;
             }
             let roles = policy_roles(database, policy);
-            let effective = callers.iter().any(|held| {
-                applies(roles.as_deref(), held)
-                    && Command::ALL.iter().any(|command| {
-                        command.covered_by(policy.command())
-                            && permissive.iter().any(|(granted, granted_roles)| {
-                                command.covered_by(*granted)
-                                    && applies(granted_roles.as_deref(), held)
-                            })
-                    })
-            });
-            if effective {
+            let mut effective = false;
+            let mut denied = false;
+            for caller in callers
+                .iter()
+                .filter(|caller| applies(roles.as_deref(), &caller.held))
+            {
+                for command in Command::ALL
+                    .into_iter()
+                    .filter(|command| command.covered_by(policy.command()))
+                {
+                    let permitted = permissive.iter().any(|(granted, granted_roles)| {
+                        command.covered_by(*granted)
+                            && applies(granted_roles.as_deref(), &caller.held)
+                    });
+                    effective |= permitted;
+                    denied |= !permitted && caller.may_run(command);
+                }
+            }
+            if effective || !denied {
                 continue;
             }
             let mut sites: Vec<PolicySite<DB>> = Vec::new();
@@ -170,7 +233,7 @@ impl<DB: DatabaseLike> TableRule for RestrictiveWithoutPermissive<DB> {
                     table.table_name()
                 ),
                 format!(
-                    "Add the permissive policy that grants what '{name}' narrows, or drop '{name}' if those roles are meant to be denied."
+                    "Add the permissive policy that grants what '{name}' narrows, revoke those commands from its roles if '{name}' is a cap installed ahead of their grants, or drop '{name}' if those roles are meant to be denied."
                 ),
             )?;
         }
