@@ -1,7 +1,7 @@
 //! Schema and constrainer helpers shared by the deployment-aware test suites.
 
 use sqlippy::prelude::*;
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 
 pub fn parse(sql: &str) -> ParserDB {
     ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses")
@@ -42,6 +42,25 @@ pub fn findings(
 
 pub fn finding(rule: &str, level: Level, object: &str) -> (String, Level, String) {
     (rule.to_owned(), level, object.to_owned())
+}
+
+/// Objects of every finding of `constrainer` over `sql` parsed in `D`,
+/// sorted.
+pub fn raised<D: Dialect + Default + 'static>(
+    constrainer: &GenericConstrainer<ParserDB>,
+    sql: &str,
+) -> Vec<String> {
+    let database = ParserDB::parse::<D>(sql).expect("schema parses");
+    let mut objects: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected failure: {other}"),
+        })
+        .collect();
+    objects.sort();
+    objects
 }
 
 pub const GUARDED_SUBTYPE: &str = "

@@ -7,26 +7,9 @@
 //! standing for `~` reads as that match.
 
 use sqlippy::prelude::*;
-use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 
-/// Objects of every finding of `constrainer` over `sql`, parsed in dialect
-/// `D`, sorted.
-fn raised<D: Dialect + Default + 'static>(
-    constrainer: &GenericConstrainer<ParserDB>,
-    sql: &str,
-) -> Vec<String> {
-    let database = ParserDB::parse::<D>(sql).expect("schema parses");
-    let mut objects: Vec<String> = constrainer
-        .diagnostics(&database)
-        .into_iter()
-        .map(|error| match error {
-            Error::Violation(violation) => violation.object().to_owned(),
-            other => panic!("unexpected failure: {other}"),
-        })
-        .collect();
-    objects.sort();
-    objects
-}
+use crate::common::raised;
 
 /// Objects of every `empty_text_allowed` finding over `sql`, sorted.
 fn empty_allowed(sql: &str) -> Vec<String> {
@@ -274,11 +257,13 @@ fn a_pattern_the_analysis_cannot_bound_leaves_the_column_unbounded() {
                 backreference TEXT CHECK (backreference ~ '^([a-z])\1$'),
                 invalid_count TEXT CHECK (invalid_count ~ '^a{0,256}$'),
                 computed TEXT CHECK (computed ~ ('^a' || '$')),
+                compared TEXT CHECK (compared <> '^a$'),
                 unenforced TEXT CHECK (unenforced ~ '^a$') NOT ENFORCED
             );"
         ),
         [
             "entries.backreference",
+            "entries.compared",
             "entries.computed",
             "entries.invalid_count",
             "entries.unenforced",

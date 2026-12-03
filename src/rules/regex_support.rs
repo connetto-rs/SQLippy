@@ -3,12 +3,11 @@
 //! how many characters one holds at most when every match spans the whole
 //! string.
 
-use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator,
-};
+use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, UnaryOperator};
 
 use crate::rules::{
-    closed_set_support::names_cast_column, function_reach_support::calls,
+    closed_set_support::names_cast_column,
+    function_reach_support::{call_arguments, calls},
     literal_support::text_literal,
 };
 
@@ -445,10 +444,7 @@ fn pattern_test<'e>(
             Some((text_literal(right)?, negated))
         }
         Expr::Function(call) if function.is_some_and(|function| calls(call, function)) => {
-            let FunctionArguments::List(list) = &call.args else {
-                return None;
-            };
-            match list.args.as_slice() {
+            match call_arguments(call) {
                 [
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(text)),
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(pattern)),
