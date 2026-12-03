@@ -794,7 +794,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             sets: HelperSets::new(database),
             consumptions: Vec::new(),
             reading: RefCell::new(Vec::new()),
-            facts: TableFacts::new(database),
+            facts: TableFacts::new(database, deployment),
             walks: RefCell::new(HashMap::new()),
             invariants: RefCell::new(HashMap::new()),
             drawn_invariants: RefCell::new(HashMap::new()),
@@ -1557,7 +1557,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// holds the key columns an arm draws, and [`RowEqualities`] follows the
     /// foreign keys that check it and the arm's rows, and the unique keys
     /// telling two of those rows are one, to the columns each pair of them
-    /// holds one value in.
+    /// holds one value in. The matched row is stored, since a key matches a
+    /// committed row or one the writer's own transaction wrote, never the
+    /// row being written.
     fn pinned_columns<'h>(
         &self,
         helper: &'h HelperArms<'a, DB>,
@@ -1569,7 +1571,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         for arm in &helper.arms {
             let origins = helper.origins(arm);
             let mut equalities = RowEqualities::new(&self.facts);
-            let matched = equalities.add(self.parent);
+            let matched = equalities.add_stored(self.parent);
             let rows: Vec<usize> = arm
                 .rows
                 .iter()
