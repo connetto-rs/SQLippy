@@ -5,7 +5,7 @@ use sql_traits::{
     structs::{ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, PolicyLike, TableLike},
 };
-use sqlparser::ast::{BinaryOperator, CreatePolicyType, Expr, InTarget};
+use sqlparser::ast::{BinaryOperator, CreatePolicyType, Expr};
 
 use crate::{
     deployment::{Declaration, Deployment},
@@ -16,10 +16,10 @@ use crate::{
         authority_support::authority_columns,
         credential_support::CredentialJudge,
         grant_support::withheld,
-        null_support::{may_hold_null, null_when, rejects_null},
+        null_support::may_hold_null,
         policy_support::{
             Command, Stage, applied, covers, holds_sublink_or_call, is_column_reference,
-            policy_roles, reads_row, unnested,
+            policy_roles, reads_row,
         },
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
@@ -182,19 +182,10 @@ impl<'db, DB: DatabaseLike> CheckedRow<'db, DB> {
         predicate: &Expr,
         column: &DB::Column,
     ) -> Result<bool, LookupError> {
-        let is_column = |expression: &Expr| {
+        types.rejects_null(predicate, |expression: &Expr| {
             Ok(is_column_reference(expression)
                 && reads_row(self.database, self.table, Some(column), expression)?)
-        };
-        match unnested(predicate) {
-            Expr::In {
-                expr,
-                target: InTarget::Subquery(_),
-                negated: false,
-                ..
-            } => null_when(expr, &is_column, self.database, types),
-            _ => rejects_null(predicate, &is_column, self.database, types),
-        }
+        })
     }
 
     /// What both `left` and `right` bind together.

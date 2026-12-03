@@ -1,5 +1,5 @@
-//! Predicates and expressions that cannot be true, or turn null, while a
-//! bound column is null, and stored columns whose rows may hold null.
+//! Stored columns whose rows may hold null, and the operators and calls
+//! that turn null on a null operand.
 
 use sql_traits::{
     errors::LookupError,
@@ -10,9 +10,7 @@ use sql_traits::{
         CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, OperatorLike, TableLike,
     },
 };
-use sqlparser::ast::{
-    BinaryOperator, CastKind, Expr, Ident, InTarget, IsNotNullSyntax, IsNullSyntax, UnaryOperator,
-};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, IsNotNullSyntax, IsNullSyntax};
 
 /// Whether a row of the table of `column` may hold `NULL` in it, which its
 /// declaration allows and the table's enforced and validated checks do not
@@ -199,108 +197,6 @@ pub(crate) fn null_together<DB: DatabaseLike>(
         assumptions.pop();
     }
     Ok(true)
-}
-
-/// Whether a predicate cannot be true while the column `bound` accepts is
-/// null, reading operators as `types` types them.
-pub(crate) fn rejects_null<DB: DatabaseLike>(
-    filter: &Expr,
-    bound: &impl Fn(&Expr) -> Result<bool, LookupError>,
-    database: &DB,
-    types: &ExpressionContext<'_, '_, DB>,
-) -> Result<bool, LookupError> {
-    Ok(match filter {
-        Expr::IsNotNull { expr: inner, .. } => null_when(inner, bound, database, types)?,
-        Expr::UnaryOp {
-            op: UnaryOperator::Not,
-            expr,
-        } => {
-            let mut inner = expr.as_ref();
-            while let Expr::Nested(nested) = inner {
-                inner = nested;
-            }
-            match inner {
-                Expr::IsNull { expr: inner, .. } => null_when(inner, bound, database, types)?,
-                _ => null_when(inner, bound, database, types)?,
-            }
-        }
-        Expr::Nested(inner) => rejects_null(inner, bound, database, types)?,
-        // A `NULL` left operand makes the comparison `NULL`, or `false` over
-        // no element, and neither is true.
-        Expr::AnyOp {
-            left, compare_op, ..
-        } => {
-            (strictness(database, types, filter, compare_op)?.0
-                && null_when(left, bound, database, types)?)
-                || null_when(filter, bound, database, types)?
-        }
-        // A `NULL` left operand makes `IN` over a query `NULL`, or `false`
-        // over no row, and neither is true.
-        Expr::In {
-            expr,
-            target: InTarget::Subquery(_),
-            negated: false,
-            ..
-        } => null_when(expr, bound, database, types)?,
-        _ => null_when(filter, bound, database, types)?,
-    })
-}
-
-/// Whether a strict expression becomes null when the column `bound` accepts
-/// is null, reading operators as `types` types them.
-pub(crate) fn null_when<DB: DatabaseLike>(
-    expression: &Expr,
-    bound: &impl Fn(&Expr) -> Result<bool, LookupError>,
-    database: &DB,
-    types: &ExpressionContext<'_, '_, DB>,
-) -> Result<bool, LookupError> {
-    let null = |inner: &Expr| null_when(inner, bound, database, types);
-    Ok(match expression {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => bound(expression)?,
-        Expr::Nested(inner)
-        | Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            expr: inner,
-            ..
-        }
-        | Expr::UnaryOp {
-            op: UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not,
-            expr: inner,
-        } => null(inner)?,
-        Expr::BinaryOp {
-            left,
-            op: operator,
-            right,
-        } => {
-            let (left_strict, right_strict) = strictness(database, types, expression, operator)?;
-            (left_strict && null(left)?) || (right_strict && null(right)?)
-        }
-        Expr::AnyOp {
-            left,
-            compare_op: operator,
-            right,
-            ..
-        } => {
-            let (left_strict, right_strict) = strictness(database, types, expression, operator)?;
-            let has_elements =
-                matches!(right.as_ref(), Expr::Array(array) if !array.elem.is_empty());
-            (left_strict && has_elements && null(left)?) || (right_strict && null(right)?)
-        }
-        Expr::Like { expr, pattern, .. }
-        | Expr::ILike { expr, pattern, .. }
-        | Expr::SimilarTo { expr, pattern, .. } => null(expr)? || null(pattern)?,
-        Expr::Between { expr, .. }
-        | Expr::In {
-            expr,
-            target: InTarget::List(_),
-            ..
-        } => null(expr)?,
-        Expr::Function(_) => find_null_passing_argument(database, types, expression, |argument| {
-            Ok(null(argument)?.then_some(()))
-        })?
-        .is_some(),
-        _ => false,
-    })
 }
 
 /// The first of `judge`'s answers for the arguments of the call `expression`

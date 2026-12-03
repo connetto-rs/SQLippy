@@ -20,7 +20,7 @@ use sqlparser::ast::{
 use crate::rules::{
     expression_site_support::{ExpressionFinder, is_null_literal},
     null_support::{
-        extracts_part, find_null_passing_argument, may_hold_null, rejects_null, strictness,
+        extracts_part, find_null_passing_argument, may_hold_null, strictness,
         yields_value_for_values,
     },
     policy_support::conjuncts,
@@ -399,7 +399,7 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
             return Ok(Nullability::Unknown);
         };
         if let Some(entry) = binding.entry() {
-            if excludes_null(self.database, self.types, select, entry)? {
+            if excludes_null(self.types, select, entry)? {
                 return Ok(Nullability::NotNull);
             }
             if select
@@ -697,19 +697,18 @@ fn bound_to<DB: DatabaseLike>(
 
 /// Whether a filter rejects a null value of this exact bound column.
 fn excludes_null<DB: DatabaseLike>(
-    database: &DB,
     types: &ExpressionContext<'_, '_, DB>,
     select: &Select,
     entry: RangeTableEntry<'_>,
 ) -> Result<bool, LookupError> {
     let bound = bound_to(types, entry);
     for filter in select.selection.iter().flat_map(conjuncts) {
-        if rejects_null(filter, &bound, database, types)? {
+        if types.rejects_null(filter, &bound)? {
             return Ok(true);
         }
     }
     for joined in &select.from {
-        if join_rejects_null(database, types, joined, entry)? {
+        if join_rejects_null(types, joined, entry)? {
             return Ok(true);
         }
     }
@@ -718,7 +717,6 @@ fn excludes_null<DB: DatabaseLike>(
 
 /// Finds inner-join predicates whose effect survives subsequent outer joins.
 fn join_rejects_null<DB: DatabaseLike>(
-    database: &DB,
     types: &ExpressionContext<'_, '_, DB>,
     joined: &TableWithJoins,
     entry: RangeTableEntry<'_>,
@@ -728,7 +726,7 @@ fn join_rejects_null<DB: DatabaseLike>(
         table_with_joins, ..
     } = &joined.relation
         && !null_extended(joined, entry.factor(), false)
-        && join_rejects_null(database, types, table_with_joins, entry)?
+        && join_rejects_null(types, table_with_joins, entry)?
     {
         return Ok(true);
     }
@@ -743,7 +741,7 @@ fn join_rejects_null<DB: DatabaseLike>(
         | JoinOperator::Inner(JoinConstraint::On(filter)) = &join.join_operator
         {
             for filter in conjuncts(filter) {
-                if rejects_null(filter, &bound, database, types)? {
+                if types.rejects_null(filter, &bound)? {
                     return Ok(true);
                 }
             }
@@ -752,7 +750,7 @@ fn join_rejects_null<DB: DatabaseLike>(
             table_with_joins, ..
         } = &join.relation
             && !null_extended(joined, entry.factor(), false)
-            && join_rejects_null(database, types, table_with_joins, entry)?
+            && join_rejects_null(types, table_with_joins, entry)?
         {
             return Ok(true);
         }

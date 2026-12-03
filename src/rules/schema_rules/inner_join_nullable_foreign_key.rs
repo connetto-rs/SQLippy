@@ -25,8 +25,8 @@ use crate::{
         implication_support::{Term, renamed},
         key_support::key_pairs,
         not_in_support::{extends_left, factors, null_extended},
-        null_support::{may_hold_null, may_hold_null_where, rejects_null},
-        policy_support::{conjuncts, disjuncts, equated, is_column_reference, unnested},
+        null_support::{may_hold_null, may_hold_null_where},
+        policy_support::{conjuncts, equated, is_column_reference, unnested},
         statement_support::{OwnLevel, root_query},
         trigger_support::stored,
     },
@@ -447,7 +447,7 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
         let mut pairs = Vec::new();
         for &entry in &read {
             let column = |expression: &Expr| Ok(self.entry(expression)? == Some(entry));
-            if rejects(self.database, self.types, condition, &column)? {
+            if self.types.rejects_null(condition, column)? {
                 entries.push(entry);
             }
             let item = |expression: &Expr| {
@@ -455,9 +455,7 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
                     .entry(expression)?
                     .is_some_and(|found| found.factor == entry.factor))
             };
-            if !factors.contains(&entry.factor)
-                && rejects(self.database, self.types, condition, &item)?
-            {
+            if !factors.contains(&entry.factor) && self.types.rejects_null(condition, item)? {
                 factors.push(entry.factor);
             }
             for &factor in &items {
@@ -466,8 +464,7 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
                         .entry(expression)?
                         .is_some_and(|found| found == entry || found.factor == factor))
                 };
-                if factor != entry.factor && rejects(self.database, self.types, condition, &either)?
-                {
+                if factor != entry.factor && self.types.rejects_null(condition, either)? {
                     pairs.push((entry, factor));
                 }
             }
@@ -553,36 +550,6 @@ impl<DB: DatabaseLike> Visitor for Collect<'_, '_, '_, DB> {
             .map(|block| self.facts.blocks.push(block))
             .map_or_else(ControlFlow::Break, ControlFlow::Continue)
     }
-}
-
-/// Whether `condition` cannot be true while a column `bound` accepts is
-/// `NULL`, an `OR` only when every branch cannot.
-fn rejects<DB: DatabaseLike>(
-    database: &DB,
-    types: &ExpressionContext<'_, '_, DB>,
-    condition: &Expr,
-    bound: &impl Fn(&Expr) -> Result<bool, LookupError>,
-) -> Result<bool, LookupError> {
-    let condition = unnested(condition);
-    let branches = disjuncts(condition);
-    if branches.len() > 1 {
-        for branch in branches {
-            if !rejects(database, types, branch, bound)? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    let parts = conjuncts(condition);
-    if parts.len() > 1 {
-        for part in parts {
-            if rejects(database, types, part, bound)? {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-    rejects_null(condition, bound, database, types)
 }
 
 /// Appends the `ON` conjuncts of the inner joins of `joined` that no later

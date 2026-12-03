@@ -72,7 +72,7 @@ use crate::{
             called, listed_arguments, plain, positional_arguments, relation_arguments,
         },
         literal_support::literal,
-        null_support::{may_hold_null, rejects_null},
+        null_support::may_hold_null,
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
             acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
@@ -5286,7 +5286,6 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// true on a row it extends with nulls, so that it drops the rows of its
     /// outer join that find no match.
     fn rejected(&self, from: &TableWithJoins, filter: &[&Expr]) -> Result<Vec<bool>, LookupError> {
-        let database = self.body.confinement.database;
         let mut rejected = Vec::with_capacity(from.joins.len());
         for (index, join) in from.joins.iter().enumerate() {
             let extended = match join.join_operator {
@@ -5310,7 +5309,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             };
             let mut found = false;
             for condition in filter {
-                if rejects_null(condition, &bound, database, self.context)? {
+                if self.context.rejects_null(condition, bound)? {
                     found = true;
                     break;
                 }
