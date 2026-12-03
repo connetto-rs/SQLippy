@@ -931,10 +931,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             })
             .collect();
         let types = ExpressionContext::new(&query, self.database, IdentifierCase::Folded)?;
-        Ok(selection
-            .map(|selection| types.truth_under(selection, &assumptions))
-            .transpose()?
-            .is_some_and(|truth| !truth.outcomes.truth))
+        selection.map_or(Ok(false), |selection| {
+            Ok(!types.truth_under(selection, &assumptions)?.outcomes.truth)
+        })
     }
 
     /// `filter` as it reads when every credential is `NULL`. Each operand of
