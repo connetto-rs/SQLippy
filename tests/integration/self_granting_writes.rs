@@ -2,6 +2,7 @@
 //! grant on, observed through the public constrainer API. Every flagged and
 //! passing shape below was measured on PostgreSQL 17 and 18.
 
+use sql_traits::errors::LookupError;
 use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
 
@@ -538,12 +539,11 @@ fn a_credential_free_arm_the_checks_admit_is_reported() {
     );
 }
 
-/// The administrators' write through a caller's name `caller` returns,
-/// read by a definer as `administered_for`.
-fn scoped_by_caller_in(caller: &str, administered_for: &str) -> String {
+/// The administrators' write through the caller's name the function
+/// `caller` defines, read by a definer as `administered_for`.
+fn administered_through(caller: &str, administered_for: &str) -> String {
     format!(
-        "{READ_BY_SUBLINK}
-         CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$ {caller} $$;
+        "{READ_BY_SUBLINK} {caller}
          CREATE FUNCTION administered_for(kind TEXT) RETURNS SETOF INT LANGUAGE sql STABLE
            SECURITY DEFINER AS $$ {administered_for} $$;
          CREATE FUNCTION administered() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$
@@ -552,11 +552,99 @@ fn scoped_by_caller_in(caller: &str, administered_for: &str) -> String {
     )
 }
 
-fn scoped_by_caller(caller: &str) -> String {
-    scoped_by_caller_in(
-        caller,
-        "SELECT team_id FROM members WHERE member = (SELECT caller(kind)) AND role = 'admin'",
+/// A definer reading the caller's name as `member = (SELECT caller(kind))`.
+const ADMINISTERED_FOR: &str =
+    "SELECT team_id FROM members WHERE member = (SELECT caller(kind)) AND role = 'admin'";
+
+/// [`administered_through`] a `LANGUAGE sql` caller whose body is the
+/// query `caller`.
+fn scoped_by_caller_in(caller: &str, administered_for: &str) -> String {
+    administered_through(
+        &format!(
+            "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE AS $$ {caller} $$;"
+        ),
+        administered_for,
     )
+}
+
+fn scoped_by_caller(caller: &str) -> String {
+    scoped_by_caller_in(caller, ADMINISTERED_FOR)
+}
+
+#[test]
+fn a_scalar_helper_null_in_a_return_or_plpgsql_body_passes() {
+    for caller in [
+        "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE
+           RETURN CASE WHEN kind = 'authenticated' THEN CRED END;",
+        "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           IF kind = 'authenticated' THEN RETURN CRED; END IF;
+           RETURN NULL;
+         END $$;",
+    ] {
+        assert_eq!(
+            reported(&administered_through(caller, ADMINISTERED_FOR)),
+            Vec::<String>::new(),
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn a_scalar_helper_with_a_value_in_a_return_or_plpgsql_body_is_reported() {
+    for caller in [
+        "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE sql STABLE
+           RETURN coalesce(CRED, 'anonymous');",
+        "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           IF kind = 'delegated' THEN RETURN CRED; END IF;
+           RETURN kind;
+         END $$;",
+        "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           kind := 'anonymous';
+           RETURN kind;
+         END $$;",
+        "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+         DECLARE
+           who TEXT := CRED;
+         BEGIN
+           RETURN coalesce(who, 'anonymous');
+         END $$;",
+        "CREATE FUNCTION caller(kind TEXT, OUT who TEXT) LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           who := coalesce(CRED, 'anonymous');
+           RETURN;
+         END $$;",
+    ] {
+        assert_eq!(
+            reported(&administered_through(caller, ADMINISTERED_FOR)),
+            ["Warn members.w"],
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn a_plpgsql_helper_returning_a_relation_in_another_database_fails_the_lookup() {
+    let mut constrainer: GenericConstrainer<ParserDB> = SelfGrantingWrite::default().into();
+    constrainer.set_deployment(deployment());
+    let caller = "CREATE FUNCTION caller(kind TEXT) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+           RETURN (SELECT member FROM elsewhere.public.members LIMIT 1);
+         END $$;";
+    let sql = format!("{SCHEMA}{}", administered_through(caller, ADMINISTERED_FOR))
+        .replace("CRED", CREDENTIAL);
+    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let diagnostics = constrainer.diagnostics(&database);
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            Error::Lookup(LookupError::InvalidObjectName { object_name, .. })
+                if object_name == "elsewhere.public.members"
+        )),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]
