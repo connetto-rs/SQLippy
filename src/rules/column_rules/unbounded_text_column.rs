@@ -16,8 +16,12 @@ use sql_traits::{
 };
 
 /// Whether `column` declares an enforced length or an enforced check bounds
-/// its length.
-fn is_bounded<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Result<bool, LookupError> {
+/// its length, reading a call to `regex_function` as the `~` it stands for.
+fn is_bounded<DB: DatabaseLike>(
+    database: &DB,
+    column: &DB::Column,
+    regex_function: Option<&str>,
+) -> Result<bool, LookupError> {
     if column
         .data_type(database)
         .max_character_length(database)
@@ -31,7 +35,7 @@ fn is_bounded<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Result<bo
         .filter(|check| check.is_enforced())
     {
         if check.is_upper_bounded_text_constraint(database)?.is_some()
-            || pattern_bounds_length(check.expression(database), &stored)
+            || pattern_bounds_length(check.expression(database), &stored, regex_function)
         {
             return Ok(true);
         }
@@ -51,7 +55,10 @@ fn is_bounded<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Result<bo
 /// `IS JSON`, stores what a `json` or `jsonb` column would, and passes as
 /// those do. So does one a check holds to a PostgreSQL regular expression
 /// with `~` or `~*`, when the pattern is anchored at both ends and its
-/// longest match is finite.
+/// longest match is finite. A check calling the SQLite function a replica
+/// declares with
+/// [`Deployment::with_regex_function`](crate::deployment::Deployment::with_regex_function)
+/// reads as the `~` it stands for.
 ///
 /// # Example
 ///
@@ -139,9 +146,11 @@ impl<DB: DatabaseLike> ColumnRule for UnboundedTextColumn<DB> {
         column: &<Self::Database as DatabaseLike>::Column,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let regex_function = reporter.deployment().regex_function();
         if !column.data_type(database).is_textual(database)
             || holds_through_references(database, column, |source| {
-                Ok(is_bounded(database, source)? || holds_json_document(database, source)?)
+                Ok(is_bounded(database, source, regex_function)?
+                    || holds_json_document(database, source)?)
             })?
         {
             return Ok(());

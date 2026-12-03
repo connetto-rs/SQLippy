@@ -64,6 +64,7 @@ pub struct Deployment {
     audit_trails: Vec<(String, String)>,
     pooled: Option<bool>,
     clock_tolerance: Option<Duration>,
+    regex_function: Option<String>,
     vocabularies: Vec<Vocabulary>,
     cluster_bootstrap: Option<ClusterBootstrap>,
     external_foreign_keys: Vec<ExternalForeignKey>,
@@ -365,6 +366,39 @@ impl Deployment {
     #[must_use]
     pub fn clock_tolerance(&self) -> Option<Duration> {
         self.clock_tolerance
+    }
+
+    /// Declares `function` the SQLite function a replica registers to stand
+    /// for PostgreSQL's `~`, called as `function(text, pattern)`, replacing
+    /// any function declared before. The rules reading regular expressions
+    /// read a check calling it as the match it stands for, and `NOT` over the
+    /// call as `!~`. A SQLite function name matches whatever its case.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use sqlippy::prelude::*;
+    /// use sqlparser::dialect::SQLiteDialect;
+    ///
+    /// let mut constrainer: GenericConstrainer<ParserDB> = EmptyTextAllowed::default().into();
+    /// let replica = ParserDB::parse::<SQLiteDialect>(
+    ///     "CREATE TABLE tables (name TEXT CHECK (pg_regex_match(name, '^[a-z_][a-z0-9_]*$')));",
+    /// )
+    /// .unwrap();
+    /// assert!(constrainer.validate_schema(&replica).is_err());
+    ///
+    /// constrainer.set_deployment(Deployment::default().with_regex_function("pg_regex_match"));
+    /// assert!(constrainer.validate_schema(&replica).is_ok());
+    /// ```
+    #[must_use]
+    pub fn with_regex_function(mut self, function: impl Into<String>) -> Self {
+        self.regex_function = Some(function.into());
+        self
+    }
+
+    /// Returns the declared SQLite function standing for `~`.
+    pub(crate) fn regex_function(&self) -> Option<&str> {
+        self.regex_function.as_deref()
     }
 
     /// Declares the cluster bootstrap, the script provisioning the roles

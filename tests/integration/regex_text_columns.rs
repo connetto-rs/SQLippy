@@ -3,14 +3,19 @@
 //! empty string out of the column, so `empty_text_allowed` stays silent. A
 //! `~` match against a pattern anchored at both ends whose longest match is
 //! finite bounds the length of the column, so `unbounded_text_column` stays
-//! silent.
+//! silent. On a SQLite replica a call to the function the deployment declares
+//! standing for `~` reads as that match.
 
 use sqlippy::prelude::*;
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 
-/// Objects of every finding of `constrainer` over `sql`, sorted.
-fn raised(constrainer: &GenericConstrainer<ParserDB>, sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+/// Objects of every finding of `constrainer` over `sql`, parsed in dialect
+/// `D`, sorted.
+fn raised<D: Dialect + Default + 'static>(
+    constrainer: &GenericConstrainer<ParserDB>,
+    sql: &str,
+) -> Vec<String> {
+    let database = ParserDB::parse::<D>(sql).expect("schema parses");
     let mut objects: Vec<String> = constrainer
         .diagnostics(&database)
         .into_iter()
@@ -25,12 +30,91 @@ fn raised(constrainer: &GenericConstrainer<ParserDB>, sql: &str) -> Vec<String> 
 
 /// Objects of every `empty_text_allowed` finding over `sql`, sorted.
 fn empty_allowed(sql: &str) -> Vec<String> {
-    raised(&EmptyTextAllowed::default().into(), sql)
+    raised::<PostgreSqlDialect>(&EmptyTextAllowed::default().into(), sql)
 }
 
 /// Objects of every `unbounded_text_column` finding over `sql`, sorted.
 fn unbounded(sql: &str) -> Vec<String> {
-    raised(&UnboundedTextColumn::default().into(), sql)
+    raised::<PostgreSqlDialect>(&UnboundedTextColumn::default().into(), sql)
+}
+
+/// Objects of every finding of `rule` over the SQLite replica `sql`, sorted,
+/// under a deployment declaring `pg_regex_match` the function standing for
+/// `~` when `declared` is set.
+fn raised_on_replica(
+    rule: impl Into<GenericConstrainer<ParserDB>>,
+    declared: bool,
+    sql: &str,
+) -> Vec<String> {
+    let mut constrainer = rule.into();
+    if declared {
+        constrainer.set_deployment(Deployment::default().with_regex_function("pg_regex_match"));
+    }
+    raised::<SQLiteDialect>(&constrainer, sql)
+}
+
+const REPLICA_REJECTING_EMPTY: &str = r"CREATE TABLE app_list_entries (
+    table_name TEXT NOT NULL CHECK (pg_regex_match(table_name, '^[a-z_][a-z0-9_]*$') AND length(table_name) <= 63),
+    name TEXT CHECK (NOT pg_regex_match(name, '^\s*$')),
+    shouted TEXT CHECK (PG_REGEX_MATCH(shouted, '^a')),
+    missing TEXT CHECK (missing IS NULL OR (pg_regex_match(missing, '^a')))
+);";
+
+#[test]
+fn a_declared_function_reads_as_the_match_it_stands_for() {
+    assert_eq!(
+        raised_on_replica(EmptyTextAllowed::default(), true, REPLICA_REJECTING_EMPTY),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        raised_on_replica(EmptyTextAllowed::default(), false, REPLICA_REJECTING_EMPTY),
+        [
+            "app_list_entries.missing",
+            "app_list_entries.name",
+            "app_list_entries.shouted",
+            "app_list_entries.table_name",
+        ]
+    );
+}
+
+#[test]
+fn a_call_other_than_the_declared_match_leaves_the_column_open() {
+    assert_eq!(
+        raised_on_replica(
+            EmptyTextAllowed::default(),
+            true,
+            r"CREATE TABLE entries (
+                other_function TEXT CHECK (regexp_like(other_function, '^a')),
+                swapped TEXT CHECK (pg_regex_match('^a', swapped)),
+                negated TEXT CHECK (NOT pg_regex_match(negated, '^a')),
+                extra TEXT CHECK (pg_regex_match(extra, '^a', 'i')),
+                computed TEXT CHECK (pg_regex_match(computed, '^' || 'a'))
+            );"
+        ),
+        [
+            "entries.computed",
+            "entries.extra",
+            "entries.negated",
+            "entries.other_function",
+            "entries.swapped",
+        ]
+    );
+}
+
+#[test]
+fn a_declared_function_match_bounds_the_column() {
+    let replica = r"CREATE TABLE login_providers (
+        provider TEXT NOT NULL CHECK (pg_regex_match(provider, '^[a-z][a-z0-9_]{0,62}$')),
+        negated TEXT CHECK (NOT pg_regex_match(negated, '^[a-z]{0,8}$'))
+    );";
+    assert_eq!(
+        raised_on_replica(UnboundedTextColumn::default(), true, replica),
+        ["login_providers.negated"]
+    );
+    assert_eq!(
+        raised_on_replica(UnboundedTextColumn::default(), false, replica),
+        ["login_providers.negated", "login_providers.provider"]
+    );
 }
 
 #[test]
@@ -56,7 +140,8 @@ fn a_non_match_the_empty_string_passes_rejects_it() {
         empty_allowed(
             r"CREATE TABLE users (
                 name TEXT CHECK (name !~ '^\s*$'),
-                nick TEXT CHECK (nick !~* '^(|\Y)$')
+                nick TEXT CHECK (nick !~* '^(|\Y)$'),
+                denied TEXT CHECK (NOT (denied ~ '^\s*$'))
             );"
         ),
         Vec::<String>::new()
