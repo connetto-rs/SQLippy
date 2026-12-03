@@ -112,6 +112,11 @@ fn a_tenant_key_paired_with_another_column_is_reported() {
         "CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT,
            project_id INT NOT NULL REFERENCES projects (id),
            FOREIGN KEY (organization_id, project_id) REFERENCES projects (organization_id, id));",
+        // A wider key PostgreSQL never checked the existing rows against covers none of them.
+        "CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT NOT NULL,
+           project_id INT NOT NULL REFERENCES projects (id));
+         ALTER TABLE documents ADD FOREIGN KEY (organization_id, project_id)
+           REFERENCES projects (organization_id, id) NOT VALID;",
     ] {
         assert_eq!(
             objects(&format!("{PROJECTS} {documents}")).len(),
@@ -288,6 +293,19 @@ fn a_shared_root_that_does_not_pin_both_rows_to_one_tenant_is_reported() {
             "{RESOURCES} {PARENTS} CREATE TABLE children (id INT PRIMARY KEY REFERENCES parents (id),
                organization_id INT NOT NULL, owner_id INT NOT NULL,
                FOREIGN KEY (owner_id, id) REFERENCES resources (organization_id, id));"
+        ),
+        // A binding PostgreSQL never checked the existing rows against pins none of them.
+        format!(
+            "{RESOURCES} {PARENTS} CREATE TABLE children (id INT PRIMARY KEY REFERENCES parents (id),
+               organization_id INT NOT NULL);
+             ALTER TABLE children ADD FOREIGN KEY (organization_id, id)
+               REFERENCES resources (organization_id, id) NOT VALID;"
+        ),
+        format!(
+            "{RESOURCES} CREATE TABLE parents (id INT PRIMARY KEY, organization_id INT NOT NULL);
+             ALTER TABLE parents ADD FOREIGN KEY (organization_id, id)
+               REFERENCES resources (organization_id, id) NOT VALID;
+             {extension}"
         ),
         // Each table is pinned to a row of another root.
         format!(
@@ -564,5 +582,138 @@ fn a_root_keyed_by_two_columns_pins_rows_to_one_tenant_only_through_its_whole_ke
             ["children.children_namespace_id_id_fkey"],
             "{pin}"
         );
+    }
+}
+
+const SAME_ROW_RESOURCES: &str = "CREATE TABLE resources (namespace_id INT NOT NULL,
+      id INT NOT NULL, organization_namespace_id INT NOT NULL, organization_id INT NOT NULL,
+      parent_namespace_id INT, parent_id INT, code INT NOT NULL,
+      PRIMARY KEY (namespace_id, id), UNIQUE (code),
+      UNIQUE (organization_namespace_id, organization_id, namespace_id, id),
+      UNIQUE (organization_namespace_id, organization_id, code),
+      UNIQUE (organization_namespace_id, organization_id, id),
+      UNIQUE (organization_id, namespace_id, id),
+      UNIQUE (namespace_id, id, parent_namespace_id, parent_id),
+      UNIQUE (code, parent_namespace_id, parent_id));";
+
+const NOT_NULL: &str = "organization_id INT NOT NULL, code INT NOT NULL";
+
+const TO_PARENT: &str = "CONSTRAINT to_parent
+    FOREIGN KEY (namespace_id, id, project_namespace_id, project_id)
+    REFERENCES resources (namespace_id, id, parent_namespace_id, parent_id)";
+
+const PIN: &str = "FOREIGN KEY (organization_namespace_id, organization_id, namespace_id, id)
+    REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id)";
+
+/// A `children` table keyed like `resources`, with `columns` beside the
+/// columns every case shares, and constrained by `keys`.
+fn same_row_children(columns: &str, keys: &str) -> String {
+    format!(
+        "{SAME_ROW_RESOURCES} CREATE TABLE children (namespace_id INT NOT NULL, id INT NOT NULL,
+           PRIMARY KEY (namespace_id, id), organization_namespace_id INT NOT NULL,
+           project_namespace_id INT NOT NULL, project_id INT NOT NULL, {columns}, {keys});"
+    )
+}
+
+#[test]
+fn a_key_into_the_row_another_key_pins_to_the_tenant_is_clean() {
+    for (columns, keys) in [
+        (NOT_NULL, format!("{TO_PARENT}, {PIN}")),
+        (
+            NOT_NULL,
+            "CONSTRAINT to_parent FOREIGN KEY (project_id, id, namespace_id, project_namespace_id)
+               REFERENCES resources (parent_id, id, namespace_id, parent_namespace_id),
+             FOREIGN KEY (namespace_id, organization_id, id, organization_namespace_id)
+               REFERENCES resources (namespace_id, organization_id, id, organization_namespace_id)"
+                .to_owned(),
+        ),
+        // Any unique key that is not deferrable names one row.
+        (
+            NOT_NULL,
+            "CONSTRAINT to_parent FOREIGN KEY (code, project_namespace_id, project_id)
+               REFERENCES resources (code, parent_namespace_id, parent_id),
+             FOREIGN KEY (organization_namespace_id, organization_id, code)
+               REFERENCES resources (organization_namespace_id, organization_id, code)"
+                .to_owned(),
+        ),
+        // A row with a NULL in the shared column references no row through either key.
+        (
+            "organization_id INT NOT NULL, code INT",
+            "CONSTRAINT to_parent FOREIGN KEY (code, project_namespace_id, project_id)
+               REFERENCES resources (code, parent_namespace_id, parent_id),
+             FOREIGN KEY (organization_namespace_id, organization_id, code)
+               REFERENCES resources (organization_namespace_id, organization_id, code)"
+                .to_owned(),
+        ),
+        // MATCH FULL checks a row whose tenant key is NULL.
+        (
+            "organization_id INT, code INT NOT NULL",
+            format!("{TO_PARENT}, {PIN} MATCH FULL"),
+        ),
+        (
+            "organization_id INT CHECK (organization_id IS NOT NULL), code INT NOT NULL",
+            format!("{TO_PARENT}, {PIN}"),
+        ),
+    ] {
+        assert_eq!(
+            reported(&namespaced(), &same_row_children(columns, &keys)),
+            Vec::<(String, String)>::new(),
+            "{columns} {keys}"
+        );
+    }
+}
+
+#[test]
+fn a_key_into_a_row_no_other_key_pins_to_the_tenant_is_reported() {
+    let pinned_by =
+        |key: &str| same_row_children(NOT_NULL, &format!("{TO_PARENT}, FOREIGN KEY {key}"));
+    for sql in [
+        same_row_children(NOT_NULL, TO_PARENT),
+        format!(
+            "CREATE TABLE ownables (namespace_id INT, id INT, PRIMARY KEY (namespace_id, id),
+               organization_namespace_id INT NOT NULL, organization_id INT NOT NULL,
+               UNIQUE (organization_namespace_id, organization_id, namespace_id, id));
+             {}",
+            pinned_by(
+                "(organization_namespace_id, organization_id, namespace_id, id)
+                   REFERENCES ownables (organization_namespace_id, organization_id, namespace_id, id)"
+            )
+        ),
+        // The other key pins the row of the project.
+        pinned_by(
+            "(organization_namespace_id, organization_id, project_namespace_id, project_id)
+               REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id)",
+        ),
+        // The identifier alone names a row of each namespace.
+        pinned_by(
+            "(organization_namespace_id, organization_id, id)
+               REFERENCES resources (organization_namespace_id, organization_id, id)",
+        ),
+        pinned_by(
+            "(organization_id, namespace_id, id) REFERENCES resources (organization_id, namespace_id, id)",
+        ),
+        pinned_by(
+            "(organization_id, organization_namespace_id, namespace_id, id)
+               REFERENCES resources (organization_namespace_id, organization_id, namespace_id, id)",
+        ),
+        // MATCH SIMPLE skips a row whose tenant key is NULL.
+        same_row_children("organization_id INT, code INT NOT NULL", &format!("{TO_PARENT}, {PIN}")),
+        same_row_children(NOT_NULL, &format!("{TO_PARENT}, {PIN} NOT ENFORCED")),
+        format!(
+            "{} ALTER TABLE children ADD {PIN} NOT VALID;",
+            same_row_children(NOT_NULL, TO_PARENT)
+        ),
+        // A deferrable key may hold two rows with one identifier until its check runs.
+        same_row_children(NOT_NULL, &format!("{TO_PARENT}, {PIN}")).replacen(
+            "PRIMARY KEY (namespace_id, id),",
+            "PRIMARY KEY (namespace_id, id) DEFERRABLE,",
+            1,
+        ),
+    ] {
+        let objects: Vec<String> = reported(&namespaced(), &sql)
+            .into_iter()
+            .map(|(object, _)| object)
+            .collect();
+        assert!(objects.contains(&"children.to_parent".to_owned()), "{sql}\n{objects:?}");
     }
 }

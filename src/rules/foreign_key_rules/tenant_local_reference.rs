@@ -39,10 +39,15 @@ rule_definition!(
     /// of its keys, such as `(organization_id, id)` of both tables referencing
     /// `resources (organization_id, id)`, or `(namespace_id, id)` of both
     /// referencing a `resources` keyed by `(namespace_id, id)`. Equal values
-    /// then name one row of the root, and both rows carry its tenant. A table
-    /// without a declared tenant key, such as a global `users` table, is never
-    /// an endpoint of a finding. A key that crosses tenants on purpose is
-    /// excused with [`Constrainer::allow_foreign_key`].
+    /// then name one row of the root, and both rows carry its tenant. The
+    /// referenced table is a root bound to itself, so a key into `resources`
+    /// is accepted when another key of the same table maps the same columns to
+    /// a key of `resources` and pairs the tenant keys. Only an enforced and
+    /// validated key proves anything here, since PostgreSQL never checked the
+    /// rows a `NOT VALID` key predates. A table without a declared tenant
+    /// key, such as a global `users` table, is never an endpoint of a
+    /// finding. A key that crosses tenants on purpose is excused with
+    /// [`Constrainer::allow_foreign_key`].
     ///
     /// [`Deployment::with_tenant_key`](crate::deployment::Deployment::with_tenant_key)
     /// declares the tenant keys, and the rule is inactive until one is
@@ -151,9 +156,9 @@ type RootBinding<'db, DB> = (
     KeyPairs<'db, DB>,
 );
 
-/// The bindings of each foreign key of `table` that holds a column of
-/// `set`, checks every row in which every column of `set` holds a value and
-/// binds every column of `tenant`.
+/// The bindings of each enforced and validated foreign key of `table` that
+/// holds a column of `set`, checks every row in which every column of `set`
+/// holds a value and binds every column of `tenant`.
 fn root_bindings<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
@@ -165,6 +170,7 @@ fn root_bindings<'db, DB: DatabaseLike>(
         if !foreign_key
             .host_columns(database)?
             .any(|column| set.contains(&column))
+            || !foreign_key.is_validated(database)?
             || !checked_whenever_set(database, foreign_key, set)?
         {
             continue;
@@ -187,9 +193,10 @@ fn root_bindings<'db, DB: DatabaseLike>(
 /// and binds both columns of each of some pairs of `foreign_key` to one
 /// column of the root, these root columns covering a key of the root, such
 /// as `(namespace_id, id)` of `resources`. Equal values then name one row of
-/// the root, and both rows carry its tenant. A row `foreign_key` checks
-/// holds a value in every one of its columns, so each binding needs to
-/// check only the rows that do.
+/// the root, and both rows carry its tenant. The referenced table binds
+/// each of its columns to itself, so it is a root of its own. A row
+/// `foreign_key` checks holds a value in every one of its columns, so each
+/// binding needs to check only the rows that do.
 fn share_root_row<'db, DB: DatabaseLike>(
     database: &'db DB,
     foreign_key: &'db DB::ForeignKey,
@@ -201,7 +208,12 @@ fn share_root_row<'db, DB: DatabaseLike>(
     }
     let pairs = key_pairs(database, foreign_key)?;
     let (hosts, parents): (Vec<&DB::Column>, Vec<&DB::Column>) = pairs.iter().copied().unzip();
-    let parent_bindings = root_bindings(database, parent, parent_tenant, &parents)?;
+    let mut parent_bindings = root_bindings(database, parent, parent_tenant, &parents)?;
+    parent_bindings.push((
+        parent,
+        parent_tenant.iter().map(|&column| vec![column]).collect(),
+        parents.iter().map(|&column| (column, column)).collect(),
+    ));
     for (root, host_tenant_roots, host_pairs) in root_bindings(database, host, host_tenant, &hosts)?
     {
         for (parent_root, parent_tenant_roots, parent_pairs) in &parent_bindings {
@@ -297,6 +309,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for TenantLocalReference<DB> {
         for wider in host.foreign_keys(database)? {
             if wider.referenced_table(database)? == parent
                 && pairs_tenants(database, wider, &host_tenant, &parent_tenant)?
+                && wider.is_validated(database)?
                 && checks_every_row_of(database, wider, foreign_key)?
             {
                 return Ok(());
