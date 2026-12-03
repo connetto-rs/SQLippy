@@ -1361,11 +1361,14 @@ fn reports_reissued_invitation_key(body: &str, edits: &[(&str, &str)]) -> bool {
     reports_namespaced_invitation_key(&all)
 }
 
+/// A reissue trigger body raising while a membership holds the inserted key.
+fn raising_reissue() -> String {
+    format!("BEGIN IF {REISSUE_CHECK} THEN RAISE EXCEPTION 'reissued'; END IF; RETURN NULL; END")
+}
+
 #[test]
 fn a_key_a_trigger_refuses_to_reissue_while_referenced_is_clean() {
-    let raising = format!(
-        "BEGIN IF {REISSUE_CHECK} THEN RAISE EXCEPTION 'reissued'; END IF; RETURN NULL; END"
-    );
+    let raising = raising_reissue();
     let returning = format!(
         "BEGIN IF NOT {REISSUE_CHECK} THEN RETURN NULL; END IF; RAISE EXCEPTION 'reissued'; END"
     );
@@ -1386,6 +1389,41 @@ fn a_key_a_trigger_refuses_to_reissue_while_referenced_is_clean() {
                 "DELETE FROM invitations",
             )],
         ),
+        (
+            &raising,
+            &[
+                ("IF EXISTS (SELECT 1", "IF (EXISTS (SELECT 1"),
+                ("NEW.id)", "NEW.id))"),
+            ],
+        ),
+        (
+            &returning,
+            &[("IF NOT EXISTS", "IF NOT (EXISTS"), ("NEW.id)", "NEW.id))")],
+        ),
+        (
+            &raising,
+            &[
+                ("SELECT 1 FROM memberships", "SELECT * FROM memberships"),
+                (
+                    "membership.invitation_id = NEW.id",
+                    "(membership.invitation_id) = NEW.id",
+                ),
+            ],
+        ),
+        (
+            &raising,
+            &[(
+                MISSED_REFUSAL,
+                "IF NOT (FOUND) THEN RAISE EXCEPTION 'taken'; END IF;",
+            )],
+        ),
+        (
+            &raising,
+            &[(
+                MISSED_REFUSAL,
+                "IF FOUND THEN RETURN NULL; END IF; RAISE EXCEPTION 'taken';",
+            )],
+        ),
     ] {
         assert!(
             !reports_reissued_invitation_key(body, edits),
@@ -1395,19 +1433,8 @@ fn a_key_a_trigger_refuses_to_reissue_while_referenced_is_clean() {
 }
 
 #[test]
-fn a_key_a_reissue_or_a_missed_consumption_may_return_is_reported() {
-    let raising = format!(
-        "BEGIN IF {REISSUE_CHECK} THEN RAISE EXCEPTION 'reissued'; END IF; RETURN NULL; END"
-    );
-    let constraint_trigger = |deferral: &str| {
-        format!(
-            "CREATE CONSTRAINT TRIGGER invitations_reissue AFTER INSERT ON invitations {deferral} FOR EACH ROW"
-        )
-    };
-    let (deferred, immediate) = (
-        constraint_trigger("DEFERRABLE INITIALLY DEFERRED"),
-        constraint_trigger("DEFERRABLE INITIALLY IMMEDIATE"),
-    );
+fn a_key_a_consumption_may_leave_beside_a_reissued_row_is_reported() {
+    let raising = raising_reissue();
     for edits in [
         &[(MISSED_REFUSAL, "")][..],
         &[("RAISE EXCEPTION 'taken'", "RETURN NULL")],
@@ -1429,7 +1456,44 @@ fn a_key_a_reissue_or_a_missed_consumption_may_return_is_reported() {
                  CREATE FUNCTION consume()",
             ),
         ],
-        &[(REISSUE_TRIGGER, deferred.as_str())],
+        &[(
+            MISSED_REFUSAL,
+            "IF NEW.user_id > 0 THEN IF NOT FOUND THEN RAISE EXCEPTION 'taken'; END IF; END IF;",
+        )],
+        &[(
+            "SECURITY DEFINER AS $$ BEGIN",
+            "SECURITY DEFINER AS $$ DECLARE found BOOLEAN := true; BEGIN",
+        )],
+        &[(
+            MISSED_REFUSAL,
+            "FOR i IN 1..2 LOOP NULL; END LOOP; IF NOT FOUND THEN RAISE EXCEPTION 'taken'; END IF;",
+        )],
+        &[(
+            "IF NOT FOUND THEN RAISE EXCEPTION 'taken'",
+            "IF NEW.user_id IS NULL THEN RAISE EXCEPTION 'taken'",
+        )],
+    ] {
+        assert!(
+            reports_reissued_invitation_key(&raising, edits),
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_a_reissue_trigger_may_let_back_is_reported() {
+    let raising = raising_reissue();
+    let constraint_trigger = |deferral: &str| {
+        format!(
+            "CREATE CONSTRAINT TRIGGER invitations_reissue AFTER INSERT ON invitations {deferral} FOR EACH ROW"
+        )
+    };
+    let (deferred, immediate) = (
+        constraint_trigger("DEFERRABLE INITIALLY DEFERRED"),
+        constraint_trigger("DEFERRABLE INITIALLY IMMEDIATE"),
+    );
+    for edits in [
+        &[(REISSUE_TRIGGER, deferred.as_str())][..],
         &[(REISSUE_TRIGGER, immediate.as_str())],
         &[(
             "AFTER INSERT ON invitations",
@@ -1462,6 +1526,26 @@ fn a_key_a_reissue_or_a_missed_consumption_may_return_is_reported() {
             "END IF; RETURN NULL; END $$",
             "END IF; UPDATE invitations SET accepted_by = NULL; RETURN NULL; END $$",
         )],
+        &[
+            (
+                REISSUE_TRIGGER,
+                "CREATE FUNCTION refuse_native() RETURNS TRIGGER LANGUAGE c AS 'refuse', 'refuse';
+                 CREATE TRIGGER invitations_reissue AFTER INSERT ON invitations FOR EACH ROW",
+            ),
+            (
+                "EXECUTE FUNCTION refuse_reissue()",
+                "EXECUTE FUNCTION refuse_native()",
+            ),
+        ],
+        &[
+            ("IF EXISTS (SELECT 1", "IF (SELECT count(*)"),
+            ("NEW.id) THEN", "NEW.id) > 0 THEN"),
+        ],
+        &[(
+            "memberships membership\n    WHERE",
+            "memberships membership, invitations other\n    WHERE",
+        )],
+        &[("NEW.id) THEN", "NEW.id UNION SELECT 1) THEN")],
     ] {
         assert!(
             reports_reissued_invitation_key(&raising, edits),
