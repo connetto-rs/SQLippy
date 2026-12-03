@@ -165,6 +165,29 @@ pub(crate) fn calls_builtin(function: &Function, known: &str, engine: Engine) ->
     }
 }
 
+/// The arguments of `call` when PostgreSQL's grammar reads it as the
+/// expression `keyword`, which it does for a bare unquoted name such as
+/// `coalesce` or `nullif`, rather than as a call to a function. `None` when
+/// an argument is no plain expression, as a whole row `t.*` is.
+pub(crate) fn keyword_arguments<'c>(
+    call: &'c Function,
+    keyword: &str,
+) -> Option<impl Iterator<Item = &'c Expr>> {
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    let readable = |argument: &'c FunctionArg| match argument {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => Some(argument),
+        _ => None,
+    };
+    (calls_builtin(call, keyword, Engine::PostgreSql)
+        && list
+            .args
+            .iter()
+            .all(|argument| readable(argument).is_some()))
+    .then(|| list.args.iter().filter_map(readable))
+}
+
 /// Whether `name` names the catalog object `known`, unqualified, in
 /// `pg_catalog` or in `pg_catalog` of a named database.
 pub(crate) fn names_catalog(name: &ObjectName, known: &str) -> bool {

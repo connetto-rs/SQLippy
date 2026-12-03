@@ -26,14 +26,13 @@ use sqlparser_plpgsql::embedded::{Node, NodeKind};
 use crate::rules::null_support::strictness;
 use crate::{
     deployment::Deployment,
-    engine::Engine,
     rules::{
         closed_set_support::same_identity,
         cte_support::{
             RecursiveItem, item_columns, output_expression, same_name, stored_relation,
             stored_table,
         },
-        function_reach_support::calls_builtin,
+        function_reach_support::keyword_arguments,
         key_support::no_inheritors,
         plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, rows_query, walk_block},
         policy_support::{may_aggregate, sql_query_body, sql_set_body, unnested},
@@ -2487,29 +2486,6 @@ fn reads_no_column(expression: &Expr) -> bool {
         _ => ControlFlow::Continue(()),
     })
     .is_continue()
-}
-
-/// The arguments of `call` when PostgreSQL's grammar reads it as the
-/// expression `keyword`, which it does for a bare unquoted name such as
-/// `coalesce` or `nullif`, rather than as a call to a function. `None` when
-/// an argument is no plain expression, as a whole row `t.*` is.
-fn keyword_arguments<'c>(
-    call: &'c Function,
-    keyword: &str,
-) -> Option<impl Iterator<Item = &'c Expr>> {
-    let FunctionArguments::List(list) = &call.args else {
-        return None;
-    };
-    let readable = |argument: &'c FunctionArg| match argument {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => Some(argument),
-        _ => None,
-    };
-    (calls_builtin(call, keyword, Engine::PostgreSql)
-        && list
-            .args
-            .iter()
-            .all(|argument| readable(argument).is_some()))
-    .then(|| list.args.iter().filter_map(readable))
 }
 
 /// The name PostgreSQL stores for `name`, folded to lowercase unless
