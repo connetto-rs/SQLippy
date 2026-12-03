@@ -692,11 +692,20 @@ where
         let Some((name, exposed, alias)) = recursive.walked() else {
             return Ok(());
         };
+        let term_withs = iter::successors(Some(recursive.written), |body| match body {
+            SetExpr::Query(query) => Some(&*query.body),
+            _ => None,
+        })
+        .filter_map(|body| match body {
+            SetExpr::Query(query) => query.with.as_ref(),
+            _ => None,
+        });
         let claimed = match name.0.as_slice() {
             [ObjectNamePart::Identifier(written)] => item
                 .query
                 .with
                 .iter()
+                .chain(term_withs)
                 .flat_map(|inner| &inner.cte_tables)
                 .map(|claimant| &claimant.alias.name)
                 .chain(

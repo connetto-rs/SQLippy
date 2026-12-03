@@ -62,6 +62,8 @@ fn a_walk_that_reaches_each_row_once_passes() {
         "WITH RECURSIVE r(id) AS (SELECT 6 UNION ALL SELECT g.parent_id FROM groups AS g, r WHERE r.id = g.id) SELECT id FROM r",
         // 2 rows, the walked name reads the item body's own WITH.
         "WITH RECURSIVE r(id) AS (WITH dag_edges(child, parent) AS (VALUES (1, 0)) SELECT 0 UNION ALL SELECT e.child FROM dag_edges AS e JOIN r ON e.parent = r.id) SELECT id FROM r",
+        // 6 rows for 6 groups, the walked name reads the recursive term's own WITH over the keyed tree.
+        "WITH RECURSIVE r(id) AS (SELECT 0 UNION ALL (WITH dag_edges(child, parent) AS (SELECT id, parent_id FROM groups) SELECT e.child FROM dag_edges AS e JOIN r ON e.parent = r.id)) SELECT id FROM r",
         // PostgreSQL refuses a name of four parts, so no table is walked.
         "WITH RECURSIVE r(id) AS (SELECT 0 UNION ALL SELECT e.child FROM postgres.public.dag_edges.extra e JOIN r ON e.parent = r.id) SELECT id FROM r",
     ] {
