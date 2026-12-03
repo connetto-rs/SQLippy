@@ -100,12 +100,32 @@ const SHIFTS: &str = "CREATE TABLE roots (id INT PRIMARY KEY, archived BOOLEAN N
       CONSTRAINT shift_plan FOREIGN KEY (plan_id, archived) REFERENCES plans (id, archived) ON UPDATE CASCADE,
       CONSTRAINT shift_crew FOREIGN KEY (crew_id, archived) REFERENCES crews (id, archived) ON UPDATE CASCADE);";
 
+/// `runs` copying `plans` through a key acting with `action` on update, and
+/// `steps` copying `roots` and the label of `runs`.
+fn steps(action: &str) -> String {
+    format!(
+        "CREATE TABLE roots (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false, UNIQUE (id, archived));
+         CREATE TABLE plans (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false, label TEXT NOT NULL DEFAULT 'a',
+           UNIQUE (id, archived, label), FOREIGN KEY (id, archived) REFERENCES roots (id, archived) ON UPDATE CASCADE);
+         CREATE TABLE runs (id INT PRIMARY KEY, plan_id INT, plan_archived BOOLEAN DEFAULT false,
+           plan_label TEXT DEFAULT 'a', UNIQUE (id, plan_label),
+           FOREIGN KEY (plan_id, plan_archived, plan_label) REFERENCES plans (id, archived, label) ON UPDATE {action});
+         CREATE TABLE steps (id INT PRIMARY KEY, archived BOOLEAN NOT NULL DEFAULT false,
+           FOREIGN KEY (id, archived) REFERENCES roots (id, archived) ON UPDATE CASCADE,
+           run_id INT NOT NULL, run_label TEXT DEFAULT 'a',
+           CONSTRAINT step_run FOREIGN KEY (run_id, run_label) REFERENCES runs (id, plan_label) ON UPDATE CASCADE);"
+    )
+}
+
 #[test]
 fn a_key_rewritten_in_the_round_of_another_path_or_the_one_after_is_reported() {
     assert_eq!(reported(&chain(1, "")), ["runs.run_template"]);
     assert_eq!(reported(&chain(2, "")), ["runs.run_template"]);
     assert_eq!(reported(&deleting("SET NULL")), ["holders.holder_target"]);
     assert_eq!(reported(NODES), ["nodes.node_parent"]);
+    // Setting a key to null changes every column of it, the label included.
+    assert_eq!(reported(&steps("SET NULL")), ["steps.step_run"]);
+    assert_eq!(reported(&steps("SET DEFAULT")), ["steps.step_run"]);
 }
 
 #[test]
@@ -145,6 +165,8 @@ fn keys_no_check_can_reach_between_two_actions_are_not_reported() {
         deleting("CASCADE"),
         // Both paths rewrite the shared copy in one round, after both referenced tables.
         String::from(SHIFTS),
+        // The cascade into runs changes only the copies of the columns roots changes in plans.
+        steps("CASCADE"),
         // A key that does not act refuses the write whatever the order.
         String::from(
             "CREATE TABLE roots (id INT PRIMARY KEY);
@@ -252,6 +274,16 @@ fn postgresql_refuses_in_some_row_order_exactly_the_reported_keys() {
         ],
         "UPDATE shifts SET id = id; UPDATE roots SET archived = true;",
     ));
+    for action in ["CASCADE", "SET NULL"] {
+        cases.push((
+            steps(action),
+            [
+                String::from("INSERT INTO roots (id) VALUES (1), (2); INSERT INTO plans (id) VALUES (1); INSERT INTO runs (id, plan_id) VALUES (7, 1); INSERT INTO steps (id, run_id) VALUES (2, 7);"),
+                String::from("INSERT INTO roots (id) VALUES (2), (1); INSERT INTO plans (id) VALUES (1); INSERT INTO runs (id, plan_id) VALUES (7, 1); INSERT INTO steps (id, run_id) VALUES (2, 7);"),
+            ],
+            "UPDATE steps SET id = id; UPDATE runs SET id = id; UPDATE roots SET archived = true;",
+        ));
+    }
     for (schema, orders, firing) in cases {
         let mut refused: Vec<String> = orders
             .iter()
