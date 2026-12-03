@@ -14,10 +14,12 @@ use sql_traits::{
     traits::{CheckConstraintLike, ColumnLike, DataTypeLike, DatabaseLike, TableLike},
 };
 
-/// Whether an enforced check constraint of `column` rejects the empty string.
+/// Whether an enforced check constraint of `column` rejects the empty string,
+/// reading a call to `regex_function` as the `~` it stands for.
 fn rejects_empty<DB: DatabaseLike>(
     database: &DB,
     column: &DB::Column,
+    regex_function: Option<&str>,
 ) -> Result<bool, LookupError> {
     let stored = column.stored_column_name();
     for check in column
@@ -25,7 +27,7 @@ fn rejects_empty<DB: DatabaseLike>(
         .filter(|check| check.is_enforced())
     {
         if check.is_not_empty_text_constraint(database)?
-            || pattern_rejects_empty(check.expression(database), &stored)
+            || pattern_rejects_empty(check.expression(database), &stored, regex_function)
         {
             return Ok(true);
         }
@@ -41,6 +43,9 @@ fn rejects_empty<DB: DatabaseLike>(
 /// `IS JSON`, never stores the empty string, since no JSON document is
 /// empty. Neither does one a check holds to a PostgreSQL regular expression
 /// the empty string fails, with `~` or `~*`, or matches, with `!~` or `!~*`.
+/// A check calling the SQLite function a replica declares with
+/// [`Deployment::with_regex_function`](crate::deployment::Deployment::with_regex_function)
+/// reads as the `~` it stands for.
 ///
 /// # Example
 ///
@@ -116,9 +121,11 @@ impl<DB: DatabaseLike> ColumnRule for EmptyTextAllowed<DB> {
         column: &<Self::Database as DatabaseLike>::Column,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let regex_function = reporter.deployment().regex_function();
         if !column.data_type(database).is_textual(database)
             || holds_through_references(database, column, |source| {
-                Ok(rejects_empty(database, source)? || holds_json_document(database, source)?)
+                Ok(rejects_empty(database, source, regex_function)?
+                    || holds_json_document(database, source)?)
             })?
         {
             return Ok(());
