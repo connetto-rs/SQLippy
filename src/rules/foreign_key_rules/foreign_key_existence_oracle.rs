@@ -117,20 +117,28 @@ use crate::{
 /// with every pair kept links through its own deferrable keys the same way,
 /// when no client role may delete from its table or the link's `ON DELETE`
 /// is `CASCADE` or `RESTRICT`, so that no other row can take its place. A
-/// helper called in the body is read as its own arms. A row an arm reads
+/// helper called in the body is read as its own arms, with the call's
+/// arguments in place of its parameters when each is a literal other than
+/// `NULL` or reads no column, parameter or subquery, calls no volatile
+/// function and yields inside a definer what it yields outside one, as an
+/// invoker selecting `current_setting('role')` does. A row an arm reads
 /// also meets, along the same chains, what the rows its filters draw its
 /// columns from meet, as `column IN (SELECT ...)` draws them from each arm
 /// of the subquery or of the helper it calls, in each arm of a disjunction
-/// of such filters. A helper returning the `WITH RECURSIVE` walk of its
+/// of such filters. A filter keeping a row out of a set, as
+/// `NOT (column IN (SELECT ...))` or `column NOT IN (SELECT ...)` does,
+/// keeps it out of every set within that set, read as the sets a policy
+/// tests are read above. A helper returning the `WITH RECURSIVE` walk of its
 /// body over one table carries a condition that every row its seed arms
 /// yield meets and that each step keeps, the stepped row meeting it once the
 /// row it joins to by a foreign key does. Inside a helper that
 /// runs as its owner, a filter counts only when it reads no table and calls
-/// only definers and built-ins that read neither the acting role nor its
-/// privileges, and a helper setting a parameter other than its search path
-/// counts for nothing. An arm of the check that leaves a key column `NULL`,
-/// by itself or under the referencing table's checks, needs neither, since
-/// PostgreSQL checks no key holding a
+/// only definers, built-ins that read neither the acting role nor its
+/// privileges, and invokers whose `LANGUAGE sql` body is one query that
+/// would count there, and a helper setting a parameter other than its
+/// search path counts for nothing. An arm of the check that leaves a key
+/// column `NULL`, by itself or under the referencing table's checks, needs
+/// neither, since PostgreSQL checks no key holding a
 /// `NULL`. A write is also excused when the referencing table's `BEFORE` row
 /// triggers, on every path that keeps the row, insert the referenced row from
 /// `NEW` with `ON CONFLICT DO NOTHING` and leave the key unchanged afterwards,

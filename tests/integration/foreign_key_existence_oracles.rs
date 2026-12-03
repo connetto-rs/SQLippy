@@ -2,8 +2,9 @@
 //! observed through the public constrainer API.
 
 use crate::common::{
-    GRANTED_RESOURCES, MATERIALIZED_SOURCE, chained_items, edited, itemized_granted_resources,
-    joined_resources, materialized_source_left_open, materialized_source_reading,
+    GRANTED_RESOURCES, KINDED_SOURCE, MATERIALIZED_SOURCE, chained_items, edited,
+    itemized_granted_resources, joined_resources, kinded_source_excluding,
+    kinded_source_leaving_open, materialized_source_left_open, materialized_source_reading,
     organizations_item,
 };
 use crate::rule_findings::findings;
@@ -2203,7 +2204,7 @@ fn objects_under(deployment: Deployment, sql: &str) -> Vec<String> {
 fn sharable_schema(readable: &str, header: &str, body: &str, check: &str) -> String {
     format!(
         "CREATE ROLE app;
-         CREATE FUNCTION readable(level TEXT) RETURNS SETOF INT LANGUAGE sql STABLE {readable} AS $$ SELECT 1 $$;
+         CREATE FUNCTION readable(level TEXT) RETURNS SETOF INT LANGUAGE sql STABLE {readable} AS $$ SELECT id FROM resources $$;
          CREATE FUNCTION sharable() RETURNS TABLE (resource_id INT, role TEXT)
          LANGUAGE sql STABLE SECURITY DEFINER {header} AS $$ {body} $$;
          CREATE TABLE resources (id INT PRIMARY KEY, organization_id INT NOT NULL, UNIQUE (organization_id, id));
@@ -2416,7 +2417,7 @@ fn pending_schema(email: &str, pending: &str, organizations_read: &str) -> Strin
     format!(
         "CREATE ROLE app;
          CREATE FUNCTION founded() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 1 $$;
-         CREATE FUNCTION caller_email() RETURNS TEXT LANGUAGE sql STABLE {email} AS $$ SELECT 'caller' $$;
+         CREATE FUNCTION caller_email() RETURNS TEXT LANGUAGE sql STABLE {email} AS $$ SELECT current_user::TEXT $$;
          CREATE FUNCTION blocking() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 1 $$;
          CREATE FUNCTION capped(level TEXT) RETURNS TABLE (organization_id INT, kind TEXT)
            LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 1, 'organization' $$;
@@ -3414,4 +3415,24 @@ fn a_restrictive_read_a_helper_joining_an_item_of_an_excluding_item_is_clean_on_
 #[test]
 fn a_restrictive_read_a_helper_joining_an_item_of_an_open_item_is_reported_on_the_referenced_row() {
     assert!(reports_organization_key(&chained_items(false)));
+}
+
+#[test]
+fn a_restrictive_read_a_caller_kind_wrapper_excludes_is_clean_on_the_referenced_row() {
+    for edits in kinded_source_excluding() {
+        assert!(
+            !reports_organization_key(&edited(KINDED_SOURCE, &edits)),
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_restrictive_read_a_caller_kind_wrapper_leaves_open_is_reported_on_the_referenced_row() {
+    for edit in kinded_source_leaving_open() {
+        assert!(
+            reports_organization_key(&edited(KINDED_SOURCE, &[edit])),
+            "{edit:?}"
+        );
+    }
 }

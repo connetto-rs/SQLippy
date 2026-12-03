@@ -275,3 +275,123 @@ pub fn chained_items(excluding: bool) -> String {
         ],
     )
 }
+
+/// Tags and resources whose public definer helpers pass the caller's kind,
+/// which `authz.caller_kind()` reads from `current_setting('role')`, to
+/// private helpers excluding the organizations blocked for that kind.
+pub const KINDED_SOURCE: &str = "CREATE ROLE owner BYPASSRLS;
+    CREATE SCHEMA authz;
+    CREATE SCHEMA authz_private;
+    ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    CREATE TABLE organizations (id UUID PRIMARY KEY);
+    CREATE TABLE resources (id UUID PRIMARY KEY, role TEXT NOT NULL,
+      organization_id UUID NOT NULL REFERENCES organizations, UNIQUE (id, organization_id));
+    CREATE TABLE blocked (id UUID NOT NULL REFERENCES organizations, kind TEXT NOT NULL,
+      PRIMARY KEY (id, kind));
+    CREATE TABLE tags (resource_id UUID PRIMARY KEY, organization_id UUID NOT NULL,
+      FOREIGN KEY (resource_id, organization_id) REFERENCES resources (id, organization_id));
+    GRANT SELECT ON organizations, resources, blocked, tags TO app, owner;
+    GRANT INSERT ON resources, tags TO app;
+    CREATE FUNCTION authz.caller_kind() RETURNS TEXT LANGUAGE sql STABLE
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT current_setting('role') $$;
+    CREATE FUNCTION authz_private.blocking(caller_kind TEXT) RETURNS SETOF UUID LANGUAGE sql STABLE
+      STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT block.id FROM public.blocked block WHERE block.kind = caller_kind $$;
+    CREATE FUNCTION authz_private.resources_with(caller_kind TEXT, min_role TEXT) RETURNS SETOF UUID
+      LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      WITH granted AS MATERIALIZED (
+        SELECT id FROM public.resources WHERE role = min_role
+          AND NOT (organization_id IN (SELECT * FROM authz_private.blocking(caller_kind)))
+      ) SELECT * FROM granted
+    $$;
+    CREATE FUNCTION authz_private.organizations_reaching(caller_kind TEXT) RETURNS SETOF UUID
+      LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT organization_id FROM public.resources
+      WHERE id IN (SELECT * FROM authz_private.resources_with(caller_kind, 'reader'))
+    $$;
+    CREATE FUNCTION authz.blocking() RETURNS SETOF UUID LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = pg_catalog, pg_temp AS $$
+      SELECT * FROM authz_private.blocking(authz.caller_kind()) $$;
+    CREATE FUNCTION authz.resources_with(min_role TEXT) RETURNS SETOF UUID LANGUAGE sql STABLE
+      STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT * FROM authz_private.resources_with(authz.caller_kind(), min_role) $$;
+    CREATE FUNCTION authz.organizations_reaching() RETURNS SETOF UUID LANGUAGE sql STABLE
+      SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT * FROM authz_private.organizations_reaching(authz.caller_kind()) $$;
+    ALTER FUNCTION authz.caller_kind() OWNER TO owner;
+    ALTER FUNCTION authz_private.blocking(TEXT) OWNER TO owner;
+    ALTER FUNCTION authz_private.resources_with(TEXT, TEXT) OWNER TO owner;
+    ALTER FUNCTION authz_private.organizations_reaching(TEXT) OWNER TO owner;
+    ALTER FUNCTION authz.blocking() OWNER TO owner;
+    ALTER FUNCTION authz.resources_with(TEXT) OWNER TO owner;
+    ALTER FUNCTION authz.organizations_reaching() OWNER TO owner;
+    GRANT USAGE ON SCHEMA authz TO app;
+    GRANT EXECUTE ON FUNCTION authz.blocking(), authz.resources_with(TEXT),
+      authz.organizations_reaching() TO app;
+    ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY tags_select ON tags FOR SELECT TO app
+      USING (resource_id IN (SELECT * FROM authz.resources_with('reader')));
+    CREATE POLICY tags_insert ON tags FOR INSERT TO app
+      WITH CHECK (resource_id IN (SELECT * FROM authz.resources_with('reader')));
+    CREATE POLICY tags_blocked ON tags AS RESTRICTIVE FOR ALL TO app
+      USING (NOT (organization_id IN (SELECT * FROM authz.blocking())))
+      WITH CHECK (NOT (organization_id IN (SELECT * FROM authz.blocking())));
+    ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY organizations_select ON organizations FOR SELECT TO app
+      USING (id IN (SELECT * FROM authz.organizations_reaching()));
+    CREATE POLICY organizations_blocked ON organizations AS RESTRICTIVE FOR SELECT TO app
+      USING (NOT (id IN (SELECT * FROM authz.blocking())));
+    ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY resources_select ON resources FOR SELECT TO app USING (true);
+    CREATE POLICY resources_insert ON resources FOR INSERT TO app
+      WITH CHECK (organization_id IN (SELECT * FROM authz.organizations_reaching()));";
+
+/// Edits of [`KINDED_SOURCE`] after which the private helpers still exclude
+/// every organization the public wrappers block for the caller's kind.
+pub fn kinded_source_excluding() -> [Vec<(&'static str, &'static str)>; 3] {
+    [
+        Vec::new(),
+        vec![(
+            "AND NOT (organization_id IN (SELECT * FROM authz_private.blocking(caller_kind)))",
+            "AND organization_id NOT IN (SELECT * FROM authz_private.blocking(caller_kind))",
+        )],
+        vec![
+            (
+                "AS $$ SELECT current_setting('role') $$;",
+                "AS $$ SELECT authz.acting_role() $$;
+    CREATE FUNCTION authz.acting_role() RETURNS TEXT LANGUAGE sql STABLE
+      SET search_path = pg_catalog, pg_temp AS $$ SELECT current_setting('role') $$;",
+            ),
+            (
+                "USING (NOT (id IN (SELECT * FROM authz.blocking())));",
+                "USING (id NOT IN (SELECT authz.blocking()));",
+            ),
+        ],
+    ]
+}
+
+/// Edits of [`KINDED_SOURCE`] after which a resource the private helpers
+/// yield may belong to an organization the public wrappers block for the
+/// caller. Each drops the exclusion, tests the blocks of another kind, or
+/// tests a kind that a volatile function or the acting role yields, which
+/// may differ inside a definer.
+pub fn kinded_source_leaving_open() -> [(&'static str, &'static str); 4] {
+    [
+        (
+            "\n          AND NOT (organization_id IN (SELECT * FROM authz_private.blocking(caller_kind)))",
+            "",
+        ),
+        (
+            "SELECT * FROM authz_private.blocking(authz.caller_kind()) $$;",
+            "SELECT * FROM authz_private.blocking('anon') $$;",
+        ),
+        (
+            "CREATE FUNCTION authz.caller_kind() RETURNS TEXT LANGUAGE sql STABLE",
+            "CREATE FUNCTION authz.caller_kind() RETURNS TEXT LANGUAGE sql VOLATILE",
+        ),
+        (
+            "AS $$ SELECT current_setting('role') $$;",
+            "AS $$ SELECT current_user::TEXT $$;",
+        ),
+    ]
+}

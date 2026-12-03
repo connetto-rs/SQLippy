@@ -26,8 +26,8 @@ use sqlparser::{
     ast::{
         BinaryOperator, Cte, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
         IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
-        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor, Value,
-        Visit, Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
+        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor, Visit,
+        Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -42,12 +42,11 @@ use crate::{
         grant_support::schema_of,
         helper_set_support::{HelperSets, bound_body, recursive_walk},
         implication_support::{
-            Columns, Condition, Operand, admits, clause_implies, column_of, is_column, membership,
-            reads_column_or_parameter,
+            Columns, Condition, Operand, admits, clause_implies, column_of, exclusion, is_column,
+            membership, reads_column_or_parameter,
         },
         key_support::{equality_keys, instances, named},
         ladder_support::{called, positional_arguments, relation_arguments},
-        literal_support::literal,
         null_support::may_hold_null,
         policy_read_support::{reads_every_row, sublink_reads},
         policy_support::{
@@ -2401,6 +2400,17 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 }
             }
         }
+        // A row kept out of a set is kept out of every set within it.
+        if let Some((items, narrower)) = exclusion(target) {
+            for fact in facts {
+                if let Some((stated, excluded)) = exclusion(fact)
+                    && stated == items
+                    && self.is_set_within(&narrower, &excluded)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
         for (index, fact) in facts.iter().enumerate() {
             let arms = disjuncts(fact);
             if arms.len() < 2 {
@@ -2466,7 +2476,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             else {
                 return Ok(None);
             };
-            let arguments = literal_arguments(positional_arguments(call, function));
+            let arguments = self.bound_arguments(positional_arguments(call, function))?;
             return Ok(self
                 .helper_body_arms(function, Reader::Writer, arguments.as_deref())?
                 .filter(|arms| arms.iter().all(|arm| arm.outputs.len() == 1))
@@ -2771,7 +2781,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         Ok(Some(Call {
             function,
-            arguments: literal_arguments(positional_arguments(call, function)),
+            arguments: self.bound_arguments(positional_arguments(call, function))?,
         }))
     }
 
@@ -3176,12 +3186,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if !counted {
             columns = renamed_columns;
         }
-        let call = function.map(|function| {
-            Rc::new(Call {
+        let call = match function {
+            Some(function) => Some(Rc::new(Call {
                 function,
-                arguments: literal_arguments(relation_arguments(factor, function)),
-            })
-        });
+                arguments: self.bound_arguments(relation_arguments(factor, function))?,
+            })),
+            None => None,
+        };
         Ok(Some(Source {
             name: exposed,
             columns,
@@ -3704,6 +3715,24 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             Reader::Writer => Ok(true),
             Reader::Body { definer } => self.sets.admissible(expression, definer),
         }
+    }
+
+    /// `arguments`, when there are some and each is one
+    /// [`HelperSets::is_invariant`] admits, which the called body may read
+    /// in place of its parameter.
+    fn bound_arguments(
+        &self,
+        arguments: Option<Vec<&Expr>>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        let Some(arguments) = arguments else {
+            return Ok(None);
+        };
+        for argument in &arguments {
+            if !self.sets.is_invariant(argument)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(arguments.into_iter().cloned().collect()))
     }
 }
 
@@ -4234,19 +4263,6 @@ fn drawn<'c, DB: DatabaseLike>(
     }
     *row = on;
     Some((columns, query))
-}
-
-/// `arguments`, when there are some and each is a literal other than
-/// `NULL`.
-fn literal_arguments(arguments: Option<Vec<&Expr>>) -> Option<Vec<Expr>> {
-    arguments?
-        .into_iter()
-        .map(|argument| {
-            literal(argument)
-                .is_some_and(|value| !matches!(value, Value::Null | Value::Placeholder(_)))
-                .then(|| argument.clone())
-        })
-        .collect()
 }
 
 /// The stored name of an identifier.
