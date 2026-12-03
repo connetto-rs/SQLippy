@@ -211,25 +211,12 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// trigger writes from `NEW`'s key is the row the insert checks and
     /// stores.
     pub(crate) fn settled(&self) -> Result<bool, LookupError> {
-        for trigger in self.table.triggers(self.database)? {
-            if row_trigger(trigger, TriggerPeriod::Before)
-                && fires_on_insert(trigger)
-                && fires_for_clients(self.database, trigger)?
-            {
-                let Some(block) = trigger.function(self.database).and_then(plpgsql_block) else {
-                    return Ok(false);
-                };
-                let mut settles = Settles::<DB> {
-                    pairs: &self.pairs,
-                    settled: true,
-                };
-                walk_block(&mut settles, &block, Unit);
-                if !settles.settled {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
+        let hosts: Vec<Cow<'_, str>> = self
+            .pairs
+            .iter()
+            .map(|(host, _)| host.stored_column_name())
+            .collect();
+        before_triggers_leave(self.database, self.table, fires_on_insert, &hosts)
     }
 
     /// Whether a referenced row can neither outlive the subtype row
@@ -789,14 +776,15 @@ impl FlowState for Unit {
     fn join(&mut self, _other: Self) {}
 }
 
-/// Follows a `BEFORE INSERT` trigger's function to whether it returns `NEW`
-/// with its host columns unwritten.
-struct Settles<'p, 'db, DB: DatabaseLike> {
-    pairs: &'p KeyPairs<'db, DB>,
+/// Follows a `BEFORE` trigger's function to whether it returns `NEW` with
+/// the columns it names unwritten.
+struct Settles<'c, S> {
+    /// Stored names of the columns.
+    columns: &'c [S],
     settled: bool,
 }
 
-impl<DB: DatabaseLike> FlowVisitor for Settles<'_, '_, DB> {
+impl<S: AsRef<str>> FlowVisitor for Settles<'_, S> {
     type State = Unit;
 
     fn enter(&mut self, block: &Block, _state: &mut Unit) {
@@ -818,16 +806,45 @@ impl<DB: DatabaseLike> FlowVisitor for Settles<'_, '_, DB> {
                 .and_then(evaluated)
                 .is_some_and(|value| names_record(value, "new"));
         }
-        let pairs = self.pairs;
+        let columns = self.columns;
         self.settled &= written_targets(node).iter().all(|target| {
-            pairs.iter().all(|(host, _)| {
-                matches!(
-                    new_field_write(target, &host.stored_column_name()),
-                    Written::Elsewhere
-                )
+            columns.iter().all(|column| {
+                matches!(new_field_write(target, column.as_ref()), Written::Elsewhere)
             })
         });
     }
+}
+
+/// Whether every `BEFORE` row trigger of `table` that fires in client
+/// sessions on an event `fires` accepts runs a PL/pgSQL function whose every
+/// path that returns returns `NEW` with none of `columns`, by stored name,
+/// written, and `NEW` neither shadowed nor written by a loop anywhere in the
+/// body.
+pub(crate) fn before_triggers_leave<DB: DatabaseLike, S: AsRef<str>>(
+    database: &DB,
+    table: &DB::Table,
+    fires: impl Fn(&DB::Trigger) -> bool,
+    columns: &[S],
+) -> Result<bool, LookupError> {
+    for trigger in table.triggers(database)? {
+        if row_trigger(trigger, TriggerPeriod::Before)
+            && fires(trigger)
+            && fires_for_clients(database, trigger)?
+        {
+            let Some(block) = trigger.function(database).and_then(plpgsql_block) else {
+                return Ok(false);
+            };
+            let mut settles = Settles {
+                columns,
+                settled: true,
+            };
+            walk_block(&mut settles, &block, Unit);
+            if !settles.settled {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether every path through a trigger function that returns has run a

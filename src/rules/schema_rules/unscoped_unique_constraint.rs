@@ -1,11 +1,14 @@
 //! Submodule providing the `UnscopedUniqueConstraintOnRowLevelSecurityTable`
 //! rule.
 
+use std::borrow::Cow;
+
 use sql_traits::{
     errors::LookupError,
     structs::{RowStatement, RowVersion},
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike, UniqueIndexLike},
 };
+use sqlparser::ast::{Expr, FunctionArguments};
 
 use crate::{
     deployment::{Declaration, Deployment},
@@ -16,8 +19,10 @@ use crate::{
         authority_support::read_authority_columns,
         consumed_key_support::consumptions,
         existence_oracle_support::{Confinement, principal_columns, row_security, writes_free_key},
+        guarded_parent_support::before_triggers_leave,
         index_support::read_columns,
-        policy_support::acting,
+        policy_support::{acting, unnested},
+        trigger_support::{fires_on_insert, fires_on_update, stored, stored_parts},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::index_name},
 };
@@ -34,9 +39,64 @@ fn scoped<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
         .any(|column| subjects.contains(&column.stored_column_name().as_ref())))
 }
 
+/// Whether `default` draws a fresh random value for each row it fills,
+/// through `gen_random_uuid()`, `uuidv4()` or `uuidv7()`, so two rows taking
+/// it share a value only by chance.
+fn draws_random_value(default: &Expr) -> bool {
+    let Expr::Function(function) = unnested(default) else {
+        return false;
+    };
+    let parts = stored_parts(&function.name);
+    let name = match parts.as_slice() {
+        [name] => name,
+        [schema, name] if schema == "pg_catalog" => name,
+        _ => return false,
+    };
+    match (name.as_ref(), &function.args) {
+        ("gen_random_uuid" | "uuidv4", FunctionArguments::List(list)) => list.args.is_empty(),
+        ("uuidv7", FunctionArguments::List(list)) => list.args.len() <= 1,
+        _ => false,
+    }
+}
+
+/// The columns `index` of `table` keys on as written, not through an
+/// expression, that a random value fills when an insert leaves them to their
+/// default, and that no `BEFORE INSERT` trigger may assign.
+fn fresh_columns<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
+    database: &'db DB,
+    table: &'db DB::Table,
+    index: &'db I,
+) -> Result<Vec<&'db DB::Column>, LookupError> {
+    let keys: Vec<Cow<'_, str>> = index
+        .keys(database)?
+        .filter_map(|key| match unnested(key.expression()) {
+            Expr::Identifier(ident) => Some(stored(ident)),
+            _ => None,
+        })
+        .collect();
+    let mut fresh = Vec::new();
+    for column in table.columns(database)? {
+        let name = column.stored_column_name();
+        if keys.contains(&name)
+            && column.default_expression().is_some_and(draws_random_value)
+            && before_triggers_leave(database, table, fires_on_insert, &[&name])?
+        {
+            fresh.push(column);
+        }
+    }
+    Ok(fresh)
+}
+
 /// Whether a declared client role may put a row under `index` of `table`, by
 /// inserting into `table` or updating a column the index reads, under checks
 /// that leave the row it collides with free to be one the role cannot read.
+///
+/// An `INSERT` cannot when the index keys as written on a column the role
+/// may not insert, that a random default fills and that no `BEFORE INSERT`
+/// trigger assigns, which makes the key of every row the role inserts fresh.
+/// An `UPDATE` can when the role may update a column the index reads, or any
+/// column while a `BEFORE UPDATE` trigger may assign one the index reads,
+/// since the row it moves may hold any value another writer gave it.
 ///
 /// A role the schema never creates may hold the privileges from outside it,
 /// and a deployment declaring no client role proves nothing. A write over
@@ -61,20 +121,30 @@ fn writes_unconfined<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     let Some(read) = read_columns(database, index)? else {
         return Ok(true);
     };
+    let read_names: Vec<Cow<'_, str>> = read
+        .iter()
+        .map(|column| column.stored_column_name())
+        .collect();
+    let rekeyed = !before_triggers_leave(database, table, fires_on_update, &read_names)?;
+    let fresh = fresh_columns(database, table, index)?;
     let mut writes = Vec::new();
     for name in roles {
         let Some(role) = database.role(name) else {
             return Ok(true);
         };
         let possible = table.possible_privileges(role, database)?;
-        if possible.insert.on_any_column() {
+        if possible.insert.on_any_column()
+            && fresh.iter().all(|column| possible.insert.on_column(column))
+        {
             writes.push((
                 role,
                 RowStatement::Insert { returning: false },
                 RowVersion::Inserted,
             ));
         }
-        if read.iter().any(|column| possible.update.on_column(column)) {
+        if possible.update.on_any_column()
+            && (rekeyed || read.iter().any(|column| possible.update.on_column(column)))
+        {
             writes.push((
                 role,
                 RowStatement::Update { reads: false },
@@ -153,8 +223,13 @@ fn label<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 /// from reads and makes no subject. The primary key is not reported, and
 /// neither is an index no declared client role can write under, by an
 /// `INSERT` into the table or an `UPDATE` of a column the index reads, since
-/// a duplicate-key error needs one of them. Nor is an index over plain
-/// columns whose every such write is confined to rows the role reads, as
+/// a duplicate-key error needs one of them. An `INSERT` cannot when the
+/// index keys on a column the role may not insert, no `BEFORE INSERT`
+/// trigger assigns, and a default drawing a random value per row fills, such
+/// as `gen_random_uuid()`, `uuidv4()` or `uuidv7()`, so the key of every row
+/// the role inserts is fresh. An `UPDATE` also writes the columns a
+/// `BEFORE UPDATE` trigger assigns. Nor is an index over plain columns whose
+/// every such write is confined to rows the role reads, as
 /// [`UniqueKeyExistenceOracle`](crate::prelude::UniqueKeyExistenceOracle)
 /// confines it, such as by a `WITH CHECK` pinning a key column to a set a
 /// `SELECT` policy of the role admits. Writes a `SECURITY DEFINER` function
