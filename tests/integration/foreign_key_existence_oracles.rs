@@ -1829,6 +1829,267 @@ fn a_trigger_testing_one_column_of_a_composite_key_leaves_it_checked() {
     }
 }
 
+const INSTALLED_RUNS: &str = "CREATE FUNCTION caller_id() RETURNS INT LANGUAGE sql STABLE AS
+        $$ SELECT current_setting('app.user_id')::int $$;
+    CREATE FUNCTION installation_namespace() RETURNS INT LANGUAGE sql STABLE AS
+        $$ SELECT current_setting('app.installation_namespace')::int $$;
+    CREATE FUNCTION installation_id() RETURNS INT LANGUAGE sql STABLE AS
+        $$ SELECT current_setting('app.installation_id')::int $$;
+    CREATE TABLE people (id INT PRIMARY KEY);
+    ALTER TABLE people ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY people_select ON people FOR SELECT TO app USING (id = caller_id());
+    CREATE TABLE installations (owner_id INT, namespace_id INT, id INT, PRIMARY KEY (owner_id, namespace_id, id));
+    ALTER TABLE installations ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY installations_select ON installations FOR SELECT TO app
+        USING (owner_id = caller_id() AND namespace_id = installation_namespace() AND id = installation_id());
+    CREATE TABLE runs (
+        id INT PRIMARY KEY,
+        owner_id INT NOT NULL,
+        performed_by_id INT CONSTRAINT runs_user REFERENCES people (id),
+        installation_namespace_id INT,
+        installation_id INT,
+        note TEXT,
+        CONSTRAINT runs_installation FOREIGN KEY (owner_id, installation_namespace_id, installation_id)
+            REFERENCES installations (owner_id, namespace_id, id)
+    );
+    ALTER TABLE runs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY runs_select ON runs FOR SELECT TO app USING (true);
+    CREATE POLICY runs_update ON runs FOR UPDATE TO app USING (true) WITH CHECK (owner_id = caller_id());";
+
+const USER_CHECK: &str =
+    "IF NEW.performed_by_id IS NOT NULL AND NEW.performed_by_id IS DISTINCT FROM caller_id() THEN
+        RAISE EXCEPTION 'not the caller';
+    END IF;";
+
+const INSTALLATION_CHECK: &str = "IF NEW.installation_namespace_id IS NOT NULL AND (
+        NEW.owner_id IS DISTINCT FROM caller_id()
+        OR NEW.installation_namespace_id IS DISTINCT FROM installation_namespace()
+        OR NEW.installation_id IS DISTINCT FROM installation_id()
+    ) THEN
+        RAISE EXCEPTION 'not the installation';
+    END IF;";
+
+const PERFORMERS: &str = "performed_by_id, installation_namespace_id, installation_id";
+
+const PERFORMERS_SET: &str =
+    "WHEN ((NEW.performed_by_id, NEW.installation_namespace_id, NEW.installation_id)
+    IS DISTINCT FROM (OLD.performed_by_id, OLD.installation_namespace_id, OLD.installation_id)
+    AND (NEW.performed_by_id IS NOT NULL OR NEW.installation_namespace_id IS NOT NULL))";
+
+const INSTALLATION_SET: &str = "WHEN ((NEW.installation_namespace_id, NEW.installation_id)
+    IS DISTINCT FROM (OLD.installation_namespace_id, OLD.installation_id)
+    AND NEW.installation_namespace_id IS NOT NULL)";
+
+/// Objects of every finding on the installed runs schema, with `extra` after
+/// it, where `app` may update `updatable`, with a trigger firing `BEFORE
+/// UPDATE OF` the columns, under the `WHEN` and running the body of each of
+/// `triggers`.
+fn guarded_runs(extra: &str, updatable: &str, triggers: &[(&str, &str, &str)]) -> Vec<String> {
+    use std::fmt::Write;
+    let mut sql =
+        format!("{INSTALLED_RUNS} {extra} GRANT SELECT, UPDATE ({updatable}) ON runs TO app;");
+    for (position, (columns, when, body)) in triggers.iter().enumerate() {
+        write!(
+            sql,
+            "CREATE FUNCTION guard_{position}() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN {body} RETURN NEW; END $$;
+             CREATE TRIGGER guard_{position} BEFORE UPDATE OF {columns} ON runs FOR EACH ROW {when}
+               EXECUTE FUNCTION guard_{position}();"
+        )
+        .expect("a `String` takes every write");
+    }
+    objects(&sql)
+}
+
+#[test]
+fn a_before_trigger_guarding_the_updatable_columns_of_several_keys_is_clean() {
+    let updatable = format!("{PERFORMERS}, note");
+    let both = format!("{USER_CHECK} {INSTALLATION_CHECK}");
+    let unchanged_first = format!(
+        "IF (NEW.installation_namespace_id, NEW.installation_id)
+           IS NOT DISTINCT FROM (OLD.installation_namespace_id, OLD.installation_id) THEN
+           RETURN NEW;
+         END IF;
+         {INSTALLATION_CHECK}"
+    );
+    for triggers in [
+        &[(PERFORMERS, PERFORMERS_SET, both.as_str())][..],
+        &[
+            ("performed_by_id", PERFORMER_SET, USER_CHECK),
+            (
+                "installation_namespace_id, installation_id",
+                INSTALLATION_SET,
+                INSTALLATION_CHECK,
+            ),
+        ],
+        &[
+            ("performed_by_id", PERFORMER_SET, USER_CHECK),
+            (
+                "installation_id, installation_namespace_id",
+                "WHEN (NEW.installation_namespace_id IS DISTINCT FROM OLD.installation_namespace_id
+                   OR NEW.installation_id IS DISTINCT FROM OLD.installation_id)",
+                INSTALLATION_CHECK,
+            ),
+        ],
+        &[
+            ("performed_by_id", PERFORMER_SET, USER_CHECK),
+            (
+                "installation_namespace_id, installation_id",
+                "",
+                &unchanged_first,
+            ),
+        ],
+    ] {
+        assert_eq!(
+            guarded_runs("", &updatable, triggers),
+            Vec::<String>::new(),
+            "{triggers:?}"
+        );
+    }
+}
+
+#[test]
+fn a_before_trigger_letting_an_updatable_key_column_change_unguarded_is_reported() {
+    let updatable = format!("{PERFORMERS}, note");
+    let with_owner = format!("owner_id, {updatable}");
+    let both = format!("{USER_CHECK} {INSTALLATION_CHECK}");
+    let (updatable, with_owner) = (updatable.as_str(), with_owner.as_str());
+    let user = ("performed_by_id", PERFORMER_SET, USER_CHECK);
+    for (updatable, triggers) in [
+        (
+            with_owner,
+            vec![(
+                "owner_id, performed_by_id, installation_namespace_id, installation_id",
+                PERFORMERS_SET,
+                both.as_str(),
+            )],
+        ),
+        (
+            with_owner,
+            vec![user, ("owner_id, installation_namespace_id, installation_id", INSTALLATION_SET, INSTALLATION_CHECK)],
+        ),
+        (
+            updatable,
+            vec![user, ("installation_namespace_id", INSTALLATION_SET, INSTALLATION_CHECK)],
+        ),
+        (
+            updatable,
+            vec![
+                user,
+                (
+                    "installation_namespace_id, installation_id",
+                    "WHEN (NEW.installation_namespace_id IS DISTINCT FROM OLD.installation_namespace_id
+                       AND NEW.installation_id IS DISTINCT FROM OLD.installation_id)",
+                    INSTALLATION_CHECK,
+                ),
+            ],
+        ),
+        (
+            updatable,
+            vec![
+                user,
+                (
+                    "installation_namespace_id, installation_id",
+                    "WHEN ((NEW.installation_namespace_id, NEW.installation_id)
+                       IS DISTINCT FROM (OLD.installation_id, OLD.installation_namespace_id))",
+                    INSTALLATION_CHECK,
+                ),
+            ],
+        ),
+        (
+            updatable,
+            vec![
+                user,
+                (
+                    "installation_namespace_id, installation_id",
+                    "WHEN (NEW.installation_namespace_id IS DISTINCT FROM OLD.installation_namespace_id)",
+                    INSTALLATION_CHECK,
+                ),
+            ],
+        ),
+    ] {
+        assert_eq!(
+            guarded_runs("", updatable, &triggers),
+            ["runs.runs_installation"],
+            "{updatable} {triggers:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_column_another_key_may_rewrite_needs_a_guard_of_its_own() {
+    let updatable = format!("{PERFORMERS}, note");
+    let both = format!("{USER_CHECK} {INSTALLATION_CHECK}");
+    let combined = [(PERFORMERS, PERFORMERS_SET, both.as_str())];
+    let with_owner = [(
+        "owner_id, performed_by_id, installation_namespace_id, installation_id",
+        "WHEN ((NEW.owner_id, NEW.performed_by_id, NEW.installation_namespace_id, NEW.installation_id)
+            IS DISTINCT FROM (OLD.owner_id, OLD.performed_by_id, OLD.installation_namespace_id, OLD.installation_id)
+            AND (NEW.performed_by_id IS NOT NULL OR NEW.installation_namespace_id IS NOT NULL))",
+        both.as_str(),
+    )];
+    for (action, grant, triggers, reported) in [
+        (
+            "ON UPDATE CASCADE",
+            "GRANT UPDATE (id) ON owners TO app;",
+            &combined,
+            true,
+        ),
+        (
+            "ON UPDATE SET DEFAULT",
+            "GRANT UPDATE ON owners TO app;",
+            &combined,
+            true,
+        ),
+        (
+            "ON DELETE SET DEFAULT",
+            "GRANT DELETE ON owners TO app;",
+            &combined,
+            true,
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "GRANT UPDATE (id) ON owners TO app;",
+            &with_owner,
+            false,
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "GRANT UPDATE (name) ON owners TO app;",
+            &combined,
+            false,
+        ),
+        (
+            "ON UPDATE SET NULL",
+            "GRANT UPDATE, DELETE ON owners TO app;",
+            &combined,
+            false,
+        ),
+        (
+            "ON DELETE SET DEFAULT",
+            "GRANT UPDATE ON owners TO app;",
+            &combined,
+            false,
+        ),
+    ] {
+        let extra = format!(
+            "CREATE TABLE owners (id INT PRIMARY KEY, name TEXT);
+             ALTER TABLE runs ADD CONSTRAINT runs_owner FOREIGN KEY (owner_id) REFERENCES owners (id) {action};
+             {grant}"
+        );
+        let expected: &[&str] = if reported {
+            &["runs.runs_installation"]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            guarded_runs(&extra, &updatable, triggers),
+            expected,
+            "{action} {grant} {triggers:?}"
+        );
+    }
+}
+
 /// Object of every finding of the rule on `sql`, under `deployment`.
 fn objects_under(deployment: Deployment, sql: &str) -> Vec<String> {
     let mut constrainer: GenericConstrainer<ParserDB> = ForeignKeyExistenceOracle::default().into();

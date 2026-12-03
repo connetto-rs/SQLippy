@@ -31,7 +31,7 @@ use crate::{
         },
         expression_site_support::is_null_literal,
         function_reach_support::Reach,
-        key_check_guard_support::{KeyCheck, key_check},
+        key_check_guard_support::{KeyCheck, KeyWrite, key_check, rewritten_key_columns},
         literal_support::{literal, string_value},
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         policy_support::{acting, client_roles, compared_fields},
@@ -143,8 +143,14 @@ use crate::{
 /// condition when, running with its caller's rights, it raises or returns
 /// `NULL` unless `NEW`'s key columns meet it, and its `WHEN` skips only rows
 /// holding a `NULL` key column or, on `UPDATE`, an unchanged key, neither of
-/// which PostgreSQL checks. An `ASSERT` holds nothing, since a session may
-/// turn assertions off.
+/// which PostgreSQL checks. An `UPDATE` keeps a key column the role may not
+/// update, unless another foreign key of the table cascades or sets a
+/// default into it when a client role updates or deletes the row it
+/// references. A `WHEN` tests the remaining key columns unchanged by
+/// comparing each in `NEW` with `OLD` by `IS DISTINCT FROM`, alone, as a
+/// field of compared row values, or with the others under `OR`, and its
+/// trigger fires on every update naming one of them. An `ASSERT` holds
+/// nothing, since a session may turn assertions off.
 /// A write is also excused when its check pins a key column to a principal
 /// accessor the deployment declares, as `namespace_id = (SELECT
 /// authz.caller_namespace())` in a top-level `AND` term of a restrictive
@@ -604,8 +610,8 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
                 ),
                 None => (false, false),
             };
-        let insert_check = key_check(database, foreign_key, false)?;
-        let update_check = key_check(database, foreign_key, true)?;
+        let insert_check = key_check(database, foreign_key, KeyWrite::Insert)?;
+        let rewritten = rewritten_key_columns(database, reporter.deployment(), foreign_key)?;
         let mut probes = Vec::new();
         for (name, role) in client_roles(database, reporter.deployment()) {
             let Some(read) = row_security(database, parent, RowStatement::Select, role)? else {
@@ -638,8 +644,12 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
                 commands.push("INSERT");
             }
             if !update_settled
-                && let KeyCheck::Meeting(guards) = &update_check
                 && writes_whole_key(database, key_columns.iter().copied(), &held.update, true)?
+                && let KeyCheck::Meeting(guards) = key_check(
+                    database,
+                    foreign_key,
+                    KeyWrite::update(&key_columns, &held.update, rewritten),
+                )?
                 && writes_free_key(
                     &confinement,
                     child,
@@ -647,7 +657,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
                     RowVersion::Updated,
                     role,
                     Some(&read),
-                    guards,
+                    &guards,
                 )?
             {
                 commands.push("UPDATE");
