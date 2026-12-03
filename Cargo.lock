@@ -25,9 +25,9 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
+checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
 dependencies = [
  "libc",
 ]
@@ -1603,7 +1603,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -1617,7 +1617,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1633,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1644,7 +1644,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1655,7 +1655,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1666,7 +1666,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1677,7 +1677,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d28735197b84d834b010fbe830c7199c5443b7f5"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1707,9 +1707,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2016,9 +2016,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
 dependencies = [
  "once_cell",
  "ring",
@@ -2301,7 +2301,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#0ec8b278d6eb7a50b37190e0732af345a53625ea"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#0b4a01f8a4a0e1cbafd3bdc5d00f02b3533106d2"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2349,7 +2349,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0356951082ebcceb3f24b5fb85d7de4527078ca8"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#140ff042897f7deb18f1bbcfc53c49a39a976180"
 dependencies = [
  "log",
  "recursive",
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f984a33589fbee0f4038e19d41af1ca45540477e"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#d314ee2652befc1bc5e102cffeaecf516e461307"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -2407,7 +2407,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0356951082ebcceb3f24b5fb85d7de4527078ca8"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#140ff042897f7deb18f1bbcfc53c49a39a976180"
 dependencies = [
  "proc-macro2",
  "quote",
