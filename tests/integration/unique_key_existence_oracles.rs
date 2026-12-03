@@ -1326,6 +1326,150 @@ fn a_composite_key_the_trigger_may_leave_in_the_checked_set_is_reported() {
     }
 }
 
+const REISSUE_CHECK: &str = "EXISTS (SELECT 1 FROM memberships membership
+    WHERE membership.invitation_namespace_id = NEW.namespace_id AND membership.invitation_id = NEW.id)";
+
+const REISSUE_TRIGGER: &str =
+    "CREATE TRIGGER invitations_reissue AFTER INSERT ON invitations FOR EACH ROW";
+
+const MISSED_REFUSAL: &str = "IF NOT FOUND THEN RAISE EXCEPTION 'taken'; END IF;";
+
+/// Whether the invitation key of `NAMESPACED_INVITATIONS` is reported when
+/// `app` may delete and insert invitations no foreign key holds, the
+/// consumption raises on a missed invitation, and an `AFTER INSERT` trigger
+/// of invitations runs `body`, with each `(from, to)` replacement of `edits`
+/// then applied once.
+fn reports_reissued_invitation_key(body: &str, edits: &[(&str, &str)]) -> bool {
+    let guard = format!(
+        "EXECUTE FUNCTION consume();
+         CREATE FUNCTION refuse_reissue() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
+           AS $$ {body} $$;
+         {REISSUE_TRIGGER} EXECUTE FUNCTION refuse_reissue();"
+    );
+    let refused = format!("id = NEW.invitation_id; {MISSED_REFUSAL}");
+    let mut all = vec![
+        (
+            "invitation_id),
+        FOREIGN KEY (invitation_namespace_id, invitation_id) REFERENCES invitations (namespace_id, id))",
+            "invitation_id))",
+        ),
+        NAMESPACED_RE_CREATING[1],
+        ("id = NEW.invitation_id;", refused.as_str()),
+        ("EXECUTE FUNCTION consume();", guard.as_str()),
+    ];
+    all.extend_from_slice(edits);
+    reports_namespaced_invitation_key(&all)
+}
+
+#[test]
+fn a_key_a_trigger_refuses_to_reissue_while_referenced_is_clean() {
+    let raising = format!(
+        "BEGIN IF {REISSUE_CHECK} THEN RAISE EXCEPTION 'reissued'; END IF; RETURN NULL; END"
+    );
+    let returning = format!(
+        "BEGIN IF NOT {REISSUE_CHECK} THEN RETURN NULL; END IF; RAISE EXCEPTION 'reissued'; END"
+    );
+    for (body, edits) in [
+        (&raising, &[][..]),
+        (&returning, &[]),
+        (
+            &raising,
+            &[(
+                "membership.invitation_namespace_id = NEW.namespace_id AND ",
+                "",
+            )],
+        ),
+        (
+            &raising,
+            &[(
+                "UPDATE invitations SET accepted_by = NEW.user_id",
+                "DELETE FROM invitations",
+            )],
+        ),
+    ] {
+        assert!(
+            !reports_reissued_invitation_key(body, edits),
+            "{body} {edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_a_reissue_or_a_missed_consumption_may_return_is_reported() {
+    let raising = format!(
+        "BEGIN IF {REISSUE_CHECK} THEN RAISE EXCEPTION 'reissued'; END IF; RETURN NULL; END"
+    );
+    let constraint_trigger = |deferral: &str| {
+        format!(
+            "CREATE CONSTRAINT TRIGGER invitations_reissue AFTER INSERT ON invitations {deferral} FOR EACH ROW"
+        )
+    };
+    let (deferred, immediate) = (
+        constraint_trigger("DEFERRABLE INITIALLY DEFERRED"),
+        constraint_trigger("DEFERRABLE INITIALLY IMMEDIATE"),
+    );
+    for edits in [
+        &[(MISSED_REFUSAL, "")][..],
+        &[("RAISE EXCEPTION 'taken'", "RETURN NULL")],
+        &[(
+            MISSED_REFUSAL,
+            "PERFORM 1 FROM invitations; IF NOT FOUND THEN RAISE EXCEPTION 'taken'; END IF;",
+        )],
+        &[
+            (
+                "UPDATE invitations SET accepted_by = NEW.user_id
+        WHERE namespace_id = NEW.invitation_namespace_id AND id = NEW.invitation_id;",
+                "PERFORM accept(NEW.user_id, NEW.invitation_namespace_id, NEW.invitation_id);",
+            ),
+            (
+                "CREATE FUNCTION consume()",
+                "CREATE FUNCTION accept(accepter INT, namespace INT, invitation INT) RETURNS VOID
+                   LANGUAGE sql AS $$ UPDATE invitations SET accepted_by = accepter
+                   WHERE namespace_id = namespace AND id = invitation $$;
+                 CREATE FUNCTION consume()",
+            ),
+        ],
+        &[(REISSUE_TRIGGER, deferred.as_str())],
+        &[(REISSUE_TRIGGER, immediate.as_str())],
+        &[(
+            "AFTER INSERT ON invitations",
+            "BEFORE INSERT ON invitations",
+        )],
+        &[("AFTER INSERT ON invitations", "AFTER UPDATE ON invitations")],
+        &[(
+            "FOR EACH ROW EXECUTE FUNCTION refuse_reissue",
+            "FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION refuse_reissue",
+        )],
+        &[(
+            "LANGUAGE plpgsql SECURITY DEFINER\n           AS",
+            "LANGUAGE plpgsql\n           AS",
+        )],
+        &[("RAISE EXCEPTION 'reissued'", "RAISE NOTICE 'reissued'")],
+        &[("RAISE EXCEPTION 'reissued'", "RETURN NULL")],
+        &[("NEW.id)", "NEW.id AND membership.user_id > 0)")],
+        &[(
+            "membership.invitation_namespace_id = NEW.namespace_id AND membership.invitation_id = NEW.id",
+            "membership.invitation_namespace_id = NEW.id AND membership.invitation_id = NEW.namespace_id",
+        )],
+        &[
+            ("BEGIN IF EXISTS", "BEGIN BEGIN IF EXISTS"),
+            (
+                "END IF; RETURN NULL; END $$",
+                "END IF; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN NULL; END $$",
+            ),
+        ],
+        &[(
+            "END IF; RETURN NULL; END $$",
+            "END IF; UPDATE invitations SET accepted_by = NULL; RETURN NULL; END $$",
+        )],
+    ] {
+        assert!(
+            reports_reissued_invitation_key(&raising, edits),
+            "{edits:?}"
+        );
+    }
+}
+
 const GRANTS: &str = "CREATE TABLE resources (organization_id INT NOT NULL, owner_id INT NOT NULL,
        id INT PRIMARY KEY, UNIQUE (organization_id, id));
      CREATE TABLE blocks (organization_id INT NOT NULL, user_id INT NOT NULL,
