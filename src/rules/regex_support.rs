@@ -345,6 +345,13 @@ mod tests {
             (r")", Emptiness::Undecided),
             (r"[^]", Emptiness::Undecided),
             ("\\", Emptiness::Undecided),
+            (r"\cA", Emptiness::Fails),
+            (r"\cA?", Emptiness::Matches),
+            (r"\U00000041+", Emptiness::Fails),
+            (r"(?!)", Emptiness::Fails),
+            (r"(a*)\1|b", Emptiness::Undecided),
+            (r"(a*)(?!\1)", Emptiness::Undecided),
+            (r"*a", Emptiness::Undecided),
         ] {
             assert_eq!(emptiness(pattern), expected, "{pattern}");
         }
