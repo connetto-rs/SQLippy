@@ -5,7 +5,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, DialectLike, ForeignKeyLike, PolicyLike, TableLike},
     utils::columns_in_expression,
 };
-use sqlparser::ast::{CreatePolicyCommand, ReferentialAction};
+use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, ReferentialAction};
 
 use crate::{
     deployment::Declaration,
@@ -14,7 +14,8 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         index_support::index_target,
-        policy_support::{acting, client_roles},
+        key_support::key_pairs,
+        policy_support::{acting, client_roles, reads_row, walked_clauses},
     },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
@@ -35,6 +36,14 @@ use crate::{
 /// computed from, for an `ON UPDATE` action, granted to the role or to a role
 /// it inherits. A `SECURITY DEFINER` function or trigger that changes the
 /// referenced table on a client's behalf is not followed.
+///
+/// An `ON UPDATE CASCADE` is not reported when policies of the referencing
+/// table read every column it lets a client rewrite, each one paired with a
+/// referenced column a client role may change directly or through a column
+/// it is generated from, and only restrictive policies read them. The key
+/// keeps such a column equal to its parent, which the client changes through
+/// the parent's own policies, and a restrictive policy reading it can only
+/// narrow what the unchanged permissive policies admit.
 ///
 /// The `ON DELETE` and `ON UPDATE` actions of a key are separate findings,
 /// each excused by its own [`Constrainer::allow_referential_action`].
@@ -137,42 +146,80 @@ fn bypassed_command(
     }
 }
 
-/// The columns of `parent` whose update can change the referenced columns of
-/// `foreign_key`, each referenced column and every column a generated one
-/// reads, which PostgreSQL recomputes it from on the same update. A
-/// generation expression reads no other generated column in PostgreSQL, so
-/// one step reaches every input.
+/// Host columns of a foreign key, each with the columns of the referenced
+/// table whose update rewrites it.
+type UpdateInputs<'db, DB> = Vec<(
+    &'db <DB as DatabaseLike>::Column,
+    Vec<&'db <DB as DatabaseLike>::Column>,
+)>;
+
+/// Each host column of `foreign_key` with the columns of `parent` whose
+/// update can change the referenced column it pairs with, that column itself
+/// and every column a generated one reads, which PostgreSQL recomputes it
+/// from on the same update. A generation expression reads no other generated
+/// column in PostgreSQL, so one step reaches every input.
 fn update_inputs<'db, DB: DatabaseLike>(
     database: &'db DB,
     parent: &'db DB::Table,
     foreign_key: &'db DB::ForeignKey,
-) -> Result<Vec<&'db DB::Column>, LookupError> {
-    let mut inputs: Vec<&DB::Column> = foreign_key.referenced_columns(database)?.collect();
-    let referenced = inputs.len();
-    if !inputs
+) -> Result<UpdateInputs<'db, DB>, LookupError> {
+    let pairs = key_pairs(database, foreign_key)?;
+    let declared: Vec<&DB::Column> = if pairs
         .iter()
-        .any(|column| column.generation_expression().is_some())
+        .any(|(_, referenced)| referenced.generation_expression().is_some())
     {
-        return Ok(inputs);
-    }
-    let declared: Vec<&DB::Column> = parent.columns(database)?.collect();
+        parent.columns(database)?.collect()
+    } else {
+        Vec::new()
+    };
     let target = index_target::<DB>(parent);
-    for position in 0..referenced {
-        if let Some(generation) = inputs[position].generation_expression() {
-            inputs.extend(
-                columns_in_expression(
-                    generation,
-                    database.catalog_name(),
-                    &target,
-                    &declared,
-                    database.identifier_case(),
-                    database.dialect().sqlparser_dialect(),
-                )
-                .unwrap_or_default(),
-            );
+    Ok(pairs
+        .into_iter()
+        .map(|(host, referenced)| {
+            let mut inputs = vec![referenced];
+            if let Some(generation) = referenced.generation_expression() {
+                inputs.extend(
+                    columns_in_expression(
+                        generation,
+                        database.catalog_name(),
+                        &target,
+                        &declared,
+                        database.identifier_case(),
+                        database.dialect().sqlparser_dialect(),
+                    )
+                    .unwrap_or_default(),
+                );
+            }
+            (host, inputs)
+        })
+        .collect())
+}
+
+/// Whether policies of `host` read each of `columns` and only restrictive
+/// policies read any of them, so rewriting them can veto rows the permissive
+/// policies admit, or lift such a veto, but never admit another row.
+fn read_only_by_restrictive<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    host: &'db DB::Table,
+    columns: &[&'db DB::Column],
+) -> Result<bool, LookupError> {
+    let mut read = vec![false; columns.len()];
+    for policy in host.policies(database)? {
+        for (_, clause) in walked_clauses(database, policy)? {
+            let Some(expression) = clause else {
+                continue;
+            };
+            for (position, column) in columns.iter().enumerate() {
+                if reads_row(database, host, Some(column), expression)? {
+                    if policy.policy_type() == CreatePolicyType::Permissive {
+                        return Ok(false);
+                    }
+                    read[position] = true;
+                }
+            }
         }
     }
-    Ok(inputs)
+    Ok(!read.contains(&false))
 }
 
 impl<DB: DatabaseLike> ForeignKeyRule for CascadeIntoRowLevelSecurityTable<DB> {
@@ -210,19 +257,27 @@ impl<DB: DatabaseLike> ForeignKeyRule for CascadeIntoRowLevelSecurityTable<DB> {
                 ReferentialEvent::Update => update_inputs(database, parent, foreign_key)?,
             };
             let mut triggering = Vec::new();
+            let mut rewritten = Vec::new();
             for (role_name, role) in &clients {
                 let held = parent.privileges(acting(*role), database)?;
-                let sets_off = match event {
-                    ReferentialEvent::Delete => held.delete,
-                    ReferentialEvent::Update => {
-                        inputs.iter().any(|column| held.update.on_column(column))
+                let mut sets_off = event == ReferentialEvent::Delete && held.delete;
+                for (host_column, sources) in &inputs {
+                    if sources.iter().any(|column| held.update.on_column(column)) {
+                        sets_off = true;
+                        if !rewritten.contains(host_column) {
+                            rewritten.push(*host_column);
+                        }
                     }
-                };
+                }
                 if sets_off {
                     triggering.push(role_name.as_str());
                 }
             }
-            if triggering.is_empty() {
+            if triggering.is_empty()
+                || (event == ReferentialEvent::Update
+                    && action == ReferentialAction::Cascade
+                    && read_only_by_restrictive(database, host, &rewritten)?)
+            {
                 continue;
             }
             let verb = match event {
