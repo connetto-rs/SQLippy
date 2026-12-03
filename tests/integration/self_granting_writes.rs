@@ -446,15 +446,22 @@ const ADMIN_SCOPES: [&str; 17] = [
 
 #[test]
 fn a_credential_free_arm_the_checks_refuse_passes() {
-    for scope in ADMIN_SCOPES {
-        assert_eq!(
-            reported(&granted(
-                "ALTER TABLE grants ADD CHECK (audience <> 'everyone' OR role <> 'admin');",
-                scope
-            )),
-            Vec::<String>::new(),
-            "{scope}"
-        );
+    for check in [
+        "audience <> 'everyone' OR role <> 'admin'",
+        "NOT (audience = 'everyone' AND role = 'admin')",
+        "CASE WHEN audience = 'everyone' THEN role <> 'admin' ELSE true END",
+        "CASE audience WHEN 'everyone' THEN role <> 'admin' ELSE true END",
+    ] {
+        for scope in ADMIN_SCOPES {
+            assert_eq!(
+                reported(&granted(
+                    &format!("ALTER TABLE grants ADD CHECK ({check});"),
+                    scope
+                )),
+                Vec::<String>::new(),
+                "{check} {scope}"
+            );
+        }
     }
 }
 
