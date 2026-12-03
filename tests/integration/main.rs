@@ -119,6 +119,7 @@ mod repeated_setting_reads;
 mod replica_identities;
 mod restrictive_without_permissive;
 mod role_memberships;
+mod row_level_security_without_policies;
 mod schema_allowances;
 mod script_rules;
 mod self_asserted_claims;

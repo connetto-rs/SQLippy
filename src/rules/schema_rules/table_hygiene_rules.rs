@@ -4,20 +4,35 @@
 
 use std::collections::BTreeSet;
 
-use sql_traits::traits::{ColumnLike, DataTypeLike, DatabaseLike, PolicyLike, TableLike};
+use sql_traits::{
+    errors::LookupError,
+    structs::RowStatement,
+    traits::{ColumnLike, DataTypeLike, DatabaseLike, PolicyLike, TableLike},
+};
 use sqlparser::ast::CreatePolicyType;
 
 use crate::{
     engine::Engine,
     error::{Interruption, PolicyClause, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{Command, held_by_name, policy_roles},
+    rules::policy_support::{Command, acting, held_by_name, policy_roles},
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 
 rule_definition!(
     /// Struct defining a rule that reports a table with row-level security
     /// enabled and no policy.
+    ///
+    /// A table is reported only while some caller its row-level security
+    /// binds may hold `SELECT`, `INSERT`, `UPDATE` or `DELETE` on it. The
+    /// callers considered are every declared role and a caller holding only
+    /// `PUBLIC`. A superuser, a role with `BYPASSRLS` and the table's owner,
+    /// unless the table forces row-level security, are not bound by it. A
+    /// parsed schema proves a privilege missing through a `REVOKE` naming the
+    /// role, and a live catalog through the missing grant. A table no bound
+    /// caller may reach is closed by its privileges, and its row-level
+    /// security keeps the rows behind policies once grants and policies
+    /// arrive.
     ///
     /// The rule does not run on SQLite, which has no row-level security
     /// policies.
@@ -37,6 +52,11 @@ rule_definition!(
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&covered).is_ok());
+    /// let closed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     "{schema} REVOKE ALL ON audit FROM PUBLIC;"
+    /// ))
+    /// .unwrap();
+    /// assert!(constrainer.validate_schema(&closed).is_ok());
     /// ```
     RowLevelSecurityWithoutPolicies,
     register_schema_rule,
@@ -54,6 +74,32 @@ CREATE POLICY audit_read ON audit FOR SELECT USING (true);",
     &[Engine::PostgreSql]
 );
 
+/// Whether a caller `table`'s row-level security binds, a declared role or
+/// one holding only `PUBLIC`, may hold a privilege that reads or changes its
+/// rows.
+fn bound_caller_reaches<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+) -> Result<bool, LookupError> {
+    for role in database.roles().map(Some).chain([None]) {
+        let possible = table.possible_privileges(acting(role), database)?;
+        if !(possible.select.on_any_column()
+            || possible.insert.on_any_column()
+            || possible.update.on_any_column()
+            || possible.delete)
+        {
+            continue;
+        }
+        let exempt = table
+            .row_security(RowStatement::Select, acting(role), database)
+            .is_ok_and(|security| security.exemption().is_some());
+        if !exempt {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl<DB: DatabaseLike> SchemaRule for RowLevelSecurityWithoutPolicies<DB> {
     type Database = DB;
 
@@ -65,6 +111,7 @@ impl<DB: DatabaseLike> SchemaRule for RowLevelSecurityWithoutPolicies<DB> {
         for table in database.tables() {
             if !table.has_row_level_security(database)?
                 || table.policies(database)?.next().is_some()
+                || !bound_caller_reaches(database, table)?
             {
                 continue;
             }
@@ -72,7 +119,7 @@ impl<DB: DatabaseLike> SchemaRule for RowLevelSecurityWithoutPolicies<DB> {
             reporter.table(
                 table,
                 format!("Table '{name}' has row-level security enabled and no policy, so every role but its owner sees and changes no row."),
-                format!("Create the policies '{name}' needs, or allow it with `allow_table` if the table is meant to be closed to every role."),
+                format!("Create the policies '{name}' needs, revoke its privileges from every role its row-level security binds if it stays closed until its grants and policies arrive, or allow it with `allow_table` if the table is meant to be closed to every role."),
             )?;
         }
         Ok(())
