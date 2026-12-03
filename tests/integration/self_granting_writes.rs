@@ -1,6 +1,6 @@
 //! Writes to authority tables that let the writer choose the scope policies
 //! grant on, observed through the public constrainer API. Every flagged and
-//! passing shape below was measured on PostgreSQL 17.11 and 18.6.
+//! passing shape below was measured on PostgreSQL 17 and 18.
 
 use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -508,6 +508,131 @@ fn a_scalar_helper_with_a_value_without_a_credential_is_reported() {
             reported(&scoped_by_caller(caller)),
             ["Warn members.w"],
             "{caller}"
+        );
+    }
+}
+
+const GRANTEE_KINDS: &str = "
+    CREATE TYPE grant_role AS ENUM ('reader', 'writer', 'admin');
+    CREATE TYPE grantee_kind AS ENUM ('user', 'everyone');
+    CREATE TABLE grantees (id INT PRIMARY KEY, kind grantee_kind NOT NULL, member TEXT,
+      UNIQUE (id, kind));
+    CREATE TABLE grants (team_id INT NOT NULL, grantee_id INT NOT NULL,
+      grantee_kind grantee_kind NOT NULL, role grant_role NOT NULL,
+      FOREIGN KEY (grantee_id, grantee_kind) REFERENCES grantees (id, kind),
+      CHECK (grantee_kind <> 'everyone' OR role <> 'admin'));
+    CREATE FUNCTION caller_grantees(caller_kind TEXT) RETURNS SETOF INT LANGUAGE sql STABLE
+      SECURITY DEFINER AS $$
+      SELECT id FROM grantees WHERE kind = 'everyone' AND caller_kind = 'authenticated'
+      UNION SELECT id FROM grantees WHERE kind = 'user' AND member = CRED $$;
+    CREATE FUNCTION teams_with_for(caller_kind TEXT, min_role grant_role) RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT team_id FROM grants
+      WHERE grantee_id IN (SELECT * FROM caller_grantees(caller_kind)) AND role >= min_role $$;
+    CREATE FUNCTION teams_with(min_role grant_role) RETURNS SETOF INT LANGUAGE sql STABLE
+      SECURITY DEFINER AS $$ SELECT * FROM teams_with_for(current_setting('role'), min_role) $$;
+    CREATE POLICY w ON members FOR INSERT WITH CHECK (team_id IN (SELECT * FROM teams_with('admin')));";
+
+const NAMESPACED_GRANTEE_KINDS: &str = "
+    CREATE TYPE grant_role AS ENUM ('reader', 'writer', 'admin');
+    CREATE TYPE grantee_kind AS ENUM ('user', 'everyone');
+    CREATE TABLE grantees (namespace_id INT, id INT, kind grantee_kind NOT NULL, member TEXT,
+      PRIMARY KEY (namespace_id, id), UNIQUE (namespace_id, id, kind));
+    CREATE TABLE grants (team_id INT NOT NULL, grantee_namespace_id INT NOT NULL,
+      grantee_id INT NOT NULL, grantee_kind grantee_kind NOT NULL, role grant_role NOT NULL,
+      FOREIGN KEY (grantee_namespace_id, grantee_id, grantee_kind)
+        REFERENCES grantees (namespace_id, id, kind),
+      CHECK (grantee_kind <> 'everyone' OR role <> 'admin'));
+    CREATE FUNCTION caller_grantees(caller_kind TEXT) RETURNS TABLE (namespace_id INT, id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT grantee.namespace_id, grantee.id FROM grantees grantee
+      WHERE grantee.kind = 'everyone' AND caller_kind = 'authenticated'
+      UNION SELECT namespace_id, id FROM grantees WHERE kind = 'user' AND member = CRED $$;
+    CREATE FUNCTION teams_with(caller_kind TEXT, min_role grant_role) RETURNS SETOF INT
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT permission.team_id FROM grants permission
+      WHERE (permission.grantee_namespace_id, permission.grantee_id)
+        IN (SELECT * FROM caller_grantees(caller_kind))
+        AND permission.role >= min_role $$;
+    CREATE POLICY w ON members FOR INSERT WITH CHECK (
+      team_id IN (SELECT * FROM teams_with(current_setting('role'), 'admin')));";
+
+/// `GRANTEE_KINDS` with each pair of `edits` replaced, the first by the
+/// second.
+fn grantee_kinds(edits: &[(&str, &str)]) -> String {
+    let mut sql = format!("{READ_BY_SUBLINK}{GRANTEE_KINDS}");
+    for (written, replacement) in edits {
+        assert!(sql.contains(written), "{written}");
+        sql = sql.replace(written, replacement);
+    }
+    sql
+}
+
+#[test]
+fn a_grant_whose_kind_a_key_ties_to_an_audience_the_checks_refuse_passes() {
+    for edits in [
+        &[][..],
+        &[("role >= min_role", "role = min_role")],
+        &[("role >= min_role", "role = 'admin'")],
+        &[("teams_with('admin')", "teams_with('admin'::grant_role)")],
+        &[(
+            "grantee_id IN (SELECT * FROM caller_grantees(caller_kind))",
+            "grantee_id IN (SELECT id FROM grantees WHERE kind = 'everyone' OR member = CRED)",
+        )],
+        &[
+            (
+                "grantee_kind grantee_kind NOT NULL",
+                "grantee_kind grantee_kind",
+            ),
+            (
+                "REFERENCES grantees (id, kind)",
+                "REFERENCES grantees (id, kind) MATCH FULL",
+            ),
+        ],
+    ] {
+        assert_eq!(
+            reported(&grantee_kinds(edits)),
+            Vec::<String>::new(),
+            "{edits:?}"
+        );
+    }
+    assert_eq!(
+        reported(&format!("{READ_BY_SUBLINK}{NAMESPACED_GRANTEE_KINDS}")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_grant_whose_kind_nothing_ties_to_an_audience_is_reported() {
+    for edits in [
+        &[(
+            "REFERENCES grantees (id, kind)",
+            "REFERENCES grantees (id, kind) DEFERRABLE INITIALLY DEFERRED",
+        )][..],
+        &[(
+            "REFERENCES grantees (id, kind)",
+            "REFERENCES grantees (id, kind) DEFERRABLE",
+        )],
+        &[(
+            "grantee_kind grantee_kind NOT NULL",
+            "grantee_kind grantee_kind",
+        )],
+        &[("id INT PRIMARY KEY", "id INT NOT NULL")],
+        &[("kind = 'everyone' AND", "kind = 'user' AND")],
+        &[(
+            "SELECT id FROM grantees WHERE kind = 'everyone'",
+            "SELECT team_id FROM invitations WHERE team_id > 0",
+        )],
+        &[("teams_with('admin')", "teams_with('writer')")],
+        &[(
+            "teams_with('admin')",
+            "teams_with(current_setting('app.min_role')::grant_role)",
+        )],
+    ] {
+        assert_eq!(
+            reported(&grantee_kinds(edits)),
+            ["Warn members.w"],
+            "{edits:?}"
         );
     }
 }

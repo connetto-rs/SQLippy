@@ -6,18 +6,19 @@ use std::{borrow::Cow, cell::RefCell, ops::ControlFlow, ptr};
 use sql_traits::{
     errors::LookupError,
     structs::{
-        Assumption, ExpressionContext, ExpressionScope, IdentifierCase, Outcomes, WrittenCall,
+        Assumption, ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, Outcomes,
+        WrittenCall,
     },
-    traits::{DatabaseLike, FunctionLike, PolicyLike, Relation, TableLike, ViewLike},
+    traits::{ColumnLike, DatabaseLike, FunctionLike, PolicyLike, Relation, TableLike, ViewLike},
     utils::identifier_resolution::SearchPath,
     utils::walk::{walk, walk_mut},
 };
 use sqlparser::ast::{
-    ArgMode, BinaryOperator, Cte, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem, SetExpr, SetOperator,
-    TableFactor, TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
-    With,
+    ArgMode, BinaryOperator, CastKind, Cte, DataType, Distinct, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint,
+    JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem, SetExpr,
+    SetOperator, TableFactor, TableFunctionArgs, TableWithJoins, UnaryOperator, Value, Visitor,
+    VisitorMut, With,
 };
 
 use crate::rules::null_support::strictness;
@@ -25,10 +26,13 @@ use crate::{
     deployment::Deployment,
     engine::Engine,
     rules::{
+        closed_set_support::same_identity,
         cte_support::{same_name, stored_relation, stored_table},
         function_reach_support::calls_builtin,
         plpgsql_flow_support::rows_query,
         policy_support::{may_aggregate, sql_query_body, sql_set_body},
+        row_equality_support::{RowEqualities, TableFacts},
+        type_support::parse_type,
     },
 };
 
@@ -47,20 +51,28 @@ impl Visitor for CredentialTerm<'_> {
 }
 
 /// Finds, by their positions in post-order, the expressions outside nested
-/// queries that are `NULL` when every credential is `NULL`.
-struct NullParts<'j, 's, 'q, 'a, DB: DatabaseLike> {
+/// queries that read otherwise when every credential is `NULL`, with what
+/// they read then: `NULL` for those that are `NULL`, and the constant a
+/// call passes a parameter of the body being read. With `columns` set, it
+/// also writes each column of the `FROM` item `columns` maps as the outer
+/// column holding its value, and turns `opaque` at a nested query, a
+/// placeholder it leaves, or a name reading anything else.
+struct Rewrites<'j, 's, 'q, 'a, DB: DatabaseLike> {
     judge: &'j CredentialJudge<'a, DB>,
     scope: &'j Scope<'s, 'q, 'a, DB>,
+    columns: Option<&'j ColumnMap<'j, 'a, DB>>,
     depth: usize,
     visited: usize,
-    found: Vec<usize>,
+    found: Vec<(usize, Expr)>,
+    opaque: bool,
 }
 
-impl<DB: DatabaseLike> Visitor for NullParts<'_, '_, '_, '_, DB> {
+impl<DB: DatabaseLike> Visitor for Rewrites<'_, '_, '_, '_, DB> {
     type Break = LookupError;
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<LookupError> {
         self.depth += 1;
+        self.opaque |= self.columns.is_some();
         ControlFlow::Continue(())
     }
 
@@ -73,9 +85,9 @@ impl<DB: DatabaseLike> Visitor for NullParts<'_, '_, '_, '_, DB> {
         let position = self.visited;
         self.visited += 1;
         if self.depth == 0 {
-            match self.judge.is_null(expression, self.scope) {
-                Ok(true) => self.found.push(position),
-                Ok(false) => {}
+            match self.rewrite(expression) {
+                Ok(Some(written)) => self.found.push((position, written)),
+                Ok(None) => {}
                 Err(error) => return ControlFlow::Break(error),
             }
         }
@@ -83,23 +95,120 @@ impl<DB: DatabaseLike> Visitor for NullParts<'_, '_, '_, '_, DB> {
     }
 }
 
-/// Writes as `NULL` the expressions at the post-order positions
-/// [`NullParts`] found in the same expression.
-struct Nulling<'n> {
-    nulls: &'n [usize],
+impl<DB: DatabaseLike> Rewrites<'_, '_, '_, '_, DB> {
+    /// What `expression` reads when every credential is `NULL`, or `None`
+    /// when it reads as written.
+    fn rewrite(&mut self, expression: &Expr) -> Result<Option<Expr>, LookupError> {
+        if self.judge.is_null(expression, self.scope)? {
+            return Ok(Some(Expr::Value(Value::Null.into())));
+        }
+        if let Some(constant) = self.judge.bound_constant(expression, self.scope)? {
+            return Ok(Some(constant));
+        }
+        let Some(columns) = self.columns else {
+            return Ok(None);
+        };
+        Ok(match expression {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                let outer = columns.outer(expression, self.scope)?;
+                self.opaque |= outer.is_none();
+                outer
+            }
+            Expr::Value(literal) if matches!(literal.value, Value::Placeholder(_)) => {
+                self.opaque = true;
+                None
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Writes the expressions [`Rewrites`] found, at the same post-order
+/// positions of the same expression.
+struct Rewriting {
+    found: Vec<(usize, Expr)>,
     visited: usize,
 }
 
-impl VisitorMut for Nulling<'_> {
+impl VisitorMut for Rewriting {
     type Break = ();
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
-        if self.nulls.binary_search(&self.visited).is_ok() {
-            *expression = Expr::Value(Value::Null.into());
+        if let Ok(index) = self
+            .found
+            .binary_search_by_key(&self.visited, |(position, _)| *position)
+        {
+            *expression =
+                std::mem::replace(&mut self.found[index].1, Expr::Value(Value::Null.into()));
         }
         self.visited += 1;
         ControlFlow::Continue(())
     }
+}
+
+/// An expression as [`Rewrites`] reads it.
+struct Rewritten {
+    expression: Expr,
+    /// Whether a part of it was written otherwise.
+    changed: bool,
+    /// Whether it reads something [`Rewrites`] cannot carry.
+    opaque: bool,
+}
+
+/// The columns of one `FROM` item of a set a membership test reads, each
+/// paired with the reference to the column of the tested row holding the
+/// same value.
+struct ColumnMap<'m, 'a, DB: DatabaseLike> {
+    factor: &'m TableFactor,
+    pairs: Vec<(&'a DB::Column, Expr)>,
+}
+
+impl<DB: DatabaseLike> ColumnMap<'_, '_, DB> {
+    /// The reference to the tested row's column holding the value
+    /// `reference` reads, `None` when it reads no column of the item or one
+    /// no column of the tested row holds.
+    fn outer(
+        &self,
+        reference: &Expr,
+        scope: &Scope<'_, '_, '_, DB>,
+    ) -> Result<Option<Expr>, LookupError> {
+        let Some((ColumnDefinition::Base { column, .. }, binding)) =
+            scope.types.reference(reference)?
+        else {
+            return Ok(None);
+        };
+        if !binding
+            .entry()
+            .is_some_and(|entry| ptr::eq(entry.factor(), self.factor))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .pairs
+            .iter()
+            .find(|(read, _)| ptr::eq(*read, column))
+            .map(|(_, outer)| outer.clone()))
+    }
+}
+
+/// The row a membership test `tested IN (query)` tests: the table its
+/// `FROM` item reads, its columns the test names, in order, the name the
+/// item goes by, and the search path in reach where the test is read.
+struct Member<'a, DB: DatabaseLike> {
+    table: &'a DB::Table,
+    columns: Vec<&'a DB::Column>,
+    relation: Ident,
+    path: Option<SearchPath<'a>>,
+}
+
+/// What a call passes the input parameters of a function when every
+/// credential is `NULL`, by their positions.
+#[derive(Default)]
+struct Passed {
+    /// The positions of the parameters passed `NULL`.
+    nulls: Vec<usize>,
+    /// The parameters passed a constant, with the constant.
+    constants: Vec<(usize, Expr)>,
 }
 
 /// The `WITH` items a judged query can read, innermost clause first.
@@ -174,9 +283,9 @@ struct Reading<'a, F> {
     function: Option<&'a F>,
     /// The search path the function sets.
     path: Option<SearchPath<'a>>,
-    /// The positions of the input parameters the call passes a `NULL`
-    /// credential to.
-    null_arguments: Vec<usize>,
+    /// What the call passes the input parameters, each constant cast to
+    /// the type the parameter declares.
+    passed: Passed,
 }
 
 /// Judges the expressions of one policy against the declared credentials.
@@ -515,28 +624,88 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         Ok(any)
     }
 
-    /// The positions of the positional `arguments` that are `NULL` when
-    /// every credential is `NULL`.
-    fn null_arguments(
+    /// What the positional `arguments` pass when every credential is
+    /// `NULL`.
+    fn passed(
         &self,
         arguments: &[FunctionArg],
         scope: &Scope<'_, '_, 'a, DB>,
-    ) -> Result<Vec<usize>, LookupError> {
-        let mut positions = Vec::new();
+    ) -> Result<Passed, LookupError> {
+        let mut passed = Passed::default();
         for (index, argument) in arguments.iter().enumerate() {
-            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument
-                && self.is_null(argument, scope)?
-            {
-                positions.push(index);
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument else {
+                continue;
+            };
+            if self.is_null(argument, scope)? {
+                passed.nulls.push(index);
+            } else if let Some(constant) = self.constant(argument, scope)? {
+                passed.constants.push((index, constant));
             }
         }
-        Ok(positions)
+        Ok(passed)
+    }
+
+    /// The constant `expression` is when every credential is `NULL`: a
+    /// literal other than `NULL`, a cast of one, or a parameter of the body
+    /// being read that the call passes one.
+    fn constant(
+        &self,
+        expression: &Expr,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Expr>, LookupError> {
+        Ok(match expression {
+            Expr::Value(literal)
+                if !matches!(literal.value, Value::Null | Value::Placeholder(_)) =>
+            {
+                Some(expression.clone())
+            }
+            Expr::Nested(inner) => self.constant(inner, scope)?,
+            Expr::Cast {
+                kind,
+                expr,
+                data_type,
+                format: None,
+            } => self.constant(expr, scope)?.map(|inner| Expr::Cast {
+                kind: kind.clone(),
+                expr: Box::new(inner),
+                data_type: data_type.clone(),
+                format: None,
+            }),
+            _ => self.bound_constant(expression, scope)?,
+        })
+    }
+
+    /// The constant the call passes the parameter `expression` reads of the
+    /// function whose body is read, cast to the type the parameter declares.
+    fn bound_constant(
+        &self,
+        expression: &Expr,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Expr>, LookupError> {
+        let reading = self.reading.borrow();
+        let Some(Reading {
+            function: Some(function),
+            passed,
+            ..
+        }) = reading.last()
+        else {
+            return Ok(None);
+        };
+        if passed.constants.is_empty() {
+            return Ok(None);
+        }
+        let Some(position) = self.parameter_position(function, expression, scope)? else {
+            return Ok(None);
+        };
+        Ok(passed
+            .constants
+            .iter()
+            .find(|(at, _)| *at == position)
+            .map(|(_, constant)| constant.clone()))
     }
 
     /// Whether `expression` reads an input parameter of the function whose
-    /// body is read that the call passes a `NULL` credential to, by its
-    /// position, its name or its name qualified by the function's, where no
-    /// column of the body's relations takes the name first.
+    /// body is read that the call passes a `NULL` credential to.
     fn reads_null_argument(
         &self,
         expression: &Expr,
@@ -545,16 +714,31 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         let reading = self.reading.borrow();
         let Some(Reading {
             function: Some(function),
-            null_arguments,
+            passed,
             ..
         }) = reading.last()
         else {
             return Ok(false);
         };
-        if null_arguments.is_empty() {
+        if passed.nulls.is_empty() {
             return Ok(false);
         }
-        let position = match expression {
+        Ok(self
+            .parameter_position(function, expression, scope)?
+            .is_some_and(|position| passed.nulls.contains(&position)))
+    }
+
+    /// The position among the input parameters of `function`, whose body is
+    /// read, of the one `expression` reads by its position, its name or its
+    /// name qualified by the function's, where no column of the body's
+    /// relations takes the name first.
+    fn parameter_position(
+        &self,
+        function: &'a DB::Function,
+        expression: &Expr,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<usize>, LookupError> {
+        Ok(match expression {
             Expr::Value(literal) => match &literal.value {
                 Value::Placeholder(placeholder) => placeholder
                     .strip_prefix('$')
@@ -573,8 +757,17 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 self.input_position(function, name)
             }
             _ => None,
-        };
-        Ok(position.is_some_and(|position| null_arguments.contains(&position)))
+        })
+    }
+
+    /// The type the input parameter of `function` at `position` declares.
+    fn input_type(&self, function: &'a DB::Function, position: usize) -> Option<DataType> {
+        function
+            .argument_modes()
+            .zip(function.argument_type_names(self.database))
+            .filter(|(mode, _)| !matches!(mode, ArgMode::Out))
+            .nth(position)
+            .and_then(|(_, name)| parse_type(&name))
     }
 
     /// The position among the input parameters of `function` of the one
@@ -600,14 +793,15 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         let FunctionArguments::List(list) = &call.args else {
             return Ok(false);
         };
-        let null_arguments = self.null_arguments(&list.args, scope)?;
+        let passed = self.passed(&list.args, scope)?;
         let mut reached_any = false;
         for function in self.reached(call)? {
             reached_any = true;
-            if !null_arguments
+            if !passed
+                .nulls
                 .iter()
                 .any(|&index| function.returns_null_on_null_argument(self.database, index))
-                && !self.body_is_null(function, &null_arguments)?
+                && !self.body_is_null(function, &passed)?
             {
                 return Ok(false);
             }
@@ -712,29 +906,29 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         else {
             return Ok(false);
         };
-        let null_arguments = self.null_arguments(&list.args, scope)?;
-        self.call_returns_no_row(call, &null_arguments)
+        let passed = self.passed(&list.args, scope)?;
+        self.call_returns_no_row(call, &passed)
     }
 
     /// Whether a call reaches a function and every function it may reach
-    /// returns no row when every credential is `NULL`, given the positions
-    /// of the arguments that are `NULL` then. A strict set-returning
-    /// function returns none for a `NULL` argument, and a set-returning
-    /// `LANGUAGE sql` one none when its body returns none with those
-    /// parameters `NULL`.
+    /// returns no row when every credential is `NULL`, given what the call
+    /// passes then. A strict set-returning function returns none for a
+    /// `NULL` argument, and a set-returning `LANGUAGE sql` one none when its
+    /// body returns none with those parameters.
     fn call_returns_no_row<'c>(
         &self,
         call: impl Into<WrittenCall<'c>>,
-        null_arguments: &[usize],
+        passed: &Passed,
     ) -> Result<bool, LookupError> {
         let mut reached = false;
         for function in self.reached(call)? {
             reached = true;
             let strict_on_null = function.returns_set()
-                && null_arguments
+                && passed
+                    .nulls
                     .iter()
                     .any(|&index| function.returns_null_on_null_argument(self.database, index));
-            if !strict_on_null && !self.body_returns_no_row(function, null_arguments)? {
+            if !strict_on_null && !self.body_returns_no_row(function, passed)? {
                 return Ok(false);
             }
         }
@@ -769,28 +963,28 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     }
 
     /// Whether a set-returning `LANGUAGE sql` function's body, one query,
-    /// returns no row when every credential is `NULL`, as are the input
-    /// parameters at `null_arguments`.
+    /// returns no row when every credential is `NULL`, with the input
+    /// parameters holding what `passed` tells.
     fn body_returns_no_row(
         &self,
         function: &'a DB::Function,
-        null_arguments: &[usize],
+        passed: &Passed,
     ) -> Result<bool, LookupError> {
         let Some(query) = sql_set_body(self.database, function)? else {
             return Ok(false);
         };
-        self.read_body(function, &query, null_arguments, |query, scope| {
+        self.read_body(function, &query, passed, false, |query, scope| {
             self.subquery_requires(query, scope)
         })
     }
 
     /// Whether a `LANGUAGE sql` function returning one value, whose body is
-    /// one query, returns `NULL` when every credential is `NULL`, as are the
-    /// input parameters at `null_arguments`.
+    /// one query, returns `NULL` when every credential is `NULL`, with the
+    /// input parameters holding what `passed` tells.
     fn body_is_null(
         &self,
         function: &'a DB::Function,
-        null_arguments: &[usize],
+        passed: &Passed,
     ) -> Result<bool, LookupError> {
         if function.returns_set() {
             return Ok(false);
@@ -798,36 +992,57 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         let Some(query) = sql_query_body(self.database, function)? else {
             return Ok(false);
         };
-        self.read_body(function, &query, null_arguments, |query, scope| {
+        self.read_body(function, &query, passed, false, |query, scope| {
             self.query_is_null(query, scope)
         })
     }
 
     /// What `judge` answers for `query`, the body of `function`, read under
-    /// the function's search path with the input parameters at
-    /// `null_arguments` `NULL`. A body already being read answers `false`,
-    /// so a recursive function is not read again.
-    fn read_body(
+    /// the function's search path with the input parameters holding what
+    /// `passed` tells, each constant cast to the type its parameter
+    /// declares. A body already being read answers `recursive`, so a
+    /// recursive function is not read again.
+    fn read_body<R>(
         &self,
         function: &'a DB::Function,
         query: &Query,
-        null_arguments: &[usize],
-        judge: impl FnOnce(&Query, &Scope<'_, '_, 'a, DB>) -> Result<bool, LookupError>,
-    ) -> Result<bool, LookupError> {
+        passed: &Passed,
+        recursive: R,
+        judge: impl FnOnce(&Query, &Scope<'_, '_, 'a, DB>) -> Result<R, LookupError>,
+    ) -> Result<R, LookupError> {
         let reading = self
             .reading
             .borrow()
             .iter()
             .any(|reading| reading.function.is_some_and(|read| ptr::eq(read, function)));
         if reading {
-            return Ok(false);
+            return Ok(recursive);
         }
         let types = ExpressionContext::new(query, self.database, IdentifierCase::Folded)?;
         let path = function.search_path(self.database)?;
+        let constants = passed
+            .constants
+            .iter()
+            .filter_map(|(position, constant)| {
+                let data_type = self.input_type(function, *position)?;
+                Some((
+                    *position,
+                    Expr::Cast {
+                        kind: CastKind::DoubleColon,
+                        expr: Box::new(constant.clone()),
+                        data_type,
+                        format: None,
+                    },
+                ))
+            })
+            .collect();
         self.reading.borrow_mut().push(Reading {
             function: Some(function),
             path,
-            null_arguments: null_arguments.to_vec(),
+            passed: Passed {
+                nulls: passed.nulls.clone(),
+                constants,
+            },
         });
         let answer = judge(
             query,
@@ -862,8 +1077,8 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     /// them, over the same tables named by their schemas, and assumed true,
     /// so that the checks meet the values the filters leave each column
     /// rather than every value of its type. A `SELECT` reading a relation
-    /// other than a stored table, or whose filters read no credential, is
-    /// not read.
+    /// other than a stored table, or whose filters read as written without
+    /// a credential, is not read.
     fn checks_refuse_filter(
         &self,
         select: &Select,
@@ -884,6 +1099,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     JoinOperator::Join(JoinConstraint::On(condition)) => {
                         JoinOperator::Join(JoinConstraint::On(self.without_credential(
                             condition,
+                            select,
                             scope,
                             &mut changed,
                         )?))
@@ -891,6 +1107,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                     JoinOperator::Inner(JoinConstraint::On(condition)) => {
                         JoinOperator::Inner(JoinConstraint::On(self.without_credential(
                             condition,
+                            select,
                             scope,
                             &mut changed,
                         )?))
@@ -906,7 +1123,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             from.push(TableWithJoins { relation, joins });
         }
         let selection = match &select.selection {
-            Some(selection) => self.without_credential(selection, scope, &mut changed)?,
+            Some(selection) => self.without_credential(selection, select, scope, &mut changed)?,
             None => Expr::Value(Value::Boolean(true).into()),
         };
         if !changed {
@@ -936,35 +1153,402 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         })
     }
 
-    /// `filter` as it reads when every credential is `NULL`. Each operand of
-    /// its `AND` and `OR` that cannot be true then is written `FALSE`, which
-    /// leaves whether the filter can be true unchanged since no `NOT` sits
-    /// above it, and each other part that is `NULL` then is written `NULL`.
-    /// Sets `changed` when it writes either.
+    /// `filter`, read in `select`, as it reads when every credential is
+    /// `NULL`. Each operand of its `AND` and `OR` that cannot be true then
+    /// is written `FALSE`, which leaves whether the filter can be true
+    /// unchanged since no `NOT` sits above it, and each other operand as
+    /// [`Rewrites`] reads it, a membership test also stating what
+    /// [`Self::membership_implies`] tells of the tested row. Sets `changed`
+    /// when it writes anything.
     fn without_credential(
         &self,
         filter: &Expr,
+        select: &Select,
         scope: &Scope<'_, '_, 'a, DB>,
         changed: &mut bool,
     ) -> Result<Expr, LookupError> {
         Ok(match filter {
-            Expr::Nested(inner) => {
-                Expr::Nested(Box::new(self.without_credential(inner, scope, changed)?))
-            }
+            Expr::Nested(inner) => Expr::Nested(Box::new(
+                self.without_credential(inner, select, scope, changed)?,
+            )),
             Expr::BinaryOp {
                 left,
                 op: op @ (BinaryOperator::And | BinaryOperator::Or),
                 right,
             } => Expr::BinaryOp {
-                left: Box::new(self.without_credential(left, scope, changed)?),
+                left: Box::new(self.without_credential(left, select, scope, changed)?),
                 op: op.clone(),
-                right: Box::new(self.without_credential(right, scope, changed)?),
+                right: Box::new(self.without_credential(right, select, scope, changed)?),
             },
             _ if self.requires_within(filter, scope)? => {
                 *changed = true;
                 Expr::Value(Value::Boolean(false).into())
             }
-            _ => self.nulled(filter, scope, changed)?,
+            _ => {
+                let written = self.rewritten(filter, scope, None)?;
+                *changed |= written.changed;
+                let implied = match filter {
+                    Expr::In {
+                        expr: tested,
+                        target: InTarget::Subquery(query),
+                        negated: false,
+                        ..
+                    } => self.membership_implies(tested, query, select, scope)?,
+                    _ => None,
+                };
+                match implied {
+                    Some(implied) => {
+                        *changed = true;
+                        Expr::BinaryOp {
+                            left: Box::new(written.expression),
+                            op: BinaryOperator::And,
+                            right: Box::new(implied),
+                        }
+                    }
+                    None => written.expression,
+                }
+            }
+        })
+    }
+
+    /// What a membership test `tested IN (query)` in the filter of `select`
+    /// tells of the tested row when every credential is `NULL`: that it
+    /// meets what one row the query may return then meets, as
+    /// [`Self::select_arm`] moves it onto the tested row. `None` when the
+    /// tested columns are not columns of one `FROM` item of `select`, or a
+    /// row the query may return comes from elsewhere than
+    /// [`Self::select_arm`] reads.
+    fn membership_implies(
+        &self,
+        tested: &Expr,
+        query: &Query,
+        select: &Select,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Expr>, LookupError> {
+        let fields = match tested {
+            Expr::Tuple(fields) => fields.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut item: Option<(&TableFactor, *const DB::Table, Ident)> = None;
+        let mut read = Vec::with_capacity(fields.len());
+        for field in fields {
+            let Some((ColumnDefinition::Base { table, column, .. }, binding)) =
+                scope.types.reference(field)?
+            else {
+                return Ok(None);
+            };
+            let (Some(entry), Some((name, quoted))) = (binding.entry(), binding.relation()) else {
+                return Ok(None);
+            };
+            match item {
+                Some((factor, ..)) if !ptr::eq(factor, entry.factor()) => return Ok(None),
+                Some(_) => {}
+                None => {
+                    let relation = if quoted {
+                        Ident::with_quote('"', name)
+                    } else {
+                        Ident::new(name)
+                    };
+                    item = Some((entry.factor(), ptr::from_ref(table), relation));
+                }
+            }
+            read.push(ptr::from_ref(column));
+        }
+        let Some((factor, table, relation)) = item else {
+            return Ok(None);
+        };
+        let in_select = select.from.iter().any(|from| {
+            ptr::eq(&raw const from.relation, factor)
+                || from
+                    .joins
+                    .iter()
+                    .any(|join| ptr::eq(&raw const join.relation, factor))
+        });
+        if !in_select {
+            return Ok(None);
+        }
+        let Some(table) = self
+            .database
+            .tables()
+            .find(|stored| ptr::eq(*stored, table))
+        else {
+            return Ok(None);
+        };
+        let stored: Vec<&'a DB::Column> = table.columns(self.database)?.collect();
+        let mut columns = Vec::with_capacity(read.len());
+        for column in read {
+            let Some(column) = stored
+                .iter()
+                .copied()
+                .find(|stored| ptr::eq(*stored, column))
+            else {
+                return Ok(None);
+            };
+            columns.push(column);
+        }
+        let member = Member {
+            table,
+            columns,
+            relation,
+            path: self
+                .reading
+                .borrow()
+                .last()
+                .and_then(|reading| reading.path.clone()),
+        };
+        let Some(arms) = self.member_arms(query, &member, scope)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            arms.into_iter()
+                .reduce(|left, right| Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinaryOperator::Or,
+                    right: Box::new(right),
+                })
+                .unwrap_or_else(|| Expr::Value(Value::Boolean(false).into())),
+        ))
+    }
+
+    /// What each row `query` may return when every credential is `NULL`
+    /// meets, moved onto the tested row of `member`, or `None` when a row
+    /// may come from elsewhere than [`Self::select_arm`] reads.
+    fn member_arms(
+        &self,
+        query: &Query,
+        member: &Member<'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        scope.within(query, |scope| self.set_arms(&query.body, member, scope))
+    }
+
+    /// [`Self::member_arms`] of a query body, which a `UNION` answers with
+    /// the conditions of both arms and an arm returning no row when every
+    /// credential is `NULL` with none.
+    fn set_arms(
+        &self,
+        body: &SetExpr,
+        member: &Member<'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        match body {
+            SetExpr::Query(query) => self.member_arms(query, member, scope),
+            SetExpr::SetOperation {
+                op: SetOperator::Union,
+                left,
+                right,
+                ..
+            } => {
+                let (Some(mut left), Some(right)) = (
+                    self.set_arms(left, member, scope)?,
+                    self.set_arms(right, member, scope)?,
+                ) else {
+                    return Ok(None);
+                };
+                left.extend(right);
+                Ok(Some(left))
+            }
+            _ if self.set_requires(body, None, scope)? => Ok(Some(Vec::new())),
+            SetExpr::Select(select) => self.select_arm(select, member, scope),
+            _ => Ok(None),
+        }
+    }
+
+    /// What a row a `SELECT` returns meets when every credential is `NULL`,
+    /// moved onto the tested row of `member`.
+    ///
+    /// A `SELECT` of columns of one stored table, as many as `member` tests,
+    /// returns rows of that table equal to the tested row in those columns.
+    /// Where those equalities, the foreign keys PostgreSQL checks at the end
+    /// of every statement and the keys telling rows apart force a column of
+    /// the tested row to hold the value of a column of the table, as
+    /// [`RowEqualities`] reads them, the `SELECT`'s `WHERE` moves onto the
+    /// tested row: each operand of its `AND` and `OR` that cannot be true
+    /// then is written `FALSE`, and each other operand reading only such
+    /// columns, constants and the parts [`Rewrites`] writes is written over
+    /// the tested row's columns, or `TRUE` otherwise. The table is read
+    /// under the search path in reach at the test. A `SELECT` of every
+    /// column of a set-returning `LANGUAGE sql` helper returns what each
+    /// body the call may reach returns.
+    fn select_arm(
+        &self,
+        select: &Select,
+        member: &Member<'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
+            return Ok(None);
+        };
+        if !joins.is_empty() {
+            return Ok(None);
+        }
+        let arguments = match relation {
+            TableFactor::Table {
+                name, args: None, ..
+            } => return self.table_arm(select, relation, name, member, scope),
+            TableFactor::Table {
+                args:
+                    Some(TableFunctionArgs {
+                        args: arguments, ..
+                    }),
+                ..
+            }
+            | TableFactor::Function {
+                args: arguments, ..
+            } => arguments,
+            _ => return Ok(None),
+        };
+        let (Some(call), [SelectItem::Wildcard(_)]) = (
+            WrittenCall::relation(relation),
+            select.projection.as_slice(),
+        ) else {
+            return Ok(None);
+        };
+        let passed = self.passed(arguments, scope)?;
+        let mut arms = Vec::new();
+        let mut reached = false;
+        for function in self.reached(call)? {
+            reached = true;
+            let Some(body) = sql_set_body(self.database, function)? else {
+                return Ok(None);
+            };
+            let Some(read) = self.read_body(function, &body, &passed, None, |query, scope| {
+                self.member_arms(query, member, scope)
+            })?
+            else {
+                return Ok(None);
+            };
+            arms.extend(read);
+        }
+        Ok(reached.then_some(arms))
+    }
+
+    /// [`Self::select_arm`] of a `SELECT` reading `name`, its one `FROM`
+    /// item `relation`.
+    fn table_arm(
+        &self,
+        select: &Select,
+        relation: &TableFactor,
+        name: &ObjectName,
+        member: &Member<'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        if scope.items.and_then(|items| items.read_by(name)).is_some() {
+            return Ok(None);
+        }
+        let (table, same_path) = {
+            let reading = self.reading.borrow();
+            let path = reading.last().and_then(|reading| reading.path.as_deref());
+            (
+                stored_table(self.database, name, path)?,
+                path == member.path.as_deref(),
+            )
+        };
+        let (Some(table), true) = (table, same_path) else {
+            return Ok(None);
+        };
+        let stored: Vec<&'a DB::Column> = table.columns(self.database)?.collect();
+        let mut returned = Vec::with_capacity(member.columns.len());
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(_) => returned.extend(stored.iter().copied()),
+                SelectItem::UnnamedExpr(expression)
+                | SelectItem::ExprWithAlias {
+                    expr: expression, ..
+                } => {
+                    let Some((ColumnDefinition::Base { column, .. }, binding)) =
+                        scope.types.reference(expression)?
+                    else {
+                        return Ok(None);
+                    };
+                    let own = stored
+                        .iter()
+                        .copied()
+                        .find(|stored| ptr::eq(*stored, column));
+                    match own {
+                        Some(own)
+                            if binding
+                                .entry()
+                                .is_some_and(|entry| ptr::eq(entry.factor(), relation)) =>
+                        {
+                            returned.push(own);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        if returned.len() != member.columns.len() {
+            return Ok(None);
+        }
+        let facts = TableFacts::new(self.database);
+        let mut rows = RowEqualities::new(&facts);
+        let tested = rows.add(member.table);
+        let read = rows.add(table);
+        for (outer, own) in member.columns.iter().zip(&returned) {
+            if !same_identity(self.database, *outer, *own)? {
+                return Ok(None);
+            }
+            rows.equate(
+                tested,
+                &outer.stored_column_name(),
+                read,
+                &own.stored_column_name(),
+            )?;
+        }
+        rows.close()?;
+        let pairs = rows
+            .shared_columns(read, tested)?
+            .into_iter()
+            .map(|(own, outer)| {
+                (
+                    own,
+                    Expr::CompoundIdentifier(vec![
+                        member.relation.clone(),
+                        Ident::with_quote('"', outer.stored_column_name()),
+                    ]),
+                )
+            })
+            .collect();
+        let columns = ColumnMap {
+            factor: relation,
+            pairs,
+        };
+        Ok(Some(vec![match &select.selection {
+            Some(filter) => self.implied(filter, &columns, scope)?,
+            None => Expr::Value(Value::Boolean(true).into()),
+        }]))
+    }
+
+    /// `filter`, the `WHERE` of a `SELECT` whose `FROM` item `columns` maps,
+    /// moved onto the tested row as [`Self::select_arm`] tells.
+    fn implied(
+        &self,
+        filter: &Expr,
+        columns: &ColumnMap<'_, 'a, DB>,
+        scope: &Scope<'_, '_, 'a, DB>,
+    ) -> Result<Expr, LookupError> {
+        Ok(match filter {
+            Expr::Nested(inner) => self.implied(inner, columns, scope)?,
+            Expr::BinaryOp {
+                left,
+                op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                right,
+            } => Expr::BinaryOp {
+                left: Box::new(self.implied(left, columns, scope)?),
+                op: op.clone(),
+                right: Box::new(self.implied(right, columns, scope)?),
+            },
+            _ if self.requires_within(filter, scope)? => Expr::Value(Value::Boolean(false).into()),
+            _ => {
+                let written = self.rewritten(filter, scope, Some(columns))?;
+                if written.opaque {
+                    Expr::Value(Value::Boolean(true).into())
+                } else {
+                    written.expression
+                }
+            }
         })
     }
 
@@ -1030,37 +1614,42 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
         }))
     }
 
-    /// `expression` with each part outside nested queries that is `NULL`
-    /// when every credential is `NULL` written as `NULL`, setting `nulled`
-    /// when there is one.
-    fn nulled(
+    /// `expression` as [`Rewrites`] reads it, moving the columns `columns`
+    /// maps onto the tested row when set.
+    fn rewritten(
         &self,
         expression: &Expr,
         scope: &Scope<'_, '_, 'a, DB>,
-        nulled: &mut bool,
-    ) -> Result<Expr, LookupError> {
-        let mut parts = NullParts {
+        columns: Option<&ColumnMap<'_, 'a, DB>>,
+    ) -> Result<Rewritten, LookupError> {
+        let mut rewrites = Rewrites {
             judge: self,
             scope,
+            columns,
             depth: 0,
             visited: 0,
             found: Vec::new(),
+            opaque: false,
         };
-        if let ControlFlow::Break(error) = walk(expression, &mut parts) {
+        if let ControlFlow::Break(error) = walk(expression, &mut rewrites) {
             return Err(error);
         }
         let mut written = expression.clone();
-        if !parts.found.is_empty() {
-            *nulled = true;
+        let changed = !rewrites.found.is_empty();
+        if changed {
             let _ = walk_mut(
                 &mut written,
-                &mut Nulling {
-                    nulls: &parts.found,
+                &mut Rewriting {
+                    found: rewrites.found,
                     visited: 0,
                 },
             );
         }
-        Ok(written)
+        Ok(Rewritten {
+            expression: written,
+            changed,
+            opaque: rewrites.opaque,
+        })
     }
 
     /// Whether the `WHERE` or the `ON` of an inner join requires a
@@ -1168,7 +1757,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                         self.reading.borrow_mut().push(Reading {
                             function: None,
                             path: None,
-                            null_arguments: Vec::new(),
+                            passed: Passed::default(),
                         });
                         let requires = self.defined_returns_no_row(
                             definition,
@@ -1193,10 +1782,9 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
             | TableFactor::Function {
                 args: arguments, ..
             } => {
-                let null_arguments = self.null_arguments(arguments, scope)?;
-                WrittenCall::relation(factor).map_or(Ok(false), |call| {
-                    self.call_returns_no_row(call, &null_arguments)
-                })
+                let passed = self.passed(arguments, scope)?;
+                WrittenCall::relation(factor)
+                    .map_or(Ok(false), |call| self.call_returns_no_row(call, &passed))
             }
             _ => Ok(false),
         }

@@ -35,6 +35,10 @@ use crate::{
 /// also returns no row when the validated checks of the stored tables it
 /// reads keep its filters from passing without a credential, and a call to
 /// a scalar `LANGUAGE sql` helper is `NULL` without one when its body is.
+/// A helper body reads the constants the call passes its parameters, and a
+/// row a filter's `IN (...)` admits meets what the subquery's own filter
+/// tells of the rows it returns, wherever the non-deferrable foreign keys
+/// and the keys of the two tables force the two rows to share a column.
 /// The rule is inactive until the deployment declares a credential.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
