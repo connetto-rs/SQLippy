@@ -2,15 +2,16 @@
 
 use sql_traits::{
     errors::LookupError,
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, TableLike},
 };
 
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
+        external_key_support::table_references,
         grant_support::tenant_columns,
-        key_support::{determined_by, indexed_keys},
+        key_support::{Reference, determined_by, indexed_keys},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
@@ -32,13 +33,16 @@ rule_definition!(
     /// at least three columns, and no narrower unique key exists. Columns held
     /// by exactly the same foreign keys form one participant, so a composite
     /// foreign key counts once, and a column no foreign key holds is a
-    /// participant of its own. Columns of the declared tenant key scope the
-    /// others and are no participant, and neither is a participant that one
-    /// foreign key holds exactly while two other foreign keys hold it along
-    /// with more columns, as a tenant column referencing its tenant does. A
-    /// column the other columns fix, through a foreign key whose columns
-    /// among them land on a unique key of the table it references, is a copy
-    /// of that row's value and no participant either.
+    /// participant of its own. A foreign key the deployment declares with
+    /// [`Deployment::with_external_foreign_key`](crate::deployment::Deployment::with_external_foreign_key)
+    /// counts as one of the table's foreign keys, so a replica whose schema
+    /// omits the key reads as its source does. Columns of the declared tenant
+    /// key scope the others and are no participant, and neither is a
+    /// participant that one foreign key holds exactly while two other foreign
+    /// keys hold it along with more columns, as a tenant column referencing
+    /// its tenant does. A column the other columns fix, through a foreign key
+    /// whose columns among them land on a unique key of the table it
+    /// references, is a copy of that row's value and no participant either.
     ///
     /// # Example
     ///
@@ -78,12 +82,12 @@ CREATE TABLE employee_dependents (employee_id bigint REFERENCES employees (id), 
     }
 );
 
-/// Columns of a table that exactly the same foreign keys hold.
+/// Columns of a table that exactly the same references hold.
 struct Participant<'db, DB: DatabaseLike> {
     /// The columns, in table order.
     columns: Vec<&'db DB::Column>,
-    /// Positions of the foreign keys holding them, empty for a column no
-    /// foreign key holds.
+    /// Positions of the references holding them, empty for a column no
+    /// reference holds.
     holders: Vec<usize>,
 }
 
@@ -131,12 +135,12 @@ fn enumerate(items: &[String]) -> String {
 }
 
 /// The columns of `columns` that neither belong to `tenant` nor take their
-/// value from the others, through a foreign key whose columns among them
-/// land on a unique key of the table it references. Of columns fixing each
-/// other, the first stays.
+/// value from the others, through a reference whose columns among them land
+/// on a unique key of the table it references. Of columns fixing each other,
+/// the first stays.
 fn uncopied<'db, DB: DatabaseLike>(
     database: &'db DB,
-    foreign_keys: &[&'db DB::ForeignKey],
+    references: &[Reference<'db, DB>],
     columns: Vec<&'db DB::Column>,
     tenant: &[&'db DB::Column],
 ) -> Result<Vec<&'db DB::Column>, LookupError> {
@@ -153,7 +157,7 @@ fn uncopied<'db, DB: DatabaseLike>(
             .copied()
             .filter(|other| *other != column)
             .collect();
-        if determined_by(database, foreign_keys, &others)?.contains(&column) {
+        if determined_by(database, references, &others)?.contains(&column) {
             kept.remove(position);
         } else {
             position += 1;
@@ -175,13 +179,14 @@ impl<DB: DatabaseLike> TableRule for MixedMultivaluedFacts<DB> {
         if columns.len() < 3 || !is_all_key(database, table, columns.len())? {
             return Ok(());
         }
-        let tenant = tenant_columns(database, reporter.deployment(), table)?.unwrap_or_default();
-        let all_foreign_keys: Vec<&DB::ForeignKey> = table.foreign_keys(database)?.collect();
-        let kept = uncopied(database, &all_foreign_keys, columns, &tenant)?;
+        let deployment = reporter.deployment();
+        let tenant = tenant_columns(database, deployment, table)?.unwrap_or_default();
+        let references = table_references(database, deployment, table)?;
+        let kept = uncopied(database, &references, columns, &tenant)?;
         let mut foreign_keys: Vec<Vec<&DB::Column>> = Vec::new();
-        for foreign_key in &all_foreign_keys {
-            let mut held: Vec<&DB::Column> = foreign_key
-                .host_columns(database)?
+        for reference in &references {
+            let mut held: Vec<&DB::Column> = reference
+                .host_columns()
                 .filter(|column| kept.contains(column))
                 .collect();
             held.sort_unstable();

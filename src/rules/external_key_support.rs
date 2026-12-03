@@ -8,7 +8,7 @@ use sql_traits::{
 use crate::{
     deployment::{Deployment, ExternalForeignKey},
     error::UnresolvedForeignKey,
-    rules::grant_support::schema_of,
+    rules::{grant_support::schema_of, key_support::Reference},
 };
 
 /// The table with these stored schema and table names.
@@ -91,22 +91,47 @@ pub(crate) fn unresolved_external_foreign_keys<'run, DB: DatabaseLike>(
     })
 }
 
-/// The host columns of every declared external foreign key of `table` that
+/// The reference of every declared external foreign key of `table` that
 /// resolves.
-pub(crate) fn external_host_columns<'db, DB: DatabaseLike>(
+pub(crate) fn external_references<'db, DB: DatabaseLike>(
     database: &'db DB,
-    deployment: &'db Deployment,
+    deployment: &Deployment,
     table: &'db DB::Table,
-) -> Result<Vec<Vec<&'db DB::Column>>, LookupError> {
+) -> Result<Vec<Reference<'db, DB>>, LookupError> {
     let schema = schema_of(database, table.stored_table_schema());
     let name = table.stored_table_name();
-    let mut keys = Vec::new();
+    let mut references = Vec::new();
     for key in deployment.external_foreign_keys() {
-        if key.host() == (schema.as_ref(), name.as_ref())
-            && let Ok(columns) = declared_columns(database, table, key.columns())?
+        if key.host() != (schema.as_ref(), name.as_ref()) {
+            continue;
+        }
+        let Some(target) = declared_table(database, key.referenced()) else {
+            continue;
+        };
+        if let Ok(hosts) = declared_columns(database, table, key.columns())?
+            && let Ok(parents) = declared_columns(database, target, key.referenced_columns())?
+            && hosts.len() == parents.len()
         {
-            keys.push(columns);
+            references.push(Reference {
+                pairs: hosts.into_iter().zip(parents).collect(),
+                referenced: target,
+            });
         }
     }
-    Ok(keys)
+    Ok(references)
+}
+
+/// The references of `table`, its foreign keys followed by the declared
+/// external foreign keys of it that resolve.
+pub(crate) fn table_references<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    deployment: &Deployment,
+    table: &'db DB::Table,
+) -> Result<Vec<Reference<'db, DB>>, LookupError> {
+    let mut references = table
+        .foreign_keys(database)?
+        .map(|foreign_key| Reference::of(database, foreign_key))
+        .collect::<Result<Vec<_>, _>>()?;
+    references.extend(external_references(database, deployment, table)?);
+    Ok(references)
 }

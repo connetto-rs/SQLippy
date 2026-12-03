@@ -10,7 +10,7 @@ use crate::{
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         closed_set_support::checked_values,
-        key_support::{determined_by, identifying_keys},
+        key_support::{Reference, determined_by, identifying_keys},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
@@ -85,6 +85,10 @@ impl<DB: DatabaseLike> TableRule for OneToManyEdgeTable<DB> {
     ) -> Result<(), Interruption> {
         let keys = identifying_keys(database, table)?;
         let foreign_keys: Vec<&DB::ForeignKey> = table.foreign_keys(database)?.collect();
+        let references = foreign_keys
+            .iter()
+            .map(|foreign_key| Reference::of(database, foreign_key))
+            .collect::<Result<Vec<_>, _>>()?;
         for &child in &foreign_keys {
             let child_columns: Vec<&DB::Column> = child.host_columns(database)?.collect();
             if child.is_self_referential(database)?
@@ -95,7 +99,7 @@ impl<DB: DatabaseLike> TableRule for OneToManyEdgeTable<DB> {
             {
                 continue;
             }
-            let determined = determined_by(database, &foreign_keys, &child_columns)?;
+            let determined = determined_by(database, &references, &child_columns)?;
             let mut parents = Vec::new();
             for &other in &foreign_keys {
                 if other
