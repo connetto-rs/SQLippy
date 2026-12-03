@@ -1,6 +1,7 @@
-//! Checks that keep the empty string out of a text column through a
-//! PostgreSQL regular expression, read by deciding whether the pattern
-//! matches the empty string.
+//! Checks that hold a text column through a PostgreSQL regular expression,
+//! read from the matches the pattern admits: whether one may be empty, and
+//! how many characters one holds at most when every match spans the whole
+//! string.
 
 use sqlparser::ast::{BinaryOperator, Expr};
 
@@ -46,20 +47,115 @@ impl Emptiness {
     }
 }
 
+/// The matches of a pattern, or of a part of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    /// Whether a match may be empty.
+    emptiness: Emptiness,
+    /// The most characters a match holds, `None` when the reading finds no
+    /// limit.
+    longest: Option<usize>,
+    /// Whether every match begins at the start of the string.
+    starts_anchored: bool,
+    /// Whether every match ends at the end of the string.
+    ends_anchored: bool,
+}
+
+impl Shape {
+    const EMPTY: Self = Self::constraint(Emptiness::Matches);
+    const CHARACTER: Self = Self {
+        longest: Some(1),
+        ..Self::constraint(Emptiness::Fails)
+    };
+    const START: Self = Self {
+        starts_anchored: true,
+        ..Self::EMPTY
+    };
+    const END: Self = Self {
+        ends_anchored: true,
+        ..Self::EMPTY
+    };
+    const BACK_REFERENCE: Self = Self {
+        longest: None,
+        ..Self::constraint(Emptiness::Undecided)
+    };
+
+    /// A constraint, which matches without consuming a character.
+    const fn constraint(emptiness: Emptiness) -> Self {
+        Self {
+            emptiness,
+            longest: Some(0),
+            starts_anchored: false,
+            ends_anchored: false,
+        }
+    }
+
+    /// The shape of `self` followed by `next`. A part held to the start of
+    /// the string leaves every part before it empty, so the sequence starts
+    /// there too, and likewise at the end.
+    fn then(self, next: Self) -> Self {
+        Self {
+            emptiness: self.emptiness.then(next.emptiness),
+            longest: self
+                .longest
+                .zip(next.longest)
+                .and_then(|(first, second)| first.checked_add(second)),
+            starts_anchored: self.starts_anchored || next.starts_anchored,
+            ends_anchored: self.ends_anchored || next.ends_anchored,
+        }
+    }
+
+    /// The shape of `self` or `other`.
+    fn or(self, other: Self) -> Self {
+        Self {
+            emptiness: self.emptiness.or(other.emptiness),
+            longest: self
+                .longest
+                .zip(other.longest)
+                .map(|(first, second)| first.max(second)),
+            starts_anchored: self.starts_anchored && other.starts_anchored,
+            ends_anchored: self.ends_anchored && other.ends_anchored,
+        }
+    }
+
+    /// The shape of `self` repeated at most `most` times, unlimited when
+    /// `None`, and possibly zero times when `optional`.
+    fn repeated(self, optional: bool, most: Option<usize>) -> Self {
+        Self {
+            emptiness: if optional {
+                Emptiness::Matches
+            } else {
+                self.emptiness
+            },
+            longest: match (self.longest, most) {
+                (Some(0), _) => Some(0),
+                (Some(longest), Some(most)) => longest.checked_mul(most),
+                _ => None,
+            },
+            starts_anchored: !optional && self.starts_anchored,
+            ends_anchored: !optional && self.ends_anchored,
+        }
+    }
+}
+
 /// How often a quantifier lets its atom repeat.
 enum Repetition {
     /// No quantifier follows the atom.
     Once,
-    /// The quantifier admits zero repetitions.
-    Optional,
-    /// The quantifier needs at least one repetition.
-    Required,
+    /// A quantifier follows the atom.
+    Quantified {
+        /// Whether the quantifier admits zero repetitions.
+        optional: bool,
+        /// The most repetitions it admits, `None` when unlimited.
+        most: Option<usize>,
+    },
 }
 
+const DUPMAX: usize = 255;
+
 /// A recursive-descent reading of a PostgreSQL advanced regular expression
-/// over the empty string, where only position zero exists. Each reading
-/// method answers `None` on syntax it does not follow, which leaves the whole
-/// pattern undecided.
+/// into the [`Shape`] of its matches. Each reading method answers `None` on
+/// syntax it does not follow, which leaves the whole pattern unread.
 struct Reader<'a> {
     rest: &'a str,
 }
@@ -96,45 +192,53 @@ impl Reader<'_> {
     }
 
     /// Branches separated by `|`, up to a `)` or the end.
-    fn alternation(&mut self) -> Option<Emptiness> {
-        let mut emptiness = self.branch()?;
+    fn alternation(&mut self) -> Option<Shape> {
+        let mut shape = self.branch()?;
         while self.eat("|") {
-            emptiness = emptiness.or(self.branch()?);
+            shape = shape.or(self.branch()?);
         }
-        Some(emptiness)
+        Some(shape)
     }
 
     /// Pieces in sequence, up to a `|`, a `)` or the end.
-    fn branch(&mut self) -> Option<Emptiness> {
-        let mut emptiness = Emptiness::Matches;
+    fn branch(&mut self) -> Option<Shape> {
+        let mut shape = Shape::EMPTY;
         while !self.rest.is_empty() && !self.rest.starts_with(['|', ')']) {
-            emptiness = emptiness.then(self.piece()?);
+            shape = shape.then(self.piece()?);
         }
-        Some(emptiness)
+        Some(shape)
     }
 
     /// An atom and the quantifier after it. PostgreSQL refuses a quantified
     /// constraint, so one reads as unknown syntax.
-    fn piece(&mut self) -> Option<Emptiness> {
-        let (emptiness, constraint) = self.atom()?;
+    fn piece(&mut self) -> Option<Shape> {
+        let (shape, constraint) = self.atom()?;
         match self.repetition()? {
-            Repetition::Once => Some(emptiness),
-            _ if constraint => None,
-            Repetition::Optional => Some(Emptiness::Matches),
-            Repetition::Required => Some(emptiness),
+            Repetition::Once => Some(shape),
+            Repetition::Quantified { .. } if constraint => None,
+            Repetition::Quantified { optional, most } => Some(shape.repeated(optional, most)),
         }
     }
 
     /// The quantifier after an atom, with its optional non-greedy `?`. A
     /// second quantifier straight after it is a syntax error.
     fn repetition(&mut self) -> Option<Repetition> {
-        let repetition = if self.eat("*") || self.eat("?") {
-            Repetition::Optional
+        let repetition = if self.eat("*") {
+            Repetition::Quantified {
+                optional: true,
+                most: None,
+            }
+        } else if self.eat("?") {
+            Repetition::Quantified {
+                optional: true,
+                most: Some(1),
+            }
         } else if self.eat("+") {
-            Repetition::Required
-        } else if self.rest.starts_with('{')
-            && self.rest[1..].starts_with(|character: char| character.is_ascii_digit())
-        {
+            Repetition::Quantified {
+                optional: false,
+                most: None,
+            }
+        } else if self.rest.starts_with('{') && self.rest[1..].starts_with(is_digit) {
             self.bound()?
         } else {
             return Some(Repetition::Once);
@@ -146,42 +250,59 @@ impl Reader<'_> {
         Some(repetition)
     }
 
-    /// A `{m}`, `{m,}` or `{m,n}` bound, its `{` still unread.
+    /// A `{m}`, `{m,}` or `{m,n}` bound, its `{` still unread. PostgreSQL
+    /// refuses an `n` below `m`.
     fn bound(&mut self) -> Option<Repetition> {
         self.eat("{");
-        let start = self.rest;
-        let digits = self.eat_while(|character| character.is_ascii_digit());
-        let optional = start[..digits].bytes().all(|digit| digit == b'0');
-        if self.eat(",") {
-            self.eat_while(|character| character.is_ascii_digit());
-        }
-        self.eat("}").then_some(if optional {
-            Repetition::Optional
+        let least = self.count()?;
+        let most = if !self.eat(",") {
+            Some(least)
+        } else if self.rest.starts_with(is_digit) {
+            Some(self.count()?)
         } else {
-            Repetition::Required
+            None
+        };
+        if most.is_some_and(|most| most < least) || !self.eat("}") {
+            return None;
+        }
+        Some(Repetition::Quantified {
+            optional: least == 0,
+            most,
         })
+    }
+
+    /// The repetition count the pattern continues with, which PostgreSQL
+    /// refuses above its `DUPMAX`.
+    fn count(&mut self) -> Option<usize> {
+        let start = self.rest;
+        let digits = self.eat_while(is_digit);
+        start[..digits]
+            .parse()
+            .ok()
+            .filter(|count| *count <= DUPMAX)
     }
 
     /// The next atom, with whether it is a constraint, which matches without
     /// consuming a character.
-    fn atom(&mut self) -> Option<(Emptiness, bool)> {
+    fn atom(&mut self) -> Option<(Shape, bool)> {
         match self.next()? {
-            '^' | '$' => Some((Emptiness::Matches, true)),
+            '^' => Some((Shape::START, true)),
+            '$' => Some((Shape::END, true)),
             '[' => {
                 self.bracket()?;
-                Some((Emptiness::Fails, false))
+                Some((Shape::CHARACTER, false))
             }
             '(' => self.group(),
             '\\' => self.escape(),
             '*' | '+' | '?' => None,
-            _ => Some((Emptiness::Fails, false)),
+            _ => Some((Shape::CHARACTER, false)),
         }
     }
 
     /// The rest of a group after its `(`. A lookaround is a constraint that
     /// holds at position zero exactly when its body matches the empty
     /// string. Embedded options read as unknown syntax.
-    fn group(&mut self) -> Option<(Emptiness, bool)> {
+    fn group(&mut self) -> Option<(Shape, bool)> {
         let (constraint, negative) = if self.eat("?:") {
             (false, false)
         } else if self.eat("?=") || self.eat("?<=") {
@@ -194,27 +315,37 @@ impl Reader<'_> {
             (false, false)
         };
         let body = self.alternation()?;
-        self.eat(")")
-            .then_some((if negative { body.negated() } else { body }, constraint))
+        self.eat(")").then_some(if constraint {
+            let emptiness = if negative {
+                body.emptiness.negated()
+            } else {
+                body.emptiness
+            };
+            (Shape::constraint(emptiness), true)
+        } else {
+            (body, false)
+        })
     }
 
     /// The rest of an escape after its `\`. Back references read as
     /// undecided, and `\B`, a backslash in PostgreSQL but a constraint in
     /// other engines spelling the match `~`, as unknown syntax.
-    fn escape(&mut self) -> Option<(Emptiness, bool)> {
+    fn escape(&mut self) -> Option<(Shape, bool)> {
         let hexadecimal = |character: char| character.is_ascii_hexdigit();
         match self.next()? {
-            'A' | 'Z' | 'Y' => Some((Emptiness::Matches, true)),
-            'm' | 'M' | 'y' => Some((Emptiness::Fails, true)),
-            '1'..='9' => Some((Emptiness::Undecided, false)),
+            'A' => Some((Shape::START, true)),
+            'Z' => Some((Shape::END, true)),
+            'Y' => Some((Shape::EMPTY, true)),
+            'm' | 'M' | 'y' => Some((Shape::constraint(Emptiness::Fails), true)),
+            '1'..='9' => Some((Shape::BACK_REFERENCE, false)),
             'a' | 'b' | 'd' | 'D' | 'e' | 'f' | 'n' | 'r' | 's' | 'S' | 't' | 'v' | 'w' | 'W' => {
-                Some((Emptiness::Fails, false))
+                Some((Shape::CHARACTER, false))
             }
-            'c' => self.next().map(|_| (Emptiness::Fails, false)),
-            'x' => (self.eat_while(hexadecimal) > 0).then_some((Emptiness::Fails, false)),
-            'u' => (self.eat_while(hexadecimal) == 4).then_some((Emptiness::Fails, false)),
-            'U' => (self.eat_while(hexadecimal) == 8).then_some((Emptiness::Fails, false)),
-            character if !character.is_alphanumeric() => Some((Emptiness::Fails, false)),
+            'c' => self.next().map(|_| (Shape::CHARACTER, false)),
+            'x' => (self.eat_while(hexadecimal) > 0).then_some((Shape::CHARACTER, false)),
+            'u' => (self.eat_while(hexadecimal) == 4).then_some((Shape::CHARACTER, false)),
+            'U' => (self.eat_while(hexadecimal) == 8).then_some((Shape::CHARACTER, false)),
+            character if !character.is_alphanumeric() => Some((Shape::CHARACTER, false)),
             _ => None,
         }
     }
@@ -246,61 +377,109 @@ impl Reader<'_> {
     }
 }
 
-/// Whether the PostgreSQL advanced regular expression `pattern` matches the
-/// empty string, read through a leading `***:` or `***=` director.
-fn emptiness(pattern: &str) -> Emptiness {
+/// Whether `character` is an ASCII digit.
+fn is_digit(character: char) -> bool {
+    character.is_ascii_digit()
+}
+
+/// The shape of the matches of the PostgreSQL advanced regular expression
+/// `pattern`, read through a leading `***:` or `***=` director, or `None`
+/// on syntax the reading does not follow.
+fn shape(pattern: &str) -> Option<Shape> {
     if let Some(literal) = pattern.strip_prefix("***=") {
-        return if literal.is_empty() {
-            Emptiness::Matches
-        } else {
-            Emptiness::Fails
-        };
+        return Some(
+            literal
+                .chars()
+                .fold(Shape::EMPTY, |shape, _| shape.then(Shape::CHARACTER)),
+        );
     }
     let mut reader = Reader {
         rest: pattern.strip_prefix("***:").unwrap_or(pattern),
     };
-    match reader.alternation() {
-        Some(emptiness) if reader.rest.is_empty() => emptiness,
-        _ => Emptiness::Undecided,
+    let shape = reader.alternation()?;
+    reader.rest.is_empty().then_some(shape)
+}
+
+/// Whether the PostgreSQL advanced regular expression `pattern` matches the
+/// empty string.
+fn emptiness(pattern: &str) -> Emptiness {
+    shape(pattern).map_or(Emptiness::Undecided, |shape| shape.emptiness)
+}
+
+/// The most characters a string the PostgreSQL advanced regular expression
+/// `pattern` matches holds, when every match spans the whole string and the
+/// reading finds a limit.
+fn longest_match(pattern: &str) -> Option<usize> {
+    shape(pattern)
+        .filter(|shape| shape.starts_anchored && shape.ends_anchored)?
+        .longest
+}
+
+/// Whether `expression` holds every value of the column whose stored name is
+/// `column` to NULL or to a test `passes` accepts, given its operator and
+/// literal pattern. It holds for `column IS NULL`, for such a test, for an
+/// `AND` with one operand where it holds, and for an `OR` whose operands all
+/// hold.
+fn restricts(
+    expression: &Expr,
+    column: &str,
+    passes: &impl Fn(&BinaryOperator, &str) -> bool,
+) -> bool {
+    match expression {
+        Expr::Nested(inner) => restricts(inner, column, passes),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => restricts(left, column, passes) || restricts(right, column, passes),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Or,
+            right,
+        } => restricts(left, column, passes) && restricts(right, column, passes),
+        Expr::IsNull { expr, .. } => names_cast_column(expr, column),
+        Expr::BinaryOp { left, op, right } if names_cast_column(left, column) => {
+            text_literal(right).is_some_and(|pattern| passes(op, pattern))
+        }
+        _ => false,
     }
 }
 
 /// Whether `expression` is false when the column whose stored name is
 /// `column` holds the empty string. It holds for a `~` or `~*` match against
 /// a literal pattern the empty string fails and a `!~` or `!~*` non-match
-/// against one it matches, for `column IS NULL`, for an `AND` with one
-/// operand where it holds, and for an `OR` whose operands all hold.
+/// against one it matches, read through `IS NULL`, `AND` and `OR` as
+/// [`restricts`] reads them.
 pub(crate) fn pattern_rejects_empty(expression: &Expr, column: &str) -> bool {
-    match expression {
-        Expr::Nested(inner) => pattern_rejects_empty(inner, column),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And,
-            right,
-        } => pattern_rejects_empty(left, column) || pattern_rejects_empty(right, column),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Or,
-            right,
-        } => pattern_rejects_empty(left, column) && pattern_rejects_empty(right, column),
-        Expr::IsNull { expr, .. } => names_cast_column(expr, column),
-        Expr::BinaryOp { left, op, right } if names_cast_column(left, column) => {
-            let rejecting = match op {
-                BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexIMatch => Emptiness::Fails,
-                BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch => {
-                    Emptiness::Matches
-                }
-                _ => return false,
-            };
-            text_literal(right).is_some_and(|pattern| emptiness(pattern) == rejecting)
-        }
-        _ => false,
-    }
+    restricts(expression, column, &|operator, pattern| {
+        let rejecting = match operator {
+            BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexIMatch => Emptiness::Fails,
+            BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch => {
+                Emptiness::Matches
+            }
+            _ => return false,
+        };
+        emptiness(pattern) == rejecting
+    })
+}
+
+/// Whether `expression` bounds the length of the column whose stored name is
+/// `column`. It holds for a `~` or `~*` match against a literal pattern
+/// whose every match spans the whole string and holds a limited number of
+/// characters, read through `IS NULL`, `AND` and `OR` as [`restricts`] reads
+/// them.
+pub(crate) fn pattern_bounds_length(expression: &Expr, column: &str) -> bool {
+    restricts(expression, column, &|operator, pattern| {
+        matches!(
+            operator,
+            BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexIMatch
+        ) && longest_match(pattern).is_some()
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Emptiness, emptiness};
+    use super::{Emptiness, emptiness, longest_match};
 
     #[test]
     fn emptiness_agrees_with_postgresql_18_or_stays_undecided() {
@@ -352,8 +531,39 @@ mod tests {
             (r"(a*)\1|b", Emptiness::Undecided),
             (r"(a*)(?!\1)", Emptiness::Undecided),
             (r"*a", Emptiness::Undecided),
+            (r"a{0,256}", Emptiness::Undecided),
+            (r"a{3,2}", Emptiness::Undecided),
         ] {
             assert_eq!(emptiness(pattern), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn longest_match_agrees_with_postgresql_18_or_stays_unread() {
+        for (pattern, expected) in [
+            (r"^[a-z][a-z0-9_]{0,62}$", Some(63)),
+            (r"^(ab|c){1,4}$", Some(8)),
+            (r"\A[[:alpha:]]{2}\Z", Some(2)),
+            (r"^(?:a|bc)?$", Some(2)),
+            (r"***:^\d{3}$", Some(3)),
+            (r"^a$|^bc$", Some(2)),
+            (r"(^ab$)|(^c$)", Some(2)),
+            (r"^a(?=b)b$", Some(2)),
+            (r"^(?:)*$", Some(0)),
+            (r"^\x41{255}$", Some(255)),
+            (r"^a{2,}$", None),
+            (r"^a+$", None),
+            (r"^[a-z]{1,8}", None),
+            (r"[a-z]{1,8}$", None),
+            (r"^(a$|ab)", None),
+            (r"(?:^a)?b$", None),
+            (r"***=^a$", None),
+            (r"(?n)^a$", None),
+            (r"^([a-z])\1$", None),
+            (r"^a?$|b", None),
+            (r"^a{0,256}$", None),
+        ] {
+            assert_eq!(longest_match(pattern), expected, "{pattern}");
         }
     }
 }
