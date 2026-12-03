@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt::{self, Display, Formatter},
     iter,
     ops::ControlFlow,
@@ -242,17 +242,15 @@ impl<'p, 'q> Place<'p, 'q> {
     }
 }
 
-/// The types of the expression nodes of an outermost query.
-type Typed<'q, DB> = (&'q Query, ExpressionContext<'q, 'q, DB>);
-
 /// Reads the rows relations yield against a database.
 pub(crate) struct Reader<'q, DB: DatabaseLike> {
     database: &'q DB,
-    /// How each outermost query read so far reads its `WITH` items.
-    uses: RefCell<Vec<(&'q Query, HashMap<*const Query, ItemUse>)>>,
+    /// How each outermost query read so far reads its `WITH` items, by the
+    /// query's address.
+    uses: RefCell<HashMap<*const Query, HashMap<*const Query, ItemUse>>>,
     /// The types of each outermost query whose `UNION ALL` arms were
-    /// compared so far.
-    types: RefCell<Vec<Typed<'q, DB>>>,
+    /// compared so far, by the query's address.
+    types: RefCell<HashMap<*const Query, ExpressionContext<'q, 'q, DB>>>,
 }
 
 /// A relation of a `FROM` list: the name a query reads it by, `None` for an
@@ -264,8 +262,8 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
     pub(crate) fn new(database: &'q DB) -> Self {
         Self {
             database,
-            uses: RefCell::new(Vec::new()),
-            types: RefCell::new(Vec::new()),
+            uses: RefCell::new(HashMap::new()),
+            types: RefCell::new(HashMap::new()),
         }
     }
 
@@ -383,21 +381,14 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
     /// the query reading it, which it does for a non-recursive item without
     /// a volatile call written `NOT MATERIALIZED` or read once.
     fn item_fence(&self, item: &Cte, root: &'q Query) -> Option<Fence> {
-        let used = {
-            let mut uses = self.uses.borrow_mut();
-            let position =
-                if let Some(position) = uses.iter().position(|(read, _)| ptr::eq(*read, root)) {
-                    position
-                } else {
-                    uses.push((root, item_uses(root)));
-                    uses.len() - 1
-                };
-            uses[position]
-                .1
-                .get(&ptr::from_ref(item.query.as_ref()))
-                .copied()
-                .unwrap_or_default()
-        };
+        let used = self
+            .uses
+            .borrow_mut()
+            .entry(ptr::from_ref(root))
+            .or_insert_with(|| item_uses(root))
+            .get(&ptr::from_ref(item.query.as_ref()))
+            .copied()
+            .unwrap_or_default();
         if used.recursive {
             Some(Fence::Recursive)
         } else if item.materialized == Some(CteAsMaterialized::Materialized) {
@@ -568,15 +559,14 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
         union_all_arms(left, &mut arms);
         union_all_arms(right, &mut arms);
         let mut types = self.types.borrow_mut();
-        let position =
-            if let Some(position) = types.iter().position(|(typed, _)| ptr::eq(*typed, root)) {
-                position
-            } else {
-                let context = ExpressionContext::new(root, self.database, IdentifierCase::Folded)?;
-                types.push((root, context));
-                types.len() - 1
-            };
-        let context = &types[position].1;
+        let context = match types.entry(ptr::from_ref(root)) {
+            Entry::Occupied(cached) => cached.into_mut(),
+            Entry::Vacant(missing) => missing.insert(ExpressionContext::new(
+                root,
+                self.database,
+                IdentifierCase::Folded,
+            )?),
+        };
         let width = arms.iter().map(Vec::len).max().unwrap_or_default();
         Ok((0..width).any(|column| {
             let mut known =
@@ -840,6 +830,15 @@ fn exposed(factor: &TableFactor) -> Option<&Ident> {
         } => Some(&alias.name),
         TableFactor::Table { name, .. } => name.0.last()?.as_ident(),
         _ => None,
+    }
+}
+
+/// The name a finding gives `factor`, read by `exposed`: the relation's name
+/// as written, or the alias of a derived table.
+pub(crate) fn written_name(factor: &TableFactor, exposed: &Ident) -> String {
+    match factor {
+        TableFactor::Table { name, .. } => name.to_string(),
+        _ => exposed.to_string(),
     }
 }
 

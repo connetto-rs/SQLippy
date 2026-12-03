@@ -6,7 +6,7 @@ use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, ViewLike},
 };
-use sqlparser::ast::{Statement, TableFactor, Visit};
+use sqlparser::ast::{Statement, Visit};
 
 use crate::{
     error::Interruption,
@@ -15,7 +15,7 @@ use crate::{
         cte_support::scoped_recursive_items,
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         index_support::{indexed, snapshot_indexed},
-        walked_relation_support::{Fence, Leaf, Place, Reader},
+        walked_relation_support::{Fence, Leaf, Place, Reader, written_name},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -113,10 +113,7 @@ fn unindexed<DB: DatabaseLike, V: Visit + ?Sized>(
             };
             verdict.get_or_insert(judged);
         }
-        let relation = match factor {
-            TableFactor::Table { name, .. } => name.to_string(),
-            _ => exposed.to_string(),
-        };
+        let relation = written_name(factor, exposed);
         let joined = match verdict {
             Some(Verdict::Fenced(fence)) => format!(
                 "to '{relation}', which PostgreSQL evaluates whole on every step because {fence}"
