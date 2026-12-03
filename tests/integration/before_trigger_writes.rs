@@ -35,6 +35,41 @@ fn diagnostics(sql: &str) -> Vec<String> {
         .collect()
 }
 
+const GUARD_TRIGGER: &str =
+    "CREATE CONSTRAINT TRIGGER grantees_subtype_required AFTER INSERT OR UPDATE ON grantees
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind IN ('user', 'team'))
+      EXECUTE FUNCTION check_grantee_subtype();";
+
+const GRANTEE_WRITE: &str =
+    "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO NOTHING;";
+
+const HANDLE: (&str, &str) = (
+    "CHECK (kind = 'user'),",
+    "CHECK (kind = 'user'),\n      handle TEXT,",
+);
+
+/// Messages of every finding for [`GUARDED_SUBTYPE`] without its deferred
+/// constraint trigger, edited by `edits`, with `appended` after it.
+fn unguarded(edits: &[(&str, &str)], appended: &str) -> Vec<String> {
+    let schema = edited(GUARDED_SUBTYPE, &[(GUARD_TRIGGER, "")]);
+    diagnostics(&format!("{}\n{appended}", edited(&schema, edits)))
+}
+
+/// Messages of every finding for [`GUARDED_SUBTYPE`] edited by `edits`,
+/// with `users` also keyed on a column outside its foreign key, so an
+/// insert skipped on that key leaves the `grantees` row unreferenced
+/// unless the deferred check refuses it.
+fn skippable(edits: &[(&str, &str)]) -> Vec<String> {
+    let schema = edited(
+        GUARDED_SUBTYPE,
+        &[(
+            HANDLE.0,
+            "CHECK (kind = 'user'),\n      handle TEXT UNIQUE,",
+        )],
+    );
+    diagnostics(&edited(&schema, edits))
+}
+
 #[test]
 fn writes_reaching_another_table_are_reported() {
     for write in [
@@ -172,7 +207,7 @@ fn a_parent_write_a_deferred_check_refuses_when_stray_is_not_reported() {
             "WHERE (principal.id, principal.kind) = (NEW.id, NEW.kind))",
         )],
     ] {
-        let found = diagnostics(&edited(GUARDED_SUBTYPE, edits));
+        let found = skippable(edits);
         assert_eq!(found, Vec::<String>::new(), "{edits:?}");
     }
 }
@@ -188,12 +223,7 @@ fn a_parent_write_no_check_refuses_when_stray_is_reported() {
     const APPENDED: &str = "EXECUTE FUNCTION check_grantee_subtype();";
     let append = |sql: &'static str| [(APPENDED, sql)];
     for edits in [
-        &[(
-            "CREATE CONSTRAINT TRIGGER grantees_subtype_required AFTER INSERT OR UPDATE ON grantees
-      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind IN ('user', 'team'))
-      EXECUTE FUNCTION check_grantee_subtype();",
-            "",
-        )][..],
+        &[(GUARD_TRIGGER, "")][..],
         &[("WHEN (NEW.kind IN ('user', 'team'))", "WHEN (NEW.kind = 'everyone')")],
         &[("DEFERRABLE INITIALLY DEFERRED", "DEFERRABLE INITIALLY IMMEDIATE")],
         &[(GUARD, "CREATE TRIGGER grantees_subtype_required AFTER INSERT OR UPDATE ON grantees")],
@@ -246,8 +276,128 @@ fn a_parent_write_no_check_refuses_when_stray_is_reported() {
              CREATE TRIGGER users_rekind BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION rekind_user();",
         ),
     ] {
-        let found = diagnostics(&edited(GUARDED_SUBTYPE, edits));
+        let found = skippable(edits);
         assert_eq!(found.len(), 1, "{edits:?}: {found:?}");
         assert!(found[0].contains("ON CONFLICT DO NOTHING"), "{edits:?}: {found:?}");
+    }
+}
+
+#[test]
+fn a_parent_write_a_skipped_insert_leaves_referenced_is_not_reported() {
+    for (edits, appended) in [
+        (&[][..], ""),
+        (
+            &[(
+                GRANTEE_WRITE,
+                "INSERT INTO grantees VALUES (NEW.id, NEW.kind) ON CONFLICT DO NOTHING;",
+            )][..],
+            "",
+        ),
+        (
+            &[(
+                GRANTEE_WRITE,
+                "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind);",
+            )],
+            "",
+        ),
+        (
+            &[(
+                GRANTEE_WRITE,
+                "INSERT INTO grantees (id, kind) SELECT NEW.id, NEW.kind FROM teams team WHERE team.id = NEW.id ON CONFLICT DO NOTHING;",
+            )],
+            "",
+        ),
+        (
+            &[(
+                GRANTEE_WRITE,
+                "INSERT INTO grantees (kind, id) SELECT NEW.kind AS kind, NEW.id AS id WHERE NEW.id IS NOT NULL;",
+            )],
+            "",
+        ),
+        (
+            &[(
+                "FOREIGN KEY (id, kind) REFERENCES grantees (id, kind)\n    );\n    CREATE TABLE teams",
+                "FOREIGN KEY (id, kind) REFERENCES grantees (id, kind) DEFERRABLE INITIALLY DEFERRED\n    );\n    CREATE TABLE teams",
+            )],
+            "",
+        ),
+        (&[HANDLE], "ALTER TABLE users ADD UNIQUE (handle, id);"),
+        (
+            &[HANDLE],
+            "CREATE UNIQUE INDEX users_handle ON users (id, handle) WHERE handle IS NOT NULL;",
+        ),
+        (
+            &[HANDLE],
+            "CREATE UNIQUE INDEX users_handle ON users (lower(handle), id);",
+        ),
+        (&[HANDLE], "CREATE INDEX users_handle ON users (handle);"),
+    ] {
+        assert_eq!(
+            unguarded(edits, appended),
+            Vec::<String>::new(),
+            "{edits:?} {appended}"
+        );
+    }
+}
+
+#[test]
+fn a_parent_write_of_a_subtype_keyed_like_connetto_teams_is_not_reported() {
+    let found = diagnostics(
+        "CREATE TABLE namespaces (id UUID PRIMARY KEY, reserved BOOLEAN NOT NULL DEFAULT false);
+         CREATE TYPE grantee_kind AS ENUM ('user', 'team');
+         CREATE TABLE grantees (
+           namespace_id UUID NOT NULL REFERENCES namespaces (id),
+           id UUID NOT NULL,
+           kind grantee_kind NOT NULL,
+           PRIMARY KEY (namespace_id, id),
+           UNIQUE (namespace_id, id, kind)
+         );
+         CREATE TABLE teams (
+           namespace_id UUID NOT NULL,
+           id UUID NOT NULL,
+           kind grantee_kind NOT NULL DEFAULT 'team' CHECK (kind = 'team'),
+           organization_namespace_id UUID NOT NULL,
+           organization_id UUID NOT NULL,
+           PRIMARY KEY (namespace_id, id),
+           UNIQUE (organization_namespace_id, organization_id, namespace_id, id),
+           FOREIGN KEY (namespace_id, id, kind) REFERENCES grantees (namespace_id, id, kind) NOT DEFERRABLE
+         );
+         CREATE FUNCTION insert_grantee() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN
+           INSERT INTO public.grantees (namespace_id, id, kind)
+             SELECT NEW.namespace_id, NEW.id, NEW.kind FROM public.namespaces namespace
+             WHERE namespace.id = NEW.namespace_id AND NOT namespace.reserved
+             ON CONFLICT DO NOTHING;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER teams_grantee BEFORE INSERT ON teams FOR EACH ROW EXECUTE FUNCTION insert_grantee();",
+    );
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn a_parent_write_a_skip_may_leave_unreferenced_is_reported() {
+    const KIND: &str = "kind grantee_kind NOT NULL DEFAULT 'user' CHECK (kind = 'user')";
+    const WRITING: &str = "CREATE FUNCTION claim_team(team UUID) RETURNS boolean LANGUAGE sql AS $$
+         INSERT INTO teams (id) VALUES (team) RETURNING true $$;";
+    for (edits, appended) in [
+        (&[HANDLE][..], "ALTER TABLE users ADD UNIQUE (handle);"),
+        (&[HANDLE], "CREATE UNIQUE INDEX users_handle ON users (handle) WHERE handle IS NOT NULL;"),
+        (&[HANDLE], "CREATE UNIQUE INDEX users_handle ON users (lower(handle), (id::text));"),
+        (&[], "ALTER TABLE users ADD EXCLUDE (id WITH =);"),
+        (&[], "CREATE TABLE admins () INHERITS (users);"),
+        (&[(KIND, "kind grantee_kind DEFAULT 'user' CHECK (kind = 'user')")], ""),
+        (&[(KIND, "kind grantee_kind NOT NULL DEFAULT 'user'")], ""),
+        (&[(GRANTEE_WRITE, "INSERT INTO grantees (id, kind) SELECT gen_random_uuid(), NEW.kind WHERE NEW.id IS NOT NULL ON CONFLICT DO NOTHING;")], ""),
+        (&[(GRANTEE_WRITE, "INSERT INTO grantees (id, kind) SELECT NEW.id, NEW.kind UNION SELECT gen_random_uuid(), NEW.kind WHERE NEW.id IS NOT NULL ON CONFLICT DO NOTHING;")], ""),
+        (&[(GRANTEE_WRITE, "INSERT INTO grantees SELECT * FROM grantees WHERE id = NEW.id ON CONFLICT DO NOTHING;")], ""),
+        (&[(GRANTEE_WRITE, "INSERT INTO grantees (id, kind) SELECT NEW.id, NEW.kind WHERE claim_team(NEW.id) ON CONFLICT DO NOTHING;")], WRITING),
+        (&[(GRANTEE_WRITE, "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO UPDATE SET kind = EXCLUDED.kind;")], ""),
+        (&[], "CREATE FUNCTION skip_user() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+             CREATE TRIGGER users_skip BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION skip_user();"),
+    ] {
+        let found = unguarded(edits, appended);
+        assert_eq!(found.len(), 1, "{edits:?} {appended}: {found:?}");
+        assert!(found[0].contains("ON CONFLICT DO NOTHING"), "{edits:?} {appended}: {found:?}");
     }
 }

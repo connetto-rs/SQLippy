@@ -29,25 +29,34 @@ rule_definition!(
     /// redirects the row instead, and is reported with its own message.
     ///
     /// A write inserting the row a foreign key of the table references, as
-    /// one `VALUES` row holding `NEW`'s value of each host column, possibly
-    /// `ON CONFLICT DO NOTHING`, is not reported when the referenced table
-    /// refuses that row at commit while no row of the table references it.
-    /// A subtype table whose key must reach its parent table before a `NOT
-    /// DEFERRABLE` foreign key is checked has no other place for that write.
-    /// The refusal is an enabled `DEFERRABLE INITIALLY DEFERRED` row-level
-    /// constraint trigger on the referenced table, firing on `INSERT`, whose
-    /// `WHEN` condition, if any, holds for every row the table can reference,
-    /// running a PL/pgSQL function that reaches every `RETURN` only past a
-    /// condition showing either of two facts, with neither table written
-    /// since.
+    /// one `VALUES` row or a `SELECT` projecting `NEW`'s value of each host
+    /// column, possibly `ON CONFLICT DO NOTHING`, whose source writes no
+    /// other table, is not reported when a skipped insert leaves no stray
+    /// referenced row. A subtype table whose key must reach its parent table
+    /// before a `NOT DEFERRABLE` foreign key is checked has no other place
+    /// for that write. Either of two shapes shows the stray row cannot
+    /// survive.
     ///
-    /// - A row of the table references the trigger's row. An `EXISTS` over
-    ///   the table alone shows it, equating host columns with `NEW`'s
-    ///   referenced columns that cover a unique key of the referenced table,
-    ///   while the other host columns are `NOT NULL`.
-    /// - The trigger's row is gone. A `NOT EXISTS` over the referenced table
-    ///   alone shows it, equating `NOT NULL` columns with `NEW`'s, read by a
-    ///   function that sees every row past row-level security.
+    /// - Every insert `ON CONFLICT` skips conflicts with a row holding `NEW`'s
+    ///   host columns, which references the written row. No host column
+    ///   holds `NULL`, every unique key of the table, partial or over
+    ///   expressions, has each host column no validated check pins to one
+    ///   value as a plain key column, and the table has no exclusion
+    ///   constraint and no inheriting table.
+    /// - The referenced table refuses that row at commit while no row of the
+    ///   table references it. The refusal is an enabled `DEFERRABLE
+    ///   INITIALLY DEFERRED` row-level constraint trigger on the referenced
+    ///   table, firing on `INSERT`, whose `WHEN` condition, if any, holds for
+    ///   every row the table can reference, running a PL/pgSQL function that
+    ///   reaches every `RETURN` only past a condition showing either of two
+    ///   facts, with neither table written since. A row of the table
+    ///   references the trigger's row, as an `EXISTS` over the table alone
+    ///   shows by equating host columns with `NEW`'s referenced columns that
+    ///   cover a unique key of the referenced table, while the other host
+    ///   columns are `NOT NULL`. Or the trigger's row is gone, as a `NOT
+    ///   EXISTS` over the referenced table alone shows by equating `NOT
+    ///   NULL` columns with `NEW`'s, read by a function that sees every row
+    ///   past row-level security.
     ///
     /// A `CASE` over a column of `NEW`, and the `WHEN` condition, are read
     /// through the one value a validated check of the table pins the host
@@ -110,9 +119,9 @@ impl FlowState for Wrote {
 /// How the paths that wrote another table leave the function.
 struct Returns<'r, 'db, DB: DatabaseLike> {
     reach: &'r mut Reach<'db, DB, WritesElsewhere<'db, DB>>,
-    /// The referenced rows whose insert a deferred check refuses while
-    /// unreferenced at commit.
-    guarded: &'r [Parent<'db, DB>],
+    /// The referenced tables a write of the row a skipped insert's key
+    /// names leaves no stray row in.
+    parents: &'r [Parent<'db, DB>],
     /// A path that wrote returns a row, so the insert goes on.
     row: bool,
     /// A path that wrote returns `NULL`, so the insert is skipped.
@@ -127,14 +136,15 @@ impl<DB: DatabaseLike> FlowVisitor for Returns<'_, '_, DB> {
     }
 
     fn statement(&mut self, statement: &Statement, state: &mut Wrote) {
-        if self
-            .guarded
+        let written = match self
+            .parents
             .iter()
-            .any(|parent| parent.inserts(statement, true))
+            .find_map(|parent| parent.writes(statement))
         {
-            return;
-        }
-        state.0 |= !self.reach.occurrences(statement).is_empty();
+            Some(source) => self.reach.occurrences(source),
+            None => self.reach.occurrences(statement),
+        };
+        state.0 |= !written.is_empty();
     }
 
     fn step(&mut self, node: &Node, state: &mut Wrote) {
@@ -174,17 +184,19 @@ impl<DB: DatabaseLike> SchemaRule for BeforeTriggerWritesOtherTable<DB> {
             else {
                 continue;
             };
-            let mut guarded = Vec::new();
+            let mut parents = Vec::new();
             for foreign_key in table.foreign_keys(database)? {
                 let parent = Parent::new(database, table, foreign_key)?;
-                if parent.guarded(false)? && parent.settled()? {
-                    guarded.push(parent);
+                if parent.settled()?
+                    && (parent.skip_leaves_reference()? || parent.guarded(false)?)
+                {
+                    parents.push(parent);
                 }
             }
             let mut reach = Reach::new(database, WritesElsewhere::new(database, table));
             let mut returns = Returns {
                 reach: &mut reach,
-                guarded: &guarded,
+                parents: &parents,
                 row: false,
                 null: false,
             };
