@@ -15,7 +15,7 @@ use sql_traits::{
     utils::scalar_family::ScalarFamily,
 };
 use sqlparser::ast::{
-    BinaryOperator, Delete, Expr, FromTable, GroupByExpr, Ident, InTarget, ObjectNamePart,
+    BinaryOperator, Delete, Expr, FromTable, GroupByExpr, Ident, InTarget, Insert, ObjectNamePart,
     OnConflict, OnConflictAction, OnInsert, Query, Select, SelectItem, SetExpr, Statement,
     TableFactor, TableInheritance, TableObject, TriggerEvent, TriggerPeriod, UnaryOperator, Visit,
 };
@@ -141,7 +141,13 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// failing when a row already holds the key or, when `skips`, doing
     /// nothing then.
     fn keyed_source<'s>(&self, statement: &'s Statement, skips: bool) -> Option<&'s Query> {
-        let Statement::Insert(insert) = statement else {
+        let Statement::Insert(
+            insert @ Insert {
+                table: TableObject::TableName(name),
+                ..
+            },
+        ) = statement
+        else {
             return None;
         };
         let conflict = match &insert.on {
@@ -152,32 +158,23 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             })) => skips,
             Some(_) => false,
         };
-        let TableObject::TableName(name) = &insert.table else {
-            return None;
-        };
         let source = insert.source.as_deref()?;
-        let shaped = match source.body.as_ref() {
-            SetExpr::Values(values) => values.rows.len() == 1,
-            SetExpr::Select(select) => select.projection.iter().all(|item| {
-                matches!(
-                    item,
-                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
-                )
-            }),
-            _ => false,
+        let row: Vec<&Expr> = match source.body.as_ref() {
+            SetExpr::Values(values) if values.rows.len() == 1 => {
+                values.rows.iter().flat_map(|row| row.iter()).collect()
+            }
+            SetExpr::Select(select) => select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(value)
+                    | SelectItem::ExprWithAlias { expr: value, .. } => Some(value),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+            _ => return None,
         };
-        let value = |at: usize| match source.body.as_ref() {
-            SetExpr::Values(values) => values.rows.first()?.get(at),
-            SetExpr::Select(select) => match select.projection.get(at)? {
-                SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => {
-                    Some(value)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        let keyed = shaped
-            && conflict
+        let keyed = conflict
             && insert.or.is_none()
             && !insert.ignore
             && source.with.is_none()
@@ -199,7 +196,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                             .is_some_and(|ident| names_column(referenced, ident))
                     })
                 };
-                at.and_then(value)
+                at.and_then(|at| row.get(at))
                     .is_some_and(|value| self.field(value, true) == Some(host))
             });
         keyed.then_some(source)
