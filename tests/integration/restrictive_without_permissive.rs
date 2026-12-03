@@ -205,3 +205,14 @@ fn a_member_of_the_capped_role_may_run_the_command_itself() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn a_cap_on_the_creating_role_is_reported() {
+    assert_eq!(
+        findings(
+            "REVOKE ALL ON docs FROM PUBLIC, anon, authenticated;
+             CREATE POLICY cap ON docs AS RESTRICTIVE FOR UPDATE TO CURRENT_USER USING (false);"
+        ),
+        ["docs.cap"]
+    );
+}
