@@ -2,13 +2,22 @@
 
 use std::collections::HashMap;
 
-use sql_traits::traits::{DatabaseLike, ForeignKeyLike, TableLike};
+use sql_traits::{
+    errors::LookupError,
+    traits::{ColumnLike, DatabaseLike, DialectLike, ForeignKeyLike, TableLike},
+    utils::columns_in_expression,
+};
 use sqlparser::ast::ReferentialAction;
 
 use crate::{
+    deployment::Declaration,
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::{
+        index_support::index_target,
+        policy_support::{acting, client_roles},
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 
@@ -30,17 +39,27 @@ rule_definition!(
     /// fails or succeeds with that order. Archive state copied through
     /// superkeys along two paths from one table is the common shape.
     ///
-    /// Every table counts as the one a statement updates or deletes from.
-    /// An update changes every column of it. An action on update runs only
-    /// on keys whose referenced columns a round changed. `CASCADE` then
-    /// changes the host columns paired with those, while `SET NULL` and
-    /// `SET DEFAULT` change every host column of the key. The rule follows
-    /// the rounds until they end or repeat. A deferrable key, whose
-    /// check a transaction may move to commit, is not reported, and neither
-    /// is a key of a table whose rows the actions only ever delete, since a
-    /// deleted row is never checked. The rule does not run on SQLite, which
-    /// checks immediate keys once the statement and its actions have
-    /// finished.
+    /// Without a deployment declaring client roles, every table counts as
+    /// the one a statement updates or deletes from, and an update changes
+    /// every column of it. Once the deployment declares a client role, the
+    /// statements are the ones a declared app or anonymous role, or
+    /// `PUBLIC`, may run. An update changes the columns on which the role
+    /// holds `UPDATE`, granted to it or to a role it inherits, and the
+    /// stored generated columns computed from them, and a delete needs
+    /// `DELETE` on the table. Each role's statement is followed on its own,
+    /// since one statement runs as one role. A `SECURITY DEFINER` function,
+    /// a trigger or a view that writes a table on a client's behalf is not
+    /// followed.
+    ///
+    /// An action on update runs only on keys whose referenced columns a
+    /// round changed. `CASCADE` then changes the host columns paired with
+    /// those, while `SET NULL` and `SET DEFAULT` change every host column of
+    /// the key. The rule follows the rounds until they end or repeat. A
+    /// deferrable key, whose check a transaction may move to commit, is not
+    /// reported, and neither is a key of a table whose rows the actions only
+    /// ever delete, since a deleted row is never checked. The rule does not
+    /// run on SQLite, which checks immediate keys once the statement and its
+    /// actions have finished.
     ///
     /// # Example
     ///
@@ -73,10 +92,14 @@ rule_definition!(
         "https://www.postgresql.org/docs/current/sql-createtable.html#SQL-CREATETABLE-PARMS-REFERENCES"
     ),
     RuleExample {
-        bad: "CREATE TABLE resources (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, UNIQUE (id, archived));\n\
+        bad: "CREATE ROLE authenticated;\n\
+CREATE TABLE resources (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, UNIQUE (id, archived));\n\
+GRANT UPDATE (archived) ON resources TO authenticated;\n\
 CREATE TABLE templates (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, UNIQUE (id, archived), FOREIGN KEY (id, archived) REFERENCES resources (id, archived) ON UPDATE CASCADE);\n\
 CREATE TABLE runs (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, FOREIGN KEY (id, archived) REFERENCES resources (id, archived) ON UPDATE CASCADE, template_id integer NOT NULL, template_archived boolean NOT NULL DEFAULT false, FOREIGN KEY (template_id, template_archived) REFERENCES templates (id, archived) ON UPDATE CASCADE);",
-        good: "CREATE TABLE resources (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, UNIQUE (id, archived));\n\
+        good: "CREATE ROLE authenticated;\n\
+CREATE TABLE resources (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, UNIQUE (id, archived));\n\
+GRANT UPDATE (archived) ON resources TO authenticated;\n\
 CREATE TABLE templates (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, UNIQUE (id, archived), FOREIGN KEY (id, archived) REFERENCES resources (id, archived) ON UPDATE CASCADE);\n\
 CREATE TABLE runs (id integer PRIMARY KEY, archived boolean NOT NULL DEFAULT false, FOREIGN KEY (id, archived) REFERENCES resources (id, archived) ON UPDATE CASCADE, template_id integer NOT NULL, template_archived boolean NOT NULL DEFAULT false, FOREIGN KEY (template_id, template_archived) REFERENCES templates (id, archived) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED);",
     },
@@ -202,6 +225,158 @@ fn rounds<DB: DatabaseLike>(
     }
 }
 
+/// Each generated column of `table` by its position in `columns`, with the
+/// positions of the columns its expression reads, from which PostgreSQL
+/// recomputes it when an update changes one of them. A generation
+/// expression reads no other generated column in PostgreSQL.
+fn generated_inputs<DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    columns: &[&DB::Column],
+) -> Vec<(usize, Vec<usize>)> {
+    let target = index_target::<DB>(table);
+    columns
+        .iter()
+        .enumerate()
+        .filter_map(|(position, column)| {
+            let read = columns_in_expression(
+                column.generation_expression()?,
+                database.catalog_name(),
+                &target,
+                columns,
+                database.identifier_case(),
+                database.dialect().sqlparser_dialect(),
+            )
+            .unwrap_or_default();
+            Some((
+                position,
+                read.into_iter()
+                    .filter_map(|read| columns.iter().position(|&column| column == read))
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// A statement whose referential actions the rule follows.
+struct Statement<'roles> {
+    /// Position of the table it writes.
+    root: usize,
+    /// Whether it deletes rows of the table rather than updating them.
+    deletes: bool,
+    /// The declared client roles that may run it, quoted for messages, or
+    /// none when the deployment declares no client role.
+    roles: Vec<&'roles str>,
+    /// Its rounds, as [`rounds`] follows them.
+    rounds: Vec<Vec<Writes>>,
+}
+
+impl Statement<'_> {
+    /// The statement as a finding names it, on the table named `root`, by
+    /// the client `roles` that may run a statement of its kind reaching the
+    /// key, or by no role when the deployment declares none.
+    fn described(&self, root: &str, roles: &[&str]) -> String {
+        let by = if roles.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", roles.join(" or "))
+        };
+        if self.deletes {
+            format!("A delete from '{root}'{by}")
+        } else {
+            format!("An update of '{root}'{by}")
+        }
+    }
+}
+
+/// The declared client roles, each quoted for messages with the role it
+/// names, or `None` for `PUBLIC`.
+type Clients<'db, DB> = [(String, Option<&'db <DB as DatabaseLike>::Role>)];
+
+/// The statements the rule follows on each table a key references, `into`
+/// listing those keys, with the rounds of actions each sets off.
+fn statements<'roles, DB: DatabaseLike>(
+    database: &DB,
+    tables: &[&DB::Table],
+    columns: &[Vec<&DB::Column>],
+    keys: &[Edge<'_, DB>],
+    into: &[Vec<usize>],
+    clients: Option<&'roles Clients<'roles, DB>>,
+) -> Result<Vec<Statement<'roles>>, LookupError> {
+    let mut statements = Vec::new();
+    for (root, referencing) in into.iter().enumerate() {
+        if referencing.is_empty() {
+            continue;
+        }
+        for (writes, roles) in root_writes(database, tables[root], &columns[root], clients)? {
+            let deletes = writes.deleted;
+            let mut first = vec![Writes::default(); tables.len()];
+            first[root] = writes;
+            statements.push(Statement {
+                root,
+                deletes,
+                roles,
+                rounds: rounds(keys, into, first),
+            });
+        }
+    }
+    Ok(statements)
+}
+
+/// What each statement on `table`, whose columns are `columns`, writes there,
+/// with the declared `clients` that may run it, quoted for messages. Without
+/// declared clients, the statements are an update of every column and a
+/// delete, naming no role.
+fn root_writes<'roles, DB: DatabaseLike>(
+    database: &DB,
+    table: &DB::Table,
+    columns: &[&DB::Column],
+    clients: Option<&'roles Clients<'roles, DB>>,
+) -> Result<Vec<(Writes, Vec<&'roles str>)>, LookupError> {
+    let deleting = Writes {
+        deleted: true,
+        updated: Vec::new(),
+    };
+    let Some(clients) = clients else {
+        let updating = Writes {
+            deleted: false,
+            updated: (0..columns.len()).collect(),
+        };
+        return Ok(vec![(updating, Vec::new()), (deleting, Vec::new())]);
+    };
+    let generated = generated_inputs(database, table, columns);
+    let mut writes: Vec<(Writes, Vec<&str>)> = Vec::new();
+    let mut deleters = Vec::new();
+    for (name, role) in clients {
+        let held = table.privileges(acting(*role), database)?;
+        if held.delete {
+            deleters.push(name.as_str());
+        }
+        let mut updating = Writes::default();
+        for (position, &column) in columns.iter().enumerate() {
+            if held.update.on_column(column) {
+                updating.update(position);
+            }
+        }
+        if updating.updated.is_empty() {
+            continue;
+        }
+        for (position, inputs) in &generated {
+            if inputs.iter().any(|&input| updating.updates(input)) {
+                updating.update(*position);
+            }
+        }
+        match writes.iter_mut().find(|(writes, _)| *writes == updating) {
+            Some((_, roles)) => roles.push(name.as_str()),
+            None => writes.push((updating, vec![name.as_str()])),
+        }
+    }
+    if !deleters.is_empty() {
+        writes.push((deleting, deleters));
+    }
+    Ok(writes)
+}
+
 /// Where the rounds of a statement reach a key between two actions.
 struct Meeting {
     /// Whether the referenced rows are written in the round that rewrites
@@ -241,6 +416,10 @@ impl<DB: DatabaseLike> SchemaRule for ImmediateKeyBetweenCascades<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let deployment = reporter.deployment();
+        let clients = deployment
+            .declares(Declaration::ClientRoles)
+            .then(|| client_roles(database, deployment));
         let tables: Vec<&DB::Table> = database.tables().collect();
         let positions: HashMap<&DB::Table, usize> = tables
             .iter()
@@ -284,40 +463,35 @@ impl<DB: DatabaseLike> SchemaRule for ImmediateKeyBetweenCascades<DB> {
                 });
             }
         }
-        let mut statements = Vec::new();
-        for (root, referencing) in into.iter().enumerate() {
-            if referencing.is_empty() {
-                continue;
-            }
-            for deletes in [false, true] {
-                let mut first = vec![Writes::default(); tables.len()];
-                if deletes {
-                    first[root].deleted = true;
-                } else {
-                    first[root].updated = (0..columns[root].len()).collect();
-                }
-                statements.push((root, deletes, rounds(&keys, &into, first)));
-            }
-        }
+        let statements = statements(
+            database,
+            &tables,
+            &columns,
+            &keys,
+            &into,
+            clients.as_deref(),
+        )?;
         for key in &keys {
             if key.foreign_key.deferral(database).is_deferrable() {
                 continue;
             }
-            let Some((root, deletes, meeting)) =
-                statements.iter().find_map(|(root, deletes, rounds)| {
-                    between(key, rounds).map(|meeting| (*root, *deletes, meeting))
-                })
-            else {
+            let Some((statement, meeting)) = statements.iter().find_map(|statement| {
+                between(key, &statement.rounds).map(|meeting| (statement, meeting))
+            }) else {
                 continue;
             };
-            let root = tables[root].table_name();
+            let roles: Vec<&str> = statements
+                .iter()
+                .filter(|other| {
+                    other.root == statement.root
+                        && other.deletes == statement.deletes
+                        && between(key, &other.rounds).is_some()
+                })
+                .flat_map(|other| other.roles.iter().copied())
+                .collect();
             let host = tables[key.host].table_name();
             let referenced = tables[key.referenced].table_name();
-            let statement = if deletes {
-                format!("A delete from '{root}'")
-            } else {
-                format!("An update of '{root}'")
-            };
+            let statement = statement.described(tables[statement.root].table_name(), &roles);
             let when = if meeting.same_round {
                 "in the same round as"
             } else {
