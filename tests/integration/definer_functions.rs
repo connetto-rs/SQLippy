@@ -2,6 +2,7 @@
 //! API. The search path shapes were measured on PostgreSQL 17 and 18 with a
 //! caller holding a temporary `docs` table over a three-row `public.docs`.
 
+use crate::common::edited;
 use sql_traits::errors::LookupError;
 use sql_traits::structs::{Deployment as Requests, SessionSetting, SettingValue};
 use sqlippy::prelude::*;
@@ -10890,4 +10891,119 @@ fn a_definer_setting_a_parameter_in_its_query_is_reported() {
         ),
         ["admin_resources()"]
     );
+}
+
+const KINDED_BLOCKS: &str = "
+    CREATE ROLE authenticated NOLOGIN;
+    CREATE ROLE bot_installation NOLOGIN;
+    CREATE ROLE delegated NOLOGIN;
+    CREATE SCHEMA authz;
+    CREATE SCHEMA authz_private;
+    ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    CREATE FUNCTION authz.caller_kind() RETURNS TEXT
+      LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+        SELECT current_setting('role') $$;
+    CREATE FUNCTION authz.caller_id() RETURNS UUID
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT NULLIF(current_setting('app.user_id', true), '')::uuid $$;
+    CREATE FUNCTION authz.is_platform_operator() RETURNS BOOLEAN
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT current_setting('app.operator', true) = 'yes' $$;
+    CREATE FUNCTION authz_private.user_id(caller_kind TEXT) RETURNS UUID
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT CASE WHEN caller_kind IN ('authenticated', 'delegated')
+          THEN authz.caller_id() END $$;
+    CREATE FUNCTION authz.user_id() RETURNS UUID
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT authz_private.user_id(authz.caller_kind()) $$;
+    GRANT USAGE ON SCHEMA authz TO authenticated, bot_installation, delegated;
+    GRANT EXECUTE ON FUNCTION authz.caller_kind(), authz.caller_id(), authz.user_id(),
+      authz.is_platform_operator() TO authenticated, bot_installation, delegated;
+    CREATE TABLE platform_user_blocks (id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);
+    ALTER TABLE platform_user_blocks ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE platform_user_blocks FORCE ROW LEVEL SECURITY;
+    GRANT SELECT ON platform_user_blocks TO authenticated, delegated;
+    CREATE POLICY own_select_authenticated ON platform_user_blocks FOR SELECT TO authenticated
+      USING (id = (SELECT authz.caller_id()) OR (SELECT authz.is_platform_operator()));
+    CREATE POLICY own_select_delegated ON platform_user_blocks FOR SELECT TO delegated
+      USING (id = (SELECT authz.caller_id()));
+    CREATE FUNCTION authz.user_unblocked() RETURNS BOOLEAN
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        SELECT NOT EXISTS (
+          SELECT 1 FROM public.platform_user_blocks block
+          WHERE block.id = (SELECT authz.user_id())
+            AND (block.expires_at IS NULL OR block.expires_at > now())) $$;
+    GRANT EXECUTE ON FUNCTION authz.user_unblocked() TO authenticated, bot_installation, delegated;";
+
+/// Functions reported over [`KINDED_BLOCKS`] with `edits` applied, under
+/// the app roles it creates.
+fn exposed_kinded_blocks(edits: &[(&str, &str)]) -> Vec<String> {
+    exposed(
+        Deployment::default()
+            .with_app_role("authenticated")
+            .with_app_role("bot_installation")
+            .with_app_role("delegated"),
+        &edited(KINDED_BLOCKS, edits),
+    )
+}
+
+#[test]
+fn a_definer_filtering_by_a_helper_reading_the_role_setting_is_read_per_caller() {
+    let grantees = "authz.user_unblocked() TO authenticated, bot_installation, delegated;";
+    for edits in [
+        Vec::new(),
+        vec![(grantees, "authz.user_unblocked() TO authenticated;")],
+        vec![(grantees, "authz.user_unblocked() TO bot_installation;")],
+        vec![(
+            "caller_kind IN ('authenticated', 'delegated')",
+            "caller_kind = 'authenticated' OR caller_kind::text = 'delegated'",
+        )],
+        vec![(
+            "SELECT CASE WHEN caller_kind IN ('authenticated', 'delegated')\n          THEN authz.caller_id() END",
+            "SELECT CASE caller_kind WHEN 'bot_installation' THEN NULL WHEN 'none' THEN NULL\n          ELSE authz.caller_id() END",
+        )],
+    ] {
+        assert_eq!(
+            exposed_kinded_blocks(&edits),
+            Vec::<String>::new(),
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_definer_filtering_by_a_helper_reading_the_role_setting_is_reported_where_a_caller_reads_more()
+{
+    for edit in [
+        (
+            "caller_kind IN ('authenticated', 'delegated')",
+            "caller_kind IN ('authenticated', 'bot_installation', 'delegated')",
+        ),
+        (
+            "caller_kind IN ('authenticated', 'delegated')",
+            "caller_kind NOT IN ('bot_installation')",
+        ),
+        (
+            "SELECT current_setting('role') $$;",
+            "SELECT current_setting('app.kind', true) $$;",
+        ),
+        (
+            "SELECT current_setting('role') $$;",
+            "SELECT current_user::TEXT $$;",
+        ),
+        (
+            "caller_kind() RETURNS TEXT\n      LANGUAGE sql STABLE",
+            "caller_kind() RETURNS TEXT\n      LANGUAGE sql VOLATILE",
+        ),
+        (
+            "USING (id = (SELECT authz.caller_id()));",
+            "USING (id = (SELECT authz.caller_id()) AND expires_at IS NULL);",
+        ),
+    ] {
+        assert_eq!(
+            exposed_kinded_blocks(&[edit]),
+            ["user_unblocked()"],
+            "{edit:?}"
+        );
+    }
 }

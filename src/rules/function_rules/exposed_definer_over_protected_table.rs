@@ -22,7 +22,7 @@ use sql_traits::{
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
-        PolicyLike, Relation, TableLike, TriggerLike, UserDefinedTypeLike,
+        PolicyLike, Relation, RoleLike, TableLike, TriggerLike, UserDefinedTypeLike,
     },
     utils::walk::{walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
     utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
@@ -58,6 +58,7 @@ use crate::{
             ItemBinding, WithScopes, item_reads, join_constraint, modifies_data, same_name,
             stored_column, stored_relation, stored_table,
         },
+        function_body_support::parameter as body_parameter,
         grant_support::{function_callers, granted_callers, schema_of},
         helper_set_support::HelperSets,
         implication_support::{
@@ -71,14 +72,15 @@ use crate::{
         ladder_support::{
             called, listed_arguments, plain, positional_arguments, relation_arguments,
         },
-        literal_support::literal,
+        literal_support::{literal, string_value, text_literal},
         not_in_support::{factors, null_extended},
         null_support::may_hold_null,
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
             acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
-            is_column_reference, is_role_read, is_tautology, only_equalities, selects_every_column,
-            sets_only_search_path, sql_query_body, sql_statements_body, unnested, unwrapped,
+            is_column_reference, is_contradiction, is_role_read, is_tautology, only_equalities,
+            selects_every_column, sets_only_search_path, sql_query_body, sql_statements_body,
+            unnested, unwrapped,
         },
         set_call_support::item_expression,
         table_rules::redundant_term::{assumed, guaranteed_checks},
@@ -224,6 +226,18 @@ use super::plpgsql_ambiguous_name::collision;
 /// column of a row each caller's `SELECT` policies admit for lying in that
 /// function's own set. The callers then learn of the rows the helper reads
 /// only which of the rows they read the function returns.
+///
+/// Each declared caller reads the filter, and the values a write assigns,
+/// with `current_setting('role')` as its own name, set by `SET ROLE`, and
+/// again as `none`, for a session logged in as it, since a `SECURITY
+/// DEFINER` function keeps that setting. A call reaching the setting stands
+/// for the one expression the `LANGUAGE sql` body of its function selects,
+/// with the arguments in place of the parameters and tests of text literals
+/// folded, when the function is not `VOLATILE`, sets no parameter besides
+/// `search_path`, and that value is `NULL` or of the declared type and
+/// calls only `SECURITY DEFINER` functions and built-ins reading neither the
+/// role nor the search path. A caller for whom the filter then admits no
+/// row, as `id = NULL` does, needs no policy or privilege on the table.
 ///
 /// A function is not reported either when each caller could run what it
 /// writes and change the same rows the same way. Its body is then one
@@ -636,6 +650,9 @@ struct Confinement<'a, DB: DatabaseLike> {
     tautologies: RefCell<HashMap<(*const DB::Table, Expr), bool>>,
     /// Whether a column may hold `NULL`, by the column.
     nullable: RefCell<HashMap<*const DB::Column, bool>>,
+    /// What [`UnderRole::read`] gave, by the `role` setting and the
+    /// expression.
+    under_role: RefCell<HashMap<(String, Expr), Option<Expr>>>,
 }
 
 /// A question [`Body::entails`] answers: the table, the condition and the
@@ -678,6 +695,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             within: RefCell::default(),
             tautologies: RefCell::default(),
             nullable: RefCell::default(),
+            under_role: RefCell::default(),
             entailed: RefCell::default(),
         })
     }
@@ -1314,6 +1332,68 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(true)
     }
 
+    /// `filter` and the values of `assigned` as a session of `caller`
+    /// evaluates them, once for each value its `role` setting may hold,
+    /// `caller`'s own name after `SET ROLE` or `none` when logged in as it,
+    /// read by [`UnderRole`]. A `SECURITY DEFINER` function keeps that
+    /// setting. `PUBLIC` reads them as written.
+    fn readings<'e>(
+        &self,
+        caller: Option<&DB::Role>,
+        filter: &'e Expr,
+        assigned: &'e [(String, Expr)],
+    ) -> Vec<Reading<'e>> {
+        let as_written = Reading {
+            filter: Cow::Borrowed(filter),
+            assigned: Cow::Borrowed(assigned),
+            read: false,
+        };
+        let Some(role) = caller else {
+            return vec![as_written];
+        };
+        let mut readings: Vec<Reading<'e>> = Vec::with_capacity(2);
+        for setting in [role.name(), "none"] {
+            let read_filter = self.read_under(setting, filter);
+            let mut read_values = Vec::with_capacity(assigned.len());
+            for (_, value) in assigned {
+                read_values.push(self.read_under(setting, value));
+            }
+            let reading = if read_filter.is_none() && read_values.iter().all(Option::is_none) {
+                as_written.clone()
+            } else {
+                Reading {
+                    filter: read_filter.map_or(Cow::Borrowed(filter), Cow::Owned),
+                    assigned: Cow::Owned(
+                        assigned
+                            .iter()
+                            .zip(read_values)
+                            .map(|((column, value), read)| {
+                                (column.clone(), read.unwrap_or_else(|| value.clone()))
+                            })
+                            .collect(),
+                    ),
+                    read: true,
+                }
+            };
+            if !readings.contains(&reading) {
+                readings.push(reading);
+            }
+        }
+        readings
+    }
+
+    /// What [`UnderRole::read`] gives of `expression` under `setting`,
+    /// cached by both.
+    fn read_under(&self, setting: &str, expression: &Expr) -> Option<Expr> {
+        let key = (setting.to_owned(), expression.clone());
+        if let Some(read) = self.under_role.borrow().get(&key) {
+            return read.clone();
+        }
+        let read = UnderRole::new(self.database, setting).read(expression);
+        self.under_role.borrow_mut().insert(key, read.clone());
+        read
+    }
+
     /// The `BEFORE ROW` maintenance triggers, as `sql-traits` reads one, the
     /// write `fired` of the table `name` names runs, in the order they fire,
     /// when every other trigger that may fire on it is an `AFTER` trigger
@@ -1749,8 +1829,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         statement: RowStatement,
         assigned: &[(String, Expr)],
     ) -> Result<bool, LookupError> {
-        Ok(self.gates_admit(table, filter, statement, assigned, &[])?
-            && self.confinement.selectable_by_every_caller(table)?)
+        self.gates_admit(table, filter, statement, assigned, &[], true)
     }
 
     /// Whether every caller's policies admit inserting into `table` the row
@@ -1767,22 +1846,26 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         row: &[(String, Expr)],
         opaque: &[String],
     ) -> Result<bool, LookupError> {
-        Ok(self.gates_admit(
+        self.gates_admit(
             table,
             filter,
             RowStatement::Insert { returning },
             row,
             opaque,
-        )? && (!returning || self.confinement.selectable_by_every_caller(table)?))
+            returning,
+        )
     }
 
     /// Whether the gates of every caller's policies for `statement` on
     /// `table` admit the rows `filter` admits, a condition on the written
     /// row tested with each column of `assigned` set to its value and none
-    /// naming a column of `opaque`. A conjunct comparing a written value
+    /// naming a column of `opaque`, each caller selecting every column of
+    /// `table` where `selecting`. A conjunct comparing a written value
     /// with itself holds as [`left_to_prove`] reads it, the value not `NULL`
     /// where its column is `NOT NULL`. A `SELECT` also passes the permissive
-    /// policies with a row the deployment declares readable.
+    /// policies with a row the deployment declares readable. Each caller
+    /// reads `filter` and `assigned` as [`Confinement::readings`] gives
+    /// them, and a reading admitting no row needs nothing of it.
     fn gates_admit(
         &self,
         table: &DB::Table,
@@ -1790,16 +1873,16 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         statement: RowStatement,
         assigned: &[(String, Expr)],
         opaque: &[String],
+        selecting: bool,
     ) -> Result<bool, LookupError> {
         let database = self.confinement.database;
-        let mut written = Vec::with_capacity(assigned.len());
-        for (column, value) in assigned {
-            let refused = !may_hold_null(
+        let mut refused = Vec::with_capacity(assigned.len());
+        for (column, _) in assigned {
+            refused.push(!may_hold_null(
                 database,
                 column_named(database, table, column)?
                     .expect("written columns belong to their table"),
-            )?;
-            written.push((value, refused));
+            )?);
         }
         let existing_row = RowOf {
             body: self,
@@ -1822,42 +1905,63 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             Vec::new()
         };
         for caller in &self.confinement.callers {
+            let mut open = Vec::new();
+            for reading in self.confinement.readings(*caller, filter, assigned) {
+                if !(reading.read && is_contradiction(database, table, &reading.filter)?) {
+                    open.push(reading);
+                }
+            }
+            if open.is_empty() {
+                continue;
+            }
+            if selecting && !selects_every_column(database, table, *caller)? {
+                return Ok(false);
+            }
             let security = match table.row_security(statement, acting(*caller), database) {
                 Ok(security) => security,
                 Err(RowSecurityError::Lookup(error)) => return Err(error),
                 Err(_) => return Ok(false),
             };
-            let admitted = match security.gates() {
-                Some(gates) if !evaluates_every_term(database, *caller, gates)? => false,
-                Some(gates) => {
-                    let (existing, rewritten): (Vec<_>, Vec<_>) = gates
-                        .iter()
-                        .partition(|gate| gate.row() == RowVersion::Existing);
-                    let tautology = |condition: &Expr| self.is_tautology(table, condition);
-                    admits(existing, &existing_row, &readable, tautology, |condition| {
-                        clause_implies(&existing_row, filter, condition, &[])
-                    })? && admits(rewritten, &written_row, &[], tautology, |condition| {
-                        if names_any(condition.original, opaque) {
-                            return Ok(false);
-                        }
-                        match new_row(condition.original, assigned) {
-                            Some(new) => match left_to_prove(&new, &written) {
-                                Some(left) => clause_implies(
-                                    &written_row,
-                                    filter,
-                                    &Condition::new(&written_row, &left),
-                                    &[],
-                                ),
-                                None => Ok(true),
-                            },
-                            None => Ok(false),
-                        }
-                    })?
+            for reading in open {
+                let filter = reading.filter.as_ref();
+                let assigned = reading.assigned.as_ref();
+                let written: Vec<(&Expr, bool)> = assigned
+                    .iter()
+                    .zip(&refused)
+                    .map(|((_, value), refused)| (value, *refused))
+                    .collect();
+                let admitted = match security.gates() {
+                    Some(gates) if !evaluates_every_term(database, *caller, gates)? => false,
+                    Some(gates) => {
+                        let (existing, rewritten): (Vec<_>, Vec<_>) = gates
+                            .iter()
+                            .partition(|gate| gate.row() == RowVersion::Existing);
+                        let tautology = |condition: &Expr| self.is_tautology(table, condition);
+                        admits(existing, &existing_row, &readable, tautology, |condition| {
+                            clause_implies(&existing_row, filter, condition, &[])
+                        })? && admits(rewritten, &written_row, &[], tautology, |condition| {
+                            if names_any(condition.original, opaque) {
+                                return Ok(false);
+                            }
+                            match new_row(condition.original, assigned) {
+                                Some(new) => match left_to_prove(&new, &written) {
+                                    Some(left) => clause_implies(
+                                        &written_row,
+                                        filter,
+                                        &Condition::new(&written_row, &left),
+                                        &[],
+                                    ),
+                                    None => Ok(true),
+                                },
+                                None => Ok(false),
+                            }
+                        })?
+                    }
+                    None => security.exemption().is_some(),
+                };
+                if !admitted {
+                    return Ok(false);
                 }
-                None => security.exemption().is_some(),
-            };
-            if !admitted {
-                return Ok(false);
             }
         }
         Ok(true)
@@ -9031,6 +9135,369 @@ fn written_over_joined<DB: DatabaseLike>(
     Some((rewritten, reads_joined))
 }
 
+/// A filter and the values a write assigns as one session evaluates them,
+/// `read` telling whether a call reading the `role` setting was written as
+/// its value.
+#[derive(Clone, PartialEq)]
+struct Reading<'e> {
+    filter: Cow<'e, Expr>,
+    assigned: Cow<'e, [(String, Expr)]>,
+    read: bool,
+}
+
+/// Writes each call that reads the `role` setting as the value it yields in
+/// a session whose setting is `setting`.
+struct UnderRole<'d, DB: DatabaseLike> {
+    database: &'d DB,
+    setting: &'d str,
+    /// The functions whose bodies are being read, so a cycle reads none.
+    reading: Vec<*const DB::Function>,
+    /// How many calls were written as their value.
+    written: usize,
+    /// `written` as each call under the walk began.
+    began: Vec<usize>,
+}
+
+impl<'d, DB: DatabaseLike> UnderRole<'d, DB> {
+    fn new(database: &'d DB, setting: &'d str) -> Self {
+        Self {
+            database,
+            setting,
+            reading: Vec::new(),
+            written: 0,
+            began: Vec::new(),
+        }
+    }
+
+    /// `expression` with each call [`Self::value`] reads written as its
+    /// value and each test of literals [`folded_literal`] folds, when a call
+    /// is.
+    fn read(&mut self, expression: &Expr) -> Option<Expr> {
+        let written = self.written;
+        let value = self.folded(expression);
+        (self.written > written).then_some(value)
+    }
+
+    /// `expression` read as [`Self::read`] reads it, whether or not a call
+    /// is written as its value.
+    fn folded(&mut self, expression: &Expr) -> Expr {
+        let mut value = expression.clone();
+        let ControlFlow::Continue(()) = walk_mut(&mut value, self);
+        value
+    }
+
+    /// The value `call` yields in the session, `arguments_written` telling
+    /// whether one of its arguments was written as such a value. It is the
+    /// setting for `current_setting('role')`. A call passing positional
+    /// arguments to one schema function that is not `VOLATILE`, returns one
+    /// value and sets no parameter besides `search_path` yields the
+    /// expression its `LANGUAGE sql` body selects, read in turn with the
+    /// arguments in place of the parameters, when the setting reaches it
+    /// and [`yields_alike`] holds of it, or `NULL` for a `NULL` argument the
+    /// function returns `NULL` on. A text literal fills only a `text`
+    /// parameter.
+    fn value(&mut self, call: &Function, arguments_written: bool) -> Option<Expr> {
+        let functions = reached(self.database, call)?;
+        if !functions.is_empty()
+            && functions.iter().all(|function| {
+                function.target_name().schema() == Some("pg_catalog")
+                    && function.target_name().name() == "current_setting"
+            })
+        {
+            let names_role = listed_arguments(call)?
+                .first()
+                .and_then(|name| text_literal(name))
+                .is_some_and(|name| name.eq_ignore_ascii_case("role"));
+            return names_role.then(|| {
+                self.written += 1;
+                Expr::Value(Value::SingleQuotedString(self.setting.to_owned()).into())
+            });
+        }
+        let [function] = functions[..] else {
+            return None;
+        };
+        let database = self.database;
+        let address = ptr::from_ref(function);
+        let arguments = positional_arguments(call, function)?;
+        if function.target_name().schema() == Some("pg_catalog")
+            || self.reading.contains(&address)
+            || function.volatility() == FunctionBehavior::Volatile
+            || function.returns_set()
+            || !sets_only_search_path(function)
+            || function.argument_names(database).count() != arguments.len()
+        {
+            return None;
+        }
+        if arguments_written
+            && arguments.iter().enumerate().any(|(index, argument)| {
+                matches!(literal(argument), Some(Value::Null))
+                    && function.returns_null_on_null_argument(database, index)
+            })
+        {
+            self.written += 1;
+            return Some(Expr::Value(Value::Null.into()));
+        }
+        let text = normalize_postgres_type("text");
+        for (argument, declared) in arguments
+            .iter()
+            .zip(function.normalized_argument_type_names(database))
+        {
+            if text_literal(argument).is_some() && declared != text {
+                return None;
+            }
+        }
+        let mut body = selected_value(database, function)?;
+        let ControlFlow::Continue(()) = walk_expressions_mut(&mut body, |expression| {
+            if matches!(
+                expression,
+                Expr::Identifier(_)
+                    | Expr::CompoundIdentifier(_)
+                    | Expr::Value(ValueWithSpan {
+                        value: Value::Placeholder(_),
+                        ..
+                    })
+            ) && let Some(position) = body_parameter(database, function, expression)
+            {
+                *expression = match arguments[position] {
+                    argument @ (Expr::Value(_) | Expr::Function(_) | Expr::Nested(_)) => {
+                        argument.clone()
+                    }
+                    argument => Expr::Nested(Box::new(argument.clone())),
+                };
+            }
+            ControlFlow::<Infallible>::Continue(())
+        });
+        let written = self.written;
+        self.reading.push(address);
+        let value = self.folded(&body);
+        self.reading.pop();
+        if (arguments_written || self.written > written) && yields_alike(database, function, &value)
+        {
+            self.written = written + 1;
+            Some(value)
+        } else {
+            self.written = written;
+            None
+        }
+    }
+}
+
+impl<DB: DatabaseLike> VisitorMut for UnderRole<'_, DB> {
+    type Break = Infallible;
+
+    fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Infallible> {
+        if matches!(expression, Expr::Function(_)) {
+            self.began.push(self.written);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Infallible> {
+        let value = match expression {
+            Expr::Function(call) => {
+                let began = self
+                    .began
+                    .pop()
+                    .expect("each call is entered before it is left");
+                self.value(call, self.written > began)
+            }
+            _ => folded_literal(expression),
+        };
+        if let Some(value) = value {
+            *expression = value;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The one expression the `LANGUAGE sql` body of `function` returns or
+/// selects with no other clause.
+fn selected_value<DB: DatabaseLike>(database: &DB, function: &DB::Function) -> Option<Expr> {
+    if let Some(returned) = function.body_expression(database).ok()? {
+        return Some(returned.into_owned());
+    }
+    selected_expression(sql_query_body(database, function).ok()??.as_ref()).cloned()
+}
+
+/// Whether `value`, the body of `function` as [`UnderRole`] reads it,
+/// yields wherever it is written what the function returns. It is `NULL`, a
+/// literal of the declared type, a cast to it or a call of functions
+/// declared to return it, names alike anywhere, calls nothing `VOLATILE`
+/// or reading the role, privileges or search path, and calls schema
+/// functions only `SECURITY DEFINER`, which run as their owner wherever
+/// called.
+fn yields_alike<DB: DatabaseLike>(database: &DB, function: &DB::Function, value: &Expr) -> bool {
+    let Some(declared) = function.normalized_return_type_name(database) else {
+        return false;
+    };
+    let typed = match value {
+        Expr::Value(literal) => match &literal.value {
+            Value::Null => true,
+            Value::SingleQuotedString(_) => declared == normalize_postgres_type("text"),
+            Value::Boolean(_) => declared == normalize_postgres_type("boolean"),
+            _ => false,
+        },
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            ..
+        } => normalize_postgres_type(&data_type.to_string()) == declared,
+        Expr::Function(call) => reached(database, call).is_some_and(|functions| {
+            !functions.is_empty()
+                && functions.iter().all(|function| {
+                    function.normalized_return_type_name(database).as_ref() == Some(&declared)
+                })
+        }),
+        _ => false,
+    };
+    typed
+        && reads_alike_anywhere(database, value)
+        && !calls_volatile(database, value)
+        && walk_expressions(value, |expression| match expression {
+            Expr::Function(call)
+                if is_role_read(expression)
+                    || reads_session_state(call)
+                    || !reached(database, call).is_some_and(|functions| {
+                        functions.iter().all(|function| {
+                            function.target_name().schema() == Some("pg_catalog")
+                                || function.security_mode() == FunctionSecurity::Definer
+                        })
+                    }) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_continue()
+}
+
+/// The literal `expression` evaluates to when it tests literals a role name
+/// may stand in: text compared with `=`, `<>` or `IN`, truth values under
+/// `NOT`, `AND`, `OR`, `IS NULL` or a `CASE`, or a literal in parentheses.
+fn folded_literal(expression: &Expr) -> Option<Expr> {
+    let truth = |held: Option<bool>| Expr::Value(held.map_or(Value::Null, Value::Boolean).into());
+    match expression {
+        Expr::Nested(inner) if matches!(**inner, Expr::Value(_)) => Some((**inner).clone()),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq),
+            right,
+        } => {
+            let equal = equal_texts(left, right)?;
+            Some(truth(
+                equal.map(|equal| equal == (*op == BinaryOperator::Eq)),
+            ))
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            negated,
+            global: false,
+        } => {
+            let tested = text_value(expr)?;
+            let mut listed = Vec::with_capacity(list.len());
+            for item in list {
+                listed.push(text_value(item)?);
+            }
+            let found = tested.and_then(|tested| {
+                if listed.contains(&Some(tested)) {
+                    Some(true)
+                } else if listed.contains(&None) {
+                    None
+                } else {
+                    Some(false)
+                }
+            });
+            Some(truth(found.map(|found| found != *negated)))
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => truth_value(expr).map(|held| truth(held.map(|held| !held))),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            let and = *op == BinaryOperator::And;
+            match (truth_value(left), truth_value(right)) {
+                (Some(Some(held)), _) | (_, Some(Some(held))) if held != and => {
+                    Some(truth(Some(held)))
+                }
+                (Some(Some(_)), Some(other)) | (Some(other), Some(Some(_))) => Some(truth(other)),
+                (Some(None), Some(None)) => Some(truth(None)),
+                _ => None,
+            }
+        }
+        Expr::IsNull { expr: tested, .. } => {
+            literal(tested).map(|held| truth(Some(*held == Value::Null)))
+        }
+        Expr::IsNotNull { expr: tested, .. } => {
+            literal(tested).map(|held| truth(Some(*held != Value::Null)))
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            for CaseWhen { condition, result } in conditions {
+                let taken = match operand {
+                    Some(operand) => equal_texts(operand, condition)?,
+                    None => truth_value(condition)?,
+                };
+                if taken == Some(true) {
+                    return Some(result.clone());
+                }
+            }
+            Some(
+                else_result
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| truth(None)),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether the text literals `left` and `right` are equal, `None` when
+/// either is `NULL`.
+#[expect(
+    clippy::option_option,
+    reason = "the inner option is the SQL truth value, `None` standing for `NULL`, as `truth_value` reads it"
+)]
+fn equal_texts(left: &Expr, right: &Expr) -> Option<Option<bool>> {
+    Some(match (text_value(left)?, text_value(right)?) {
+        (Some(left), Some(right)) => Some(left == right),
+        _ => None,
+    })
+}
+
+/// The text `expression` writes, under parentheses and casts to `text` or
+/// an unbounded `varchar`, `None` for `NULL`.
+#[expect(
+    clippy::option_option,
+    reason = "the inner option is the literal's value, `None` standing for `NULL`"
+)]
+fn text_value(expression: &Expr) -> Option<Option<&str>> {
+    match expression {
+        Expr::Nested(inner)
+        | Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type: DataType::Text | DataType::Varchar(None) | DataType::CharacterVarying(None),
+            format: None,
+            ..
+        } => text_value(inner),
+        Expr::Value(literal) => match &literal.value {
+            Value::Null => Some(None),
+            value => string_value(value).map(Some),
+        },
+        _ => None,
+    }
+}
+
 /// The value `call` returns as its function's body writes it, when `call`
 /// passes nothing to one schema function [`CallerBound::invoked_alike`]
 /// accepts, whose body selects a cast to its declared type or a call of a
@@ -9259,8 +9726,8 @@ mod tests {
     };
 
     use super::{
-        reads_row_in_subquery, row_columns, stepped, tested_sets, walked_test, widened,
-        written_conjunction,
+        folded_literal, reads_row_in_subquery, row_columns, stepped, tested_sets, walked_test,
+        widened, written_conjunction,
     };
     use crate::rules::implication_support::Flattened;
 
@@ -9293,6 +9760,30 @@ mod tests {
         let item = WALK_ITEM.replacen(original, written, 1);
         let query = query(&format!("WITH RECURSIVE {item} SELECT id FROM r"));
         stepped(&query.with.expect("query has a WITH").cte_tables[0]).is_some()
+    }
+
+    #[test]
+    fn literals_a_role_name_stands_in_fold_as_postgresql_evaluates_them() {
+        for (written, folded) in [
+            ("'a' IN ('a', NULL)", Some("true")),
+            ("'a' IN ('b', NULL)", Some("NULL")),
+            ("'a' NOT IN ('b', NULL)", Some("NULL")),
+            ("'a' NOT IN ('b')", Some("true")),
+            ("NULL IN ('a')", Some("NULL")),
+            ("'a' <> 'a'::text", Some("false")),
+            ("'01'::int = '1'::int", None),
+            ("CASE NULL WHEN NULL THEN 1 ELSE 2 END", Some("2")),
+            ("CASE WHEN NULL THEN 1 END", Some("NULL")),
+            ("CASE WHEN false THEN 1 WHEN x THEN 2 END", None),
+            ("NULL AND false", Some("false")),
+            ("NULL OR false", Some("NULL")),
+        ] {
+            assert_eq!(
+                folded_literal(&expression(written)).map(|value| value.to_string()),
+                folded.map(str::to_owned),
+                "{written}"
+            );
+        }
     }
 
     #[test]
