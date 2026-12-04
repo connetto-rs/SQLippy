@@ -1,4 +1,4 @@
-//! Repeated and missing documentation of tables and columns.
+//! Repeated and missing documentation of schema objects.
 
 use sqlippy::prelude::*;
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
@@ -179,5 +179,119 @@ fn sqlite_comment_blocks_document_tables_and_columns() {
              );"
         ),
         ["notes.body", "tags"]
+    );
+}
+
+const TOUCH: &str = "
+    CREATE TABLE notes (id INT PRIMARY KEY, edited_at DATE);
+    CREATE TABLE tags (id INT PRIMARY KEY, edited_at DATE);
+    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';";
+
+#[test]
+fn a_trigger_repeating_an_earlier_triggers_words_on_its_table_is_reported() {
+    assert_eq!(
+        findings(
+            DuplicateTriggerDoc::default(),
+            &format!(
+                "{TOUCH}
+                 -- Stamps the
+                 -- edit time.
+                 CREATE TRIGGER notes_insert BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION touch();
+                 -- Stamps the edit time.
+                 CREATE TRIGGER notes_update BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION touch();
+                 -- Stamps the edit time.
+                 CREATE TRIGGER tags_update BEFORE UPDATE ON tags FOR EACH ROW EXECUTE FUNCTION touch();
+                 CREATE TRIGGER tags_insert BEFORE INSERT ON tags FOR EACH ROW EXECUTE FUNCTION touch();"
+            )
+        ),
+        ["notes"]
+    );
+}
+
+#[test]
+fn an_undocumented_trigger_is_reported_and_partition_copies_are_not() {
+    assert_eq!(
+        findings(
+            MissingTriggerDoc::default(),
+            &format!(
+                "{TOUCH}
+                 {EVENTS}
+                 -- Stamps the edit time.
+                 CREATE TRIGGER events_touch BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION touch();
+                 -- Stamps the edit time.
+                 CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION touch();
+                 CREATE TRIGGER tags_touch BEFORE UPDATE ON tags FOR EACH ROW EXECUTE FUNCTION touch();"
+            )
+        ),
+        ["tags"]
+    );
+}
+
+#[test]
+fn sqlite_triggers_on_views_are_documented_by_comment_blocks() {
+    let mut constrainer: GenericConstrainer<ParserDB> = MissingTriggerDoc::default().into();
+    constrainer.register_schema_rule(Box::new(DuplicateTriggerDoc::default()));
+    assert_eq!(
+        raised::<SQLiteDialect>(
+            &constrainer,
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE VIEW recent AS SELECT id, body FROM notes;
+             CREATE VIEW drafts AS SELECT id, body FROM notes;
+             -- Writes the note through to its table.
+             CREATE TRIGGER recent_insert INSTEAD OF INSERT ON recent
+             BEGIN INSERT INTO notes (id, body) VALUES (NEW.id, NEW.body); END;
+             -- Writes the note through to its table.
+             CREATE TRIGGER recent_update INSTEAD OF UPDATE ON recent
+             BEGIN UPDATE notes SET body = NEW.body WHERE id = NEW.id; END;
+             CREATE TRIGGER drafts_insert INSTEAD OF INSERT ON drafts
+             BEGIN INSERT INTO notes (id, body) VALUES (NEW.id, NEW.body); END;"
+        ),
+        ["drafts", "recent"]
+    );
+}
+
+#[test]
+fn an_undocumented_function_or_procedure_is_reported_by_its_signature() {
+    assert_eq!(
+        findings(
+            MissingFunctionDoc::default(),
+            "-- Doubles its argument.
+             CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';
+             CREATE OR REPLACE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a + a';
+             CREATE FUNCTION thrice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 3';
+             CREATE FUNCTION halve(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a / 2';
+             COMMENT ON FUNCTION halve IS 'Halves its argument.';
+             CREATE PROCEDURE tidy() LANGUAGE sql AS 'SELECT 1';
+             CREATE PROCEDURE sweep() LANGUAGE sql AS 'SELECT 1';
+             COMMENT ON PROCEDURE sweep IS 'Sweeps nothing.';
+             CREATE FUNCTION pg_catalog.internal_twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';"
+        ),
+        ["thrice(INT)", "tidy()"]
+    );
+}
+
+#[test]
+fn functions_of_one_schema_repeating_words_are_reported_and_overloads_are_not() {
+    assert_eq!(
+        findings(
+            DuplicateFunctionDoc::default(),
+            "-- Doubles its argument.
+             CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';
+             -- Doubles its
+             -- argument.
+             CREATE FUNCTION twice(a NUMERIC) RETURNS NUMERIC LANGUAGE sql AS 'SELECT a * 2';
+             -- Doubles its argument.
+             CREATE FUNCTION thrice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 3';
+             -- Halves its argument.
+             CREATE FUNCTION halve(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a / 2';
+             -- Halves its argument.
+             CREATE FUNCTION halve(a NUMERIC) RETURNS NUMERIC LANGUAGE sql AS 'SELECT a / 2';
+             CREATE SCHEMA archive;
+             -- Doubles its argument.
+             CREATE FUNCTION archive.double(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';
+             -- Doubles its argument.
+             CREATE FUNCTION pg_catalog.internal_twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';"
+        ),
+        ["twice(INT)", "twice(NUMERIC)"]
     );
 }

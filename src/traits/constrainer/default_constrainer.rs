@@ -22,9 +22,10 @@ use crate::{
         DefinerWithoutSearchPath, DenyListPolicy, DiscardedTypeModifier,
         DistinctOverReferencedSide, DuplicateCheck, DuplicateColumnAssignment, DuplicateColumnDoc,
         DuplicateColumnNameInExtensionGraph, DuplicateConstraintDoc, DuplicateForeignKey,
-        DuplicateIndex, DuplicatePolicy, DuplicateTableDoc, DuplicateUniqueIndex,
-        DuplicatingRecursiveCte, DynamicSqlInjection, EmptyPartialIndex, EmptyTextAllowed,
-        EqualityIndexOnArray, ExposedDefinerOverProtectedTable, ExpressionDefeatsIndex,
+        DuplicateFunctionDoc, DuplicateIndex, DuplicatePolicy, DuplicateTableDoc,
+        DuplicateTriggerDoc, DuplicateUniqueIndex, DuplicatingRecursiveCte, DynamicSqlInjection,
+        EmptyPartialIndex, EmptyTextAllowed, EqualityIndexOnArray,
+        ExposedDefinerOverProtectedTable, ExpressionDefeatsIndex,
         ExtensionForeignKeyOnDeleteCascade, ExtensionInExposedSchema, ExtensionWithoutVersion,
         FailingAssert, FlagNotBoolean, FloatEquality, FloatingPointMoney,
         ForbiddenColumnInExtension, ForeignKeyBrokenBeforeRepair, ForeignKeyCycle,
@@ -35,18 +36,19 @@ use crate::{
         InnerJoinNullableForeignKey, InvokerWithoutSearchPath, JoinOnNonKeyColumns,
         JsonStoredAsText, JsonType, KeyWithoutExactEquality, LatentPolicyReadCycle,
         LeakproofUserFunction, LinearArrayMembership, MaterializedViewExposed, MisquotedSearchPath,
-        MissingColumnDoc, MissingPrimaryKey, MissingTableDoc, MixedCaseColumnName,
-        MixedCaseForeignKeyName, MixedCaseTableName, MixedIntervalUnitComparison,
-        MixedMultivaluedFacts, MomentStoredAsText, MoneyType, MonotonicFlagReset,
-        MultiplePermissivePolicies, NarrowIntegerKey, NarrowerReferencingColumn,
-        NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel, NonFiniteNumberAllowed,
-        NonSnakeCaseColumnName, NonSnakeCaseTableName, NonminimalBooleanExpression,
-        NonterminatingRecursiveCte, NotInNullList, NotInNullableSubquery, NotInSubquery,
-        NullComparison, NullCredentialRead, NullOnlyCheck, NullableCompositeForeignKey,
-        NullableConcatenation, NullableTenantKey, NullableUniqueColumn, NumberedColumns,
-        OffsetPaging, OneToManyEdgeTable, OrderedSetAsDisjunction, OuterColumnCapture,
-        OverlyComplexBooleanExpression, OwnerRightsView, OwnerRightsViewExposed, ParallelTables,
-        PlpgsqlAmbiguousName, PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
+        MissingColumnDoc, MissingFunctionDoc, MissingPrimaryKey, MissingTableDoc,
+        MissingTriggerDoc, MixedCaseColumnName, MixedCaseForeignKeyName, MixedCaseTableName,
+        MixedIntervalUnitComparison, MixedMultivaluedFacts, MomentStoredAsText, MoneyType,
+        MonotonicFlagReset, MultiplePermissivePolicies, NarrowIntegerKey,
+        NarrowerReferencingColumn, NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel,
+        NonFiniteNumberAllowed, NonSnakeCaseColumnName, NonSnakeCaseTableName,
+        NonminimalBooleanExpression, NonterminatingRecursiveCte, NotInNullList,
+        NotInNullableSubquery, NotInSubquery, NullComparison, NullCredentialRead, NullOnlyCheck,
+        NullableCompositeForeignKey, NullableConcatenation, NullableTenantKey,
+        NullableUniqueColumn, NumberedColumns, OffsetPaging, OneToManyEdgeTable,
+        OrderedSetAsDisjunction, OuterColumnCapture, OverlyComplexBooleanExpression,
+        OwnerRightsView, OwnerRightsViewExposed, ParallelTables, PlpgsqlAmbiguousName,
+        PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
         PolicyReadsUnprotectedTable, PolicyTargetsBypassRole, PolicyToCreatingRole,
         PolicyWithoutRowLevelSecurity, PolicyWithoutRowReference, PolymorphicReference,
         PrefixRedundantIndex, PrimaryKeyNotNamedId, PublicDefaultPrivilege, PublicSchemaCreate,
@@ -168,7 +170,7 @@ impl<DB: DatabaseLike + 'static> Default for DefaultConstrainer<DB> {
             constrainer.register_foreign_key_rule_with_floor(rule, Level::Allow);
         }
         register_schema_rules(&mut constrainer);
-        let function_rules: [Box<dyn FunctionRule<Database = DB>>; 22] = [
+        let function_rules: [Box<dyn FunctionRule<Database = DB>>; 23] = [
             Box::new(ImpureImmutableFunction::default()),
             Box::new(WritingNonVolatileFunction::default()),
             Box::new(DefinerWithoutSearchPath::default()),
@@ -191,6 +193,7 @@ impl<DB: DatabaseLike + 'static> Default for DefaultConstrainer<DB> {
             Box::new(UnendingLoop::default()),
             Box::new(ForeignKeyBrokenBeforeRepair::default()),
             Box::new(AlwaysRaisingExpression::default()),
+            Box::new(MissingFunctionDoc::default()),
         ];
         for rule in function_rules {
             constrainer.register_function_rule_with_floor(rule, Level::Allow);
@@ -358,7 +361,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
     reason = "one registration line per built-in schema rule"
 )]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 100] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 103] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -459,6 +462,9 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(DeferredCheckDeletedRow::default()),
         Box::new(ImmediateKeyBetweenCascades::default()),
         Box::new(DuplicateTableDoc::default()),
+        Box::new(DuplicateTriggerDoc::default()),
+        Box::new(MissingTriggerDoc::default()),
+        Box::new(DuplicateFunctionDoc::default()),
     ];
     for rule in schema_rules {
         constrainer.register_schema_rule_with_floor(rule, Level::Allow);

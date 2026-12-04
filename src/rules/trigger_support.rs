@@ -6,7 +6,7 @@ use std::{borrow::Cow, ops::ControlFlow};
 use sql_traits::{
     errors::LookupError,
     structs::TriggerEnablement,
-    traits::{DatabaseLike, FunctionLike, TriggerLike},
+    traits::{DatabaseLike, FunctionLike, Relation, TableLike, TriggerLike, ViewLike},
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk_mut,
 };
@@ -24,6 +24,35 @@ use sqlparser_plpgsql::embedded::{AliasTarget, Block, DeclarationKind, Target};
 use crate::rules::{
     cte_support::stored_table, function_reach_support::Sought, policy_support::is_column_reference,
 };
+
+/// A table or view with the triggers on it.
+pub(crate) struct TriggeredRelation<'db, DB: DatabaseLike> {
+    pub(crate) relation: Relation<'db, DB>,
+    pub(crate) name: &'db str,
+    pub(crate) triggers: Vec<&'db DB::Trigger>,
+}
+
+/// Every table and view of `database`, with the triggers on it.
+pub(crate) fn triggered_relations<DB: DatabaseLike>(
+    database: &DB,
+) -> Result<Vec<TriggeredRelation<'_, DB>>, LookupError> {
+    let mut relations = Vec::new();
+    for table in database.tables() {
+        relations.push(TriggeredRelation {
+            relation: Relation::Table(table),
+            name: table.table_name(),
+            triggers: table.triggers(database)?.collect(),
+        });
+    }
+    for view in database.views() {
+        relations.push(TriggeredRelation {
+            relation: Relation::View(view),
+            name: view.view_name(),
+            triggers: view.triggers(database).collect(),
+        });
+    }
+    Ok(relations)
+}
 
 /// The name PostgreSQL stores for `ident`.
 pub(crate) fn stored(ident: &Ident) -> Cow<'_, str> {
