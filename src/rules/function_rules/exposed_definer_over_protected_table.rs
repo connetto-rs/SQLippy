@@ -237,7 +237,8 @@ use super::plpgsql_ambiguous_name::collision;
 /// `search_path`, and that value is `NULL` or of the declared type and
 /// calls only `SECURITY DEFINER` functions and built-ins reading neither the
 /// role nor the search path. A caller for whom the filter then admits no
-/// row, as `id = NULL` does, needs no policy or privilege on the table.
+/// row, as `id = NULL` does, or the write sets `NULL` in a column refusing
+/// it, needs no policy or privilege on the table.
 ///
 /// A function is not reported either when each caller could run what it
 /// writes and change the same rows the same way. Its body is then one
@@ -948,7 +949,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         for arm in &arms.arms {
             let tested = in_set(&arm.drawn.column_names(), &member);
-            if !body.admits_every_caller(arm.drawn.table, &tested, RowStatement::Select, &[])? {
+            if !body.admits_every_caller(
+                arm.drawn.table,
+                &tested,
+                RowStatement::Select,
+                &[],
+                Privilege::Select,
+            )? {
                 return Ok(false);
             }
         }
@@ -1451,68 +1458,52 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(Some(maintained))
     }
 
-    /// Whether every caller holds the privilege `write` needs on `table`.
-    fn writable_by_every_caller(
+    /// Whether `caller` holds what `privilege` needs on `table`.
+    fn holds(
         &self,
         table: &DB::Table,
-        write: &Write,
+        privilege: Privilege<'_>,
+        caller: Option<&DB::Role>,
     ) -> Result<bool, LookupError> {
-        for caller in &self.callers {
-            let held = table.privileges(acting(*caller), self.database)?;
-            match write {
-                Write::Delete => {
-                    if !held.delete {
+        let database = self.database;
+        let granted = match privilege {
+            Privilege::Select => true,
+            Privilege::Lock => table
+                .privileges(acting(caller), database)?
+                .update
+                .on_any_column(),
+            Privilege::Write(Write::Delete) => table.privileges(acting(caller), database)?.delete,
+            Privilege::Write(Write::Update { columns, set }) => {
+                let held = table.privileges(acting(caller), database)?;
+                for name in &columns[..*set] {
+                    if !column_named(database, table, name)?
+                        .is_some_and(|column| held.update.on_column(column))
+                    {
                         return Ok(false);
                     }
                 }
-                Write::Update { columns, set } => {
-                    for name in &columns[..*set] {
-                        let Some(column) = column_named(self.database, table, name)? else {
-                            return Ok(false);
-                        };
-                        if !held.update.on_column(column) {
-                            return Ok(false);
-                        }
+                true
+            }
+            Privilege::Insert { named, .. } => {
+                let held = table.privileges(acting(caller), database)?;
+                for name in named {
+                    let column = column_named(database, table, name)?
+                        .expect("inserted columns belong to their table");
+                    if !held.insert.on_column(column) {
+                        return Ok(false);
                     }
                 }
+                true
             }
-        }
-        Ok(true)
-    }
-
-    /// Whether every caller holds `INSERT` on each column of `table` whose
-    /// stored name `named` holds.
-    fn insertable_by_every_caller(
-        &self,
-        table: &DB::Table,
-        named: &[String],
-    ) -> Result<bool, LookupError> {
-        for caller in &self.callers {
-            let held = table.privileges(acting(*caller), self.database)?;
-            for name in named {
-                let column = column_named(self.database, table, name)?
-                    .expect("inserted columns belong to their table");
-                if !held.insert.on_column(column) {
-                    return Ok(false);
+        };
+        Ok(granted
+            && (matches!(
+                privilege,
+                Privilege::Insert {
+                    returning: false,
+                    ..
                 }
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether every caller holds `UPDATE` on a column of `table`, which
-    /// PostgreSQL requires of a caller locking its rows.
-    fn lockable_by_every_caller(&self, table: &DB::Table) -> Result<bool, LookupError> {
-        for caller in &self.callers {
-            if !table
-                .privileges(acting(*caller), self.database)?
-                .update
-                .on_any_column()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            ) || selects_every_column(database, table, caller)?))
     }
 
     /// What an `INSERT` into `table` not naming a column writes it, for each
@@ -1819,7 +1810,7 @@ struct Body<'c, 'a, DB: DatabaseLike> {
 impl<DB: DatabaseLike> Body<'_, '_, DB> {
     /// Whether `filter`, stating conditions of the columns of `table` by
     /// their stored names, admits only rows every caller's policies for
-    /// `statement` admit, of which every caller may select every column.
+    /// `statement` admit, every caller holding what `privilege` needs.
     /// The written row is the row the filter tests with each column of
     /// `assigned` set to its value, over the stored names too.
     fn admits_every_caller(
@@ -1828,20 +1819,22 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         filter: &Expr,
         statement: RowStatement,
         assigned: &[(String, Expr)],
+        privilege: Privilege<'_>,
     ) -> Result<bool, LookupError> {
-        self.gates_admit(table, filter, statement, assigned, &[], true)
+        self.gates_admit(table, filter, statement, assigned, &[], privilege)
     }
 
     /// Whether every caller's policies admit inserting into `table` the row
     /// `row` writes, each column by its stored name, its values stating
     /// columns of the row `filter` tests as [`Self::admits_every_caller`]
     /// reads them, and the columns of `opaque` holding values the rule does
-    /// not follow. One that `returning` reads back every caller has to be
-    /// allowed to select too.
+    /// not follow. Every caller has to hold `INSERT` on each column `named`
+    /// holds, and to be allowed to select one that `returning` reads back.
     fn admits_inserted(
         &self,
         table: &DB::Table,
         filter: &Expr,
+        named: &[String],
         returning: bool,
         row: &[(String, Expr)],
         opaque: &[String],
@@ -1852,20 +1845,21 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             RowStatement::Insert { returning },
             row,
             opaque,
-            returning,
+            Privilege::Insert { named, returning },
         )
     }
 
     /// Whether the gates of every caller's policies for `statement` on
     /// `table` admit the rows `filter` admits, a condition on the written
     /// row tested with each column of `assigned` set to its value and none
-    /// naming a column of `opaque`, each caller selecting every column of
-    /// `table` where `selecting`. A conjunct comparing a written value
+    /// naming a column of `opaque`, each caller holding what `privilege`
+    /// needs on `table`. A conjunct comparing a written value
     /// with itself holds as [`left_to_prove`] reads it, the value not `NULL`
     /// where its column is `NOT NULL`. A `SELECT` also passes the permissive
     /// policies with a row the deployment declares readable. Each caller
     /// reads `filter` and `assigned` as [`Confinement::readings`] gives
-    /// them, and a reading admitting no row needs nothing of it.
+    /// them, and a reading admitting no row, or setting `NULL` in a column
+    /// refusing it, needs nothing of it.
     fn gates_admit(
         &self,
         table: &DB::Table,
@@ -1873,16 +1867,15 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         statement: RowStatement,
         assigned: &[(String, Expr)],
         opaque: &[String],
-        selecting: bool,
+        privilege: Privilege<'_>,
     ) -> Result<bool, LookupError> {
         let database = self.confinement.database;
         let mut refused = Vec::with_capacity(assigned.len());
-        for (column, _) in assigned {
-            refused.push(!may_hold_null(
-                database,
-                column_named(database, table, column)?
-                    .expect("written columns belong to their table"),
-            )?);
+        for (name, _) in assigned {
+            let Some(column) = column_named(database, table, name)? else {
+                return Ok(false);
+            };
+            refused.push(!may_hold_null(database, column)?);
         }
         let existing_row = RowOf {
             body: self,
@@ -1907,14 +1900,22 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         for caller in &self.confinement.callers {
             let mut open = Vec::new();
             for reading in self.confinement.readings(*caller, filter, assigned) {
-                if !(reading.read && is_contradiction(database, table, &reading.filter)?) {
+                let writes_no_row =
+                    reading.read
+                        && (is_contradiction(database, table, &reading.filter)?
+                            || reading.assigned.iter().zip(&refused).any(
+                                |((_, value), refused)| {
+                                    *refused && matches!(literal(value), Some(Value::Null))
+                                },
+                            ));
+                if !writes_no_row {
                     open.push(reading);
                 }
             }
             if open.is_empty() {
                 continue;
             }
-            if selecting && !selects_every_column(database, table, *caller)? {
+            if !self.confinement.holds(table, privilege, *caller)? {
                 return Ok(false);
             }
             let security = match table.row_security(statement, acting(*caller), database) {
@@ -2811,6 +2812,25 @@ enum Write {
     Update { columns: Vec<String>, set: usize },
 }
 
+/// What a caller needs on a table, besides passing its policies, to run a
+/// statement on it directly.
+#[derive(Clone, Copy)]
+enum Privilege<'w> {
+    /// Selecting every column.
+    Select,
+    /// Updating a column, which PostgreSQL requires of a caller locking
+    /// rows, and selecting every column.
+    Lock,
+    /// The privileges the write needs, and selecting every column.
+    Write(&'w Write),
+    /// Inserting each column of `named`, and selecting every column where
+    /// `returning` reads the row back.
+    Insert {
+        named: &'w [String],
+        returning: bool,
+    },
+}
+
 /// The columns a `BEFORE ROW` maintenance trigger assigns.
 struct Maintenance {
     /// Each column it assigns, by its stored name, with what it assigns it,
@@ -3185,33 +3205,39 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     ) -> Result<bool, LookupError> {
         let body = &self.body;
         Ok(match &self.written {
-            Some((written, write)) if ptr::eq(*written, relation) => {
-                body.confinement.writable_by_every_caller(table, write)?
-                    && match write {
-                        Write::Delete => body.admits_every_caller(
-                            table,
-                            filter,
-                            RowStatement::Delete { reads: true },
-                            &[],
-                        )?,
-                        Write::Update { columns, .. } => {
-                            match self.assigned(select, columns, rename)? {
-                                Some(assigned) => body.admits_every_caller(
-                                    table,
-                                    filter,
-                                    RowStatement::Update { reads: true },
-                                    &assigned,
-                                )?,
-                                None => false,
-                            }
-                        }
-                    }
-            }
-            _ if locked => {
-                body.confinement.lockable_by_every_caller(table)?
-                    && body.admits_every_caller(table, filter, RowStatement::SelectLocking, &[])?
-            }
-            _ => body.admits_every_caller(table, filter, RowStatement::Select, &[])?,
+            Some((written, write)) if ptr::eq(*written, relation) => match write {
+                Write::Delete => body.admits_every_caller(
+                    table,
+                    filter,
+                    RowStatement::Delete { reads: true },
+                    &[],
+                    Privilege::Write(write),
+                )?,
+                Write::Update { columns, .. } => match self.assigned(select, columns, rename)? {
+                    Some(assigned) => body.admits_every_caller(
+                        table,
+                        filter,
+                        RowStatement::Update { reads: true },
+                        &assigned,
+                        Privilege::Write(write),
+                    )?,
+                    None => false,
+                },
+            },
+            _ if locked => body.admits_every_caller(
+                table,
+                filter,
+                RowStatement::SelectLocking,
+                &[],
+                Privilege::Lock,
+            )?,
+            _ => body.admits_every_caller(
+                table,
+                filter,
+                RowStatement::Select,
+                &[],
+                Privilege::Select,
+            )?,
         })
     }
 
@@ -3256,16 +3282,14 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             return Ok(false);
         };
         row.extend(insertion.defaults.iter().cloned());
-        let confinement = self.body.confinement;
-        Ok(confinement
-            .insertable_by_every_caller(insertion.table, &insertion.columns[..insertion.named])?
-            && self.body.admits_inserted(
-                insertion.table,
-                filter,
-                insertion.returning,
-                &row,
-                &insertion.opaque,
-            )?)
+        self.body.admits_inserted(
+            insertion.table,
+            filter,
+            &insertion.columns[..insertion.named],
+            insertion.returning,
+            &row,
+            &insertion.opaque,
+        )
     }
 
     /// The value each column of `columns` a write writes takes, the
@@ -9327,29 +9351,23 @@ fn selected_value<DB: DatabaseLike>(database: &DB, function: &DB::Function) -> O
 /// functions only `SECURITY DEFINER`, which run as their owner wherever
 /// called.
 fn yields_alike<DB: DatabaseLike>(database: &DB, function: &DB::Function, value: &Expr) -> bool {
-    let Some(declared) = function.normalized_return_type_name(database) else {
-        return false;
-    };
-    let typed = match value {
-        Expr::Value(literal) => match &literal.value {
-            Value::Null => true,
-            Value::SingleQuotedString(_) => declared == normalize_postgres_type("text"),
-            Value::Boolean(_) => declared == normalize_postgres_type("boolean"),
-            _ => false,
-        },
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            data_type,
-            ..
-        } => normalize_postgres_type(&data_type.to_string()) == declared,
-        Expr::Function(call) => reached(database, call).is_some_and(|functions| {
-            !functions.is_empty()
-                && functions.iter().all(|function| {
-                    function.normalized_return_type_name(database).as_ref() == Some(&declared)
-                })
-        }),
-        _ => false,
-    };
+    let typed =
+        function
+            .normalized_return_type_name(database)
+            .is_some_and(|declared| match value {
+                Expr::Value(ValueWithSpan {
+                    value: Value::Null, ..
+                }) => true,
+                Expr::Value(ValueWithSpan {
+                    value: Value::SingleQuotedString(_),
+                    ..
+                }) => declared == normalize_postgres_type("text"),
+                Expr::Value(ValueWithSpan {
+                    value: Value::Boolean(_),
+                    ..
+                }) => declared == normalize_postgres_type("boolean"),
+                value => of_declared_type(database, value, &declared),
+            });
     typed
         && reads_alike_anywhere(database, value)
         && !calls_volatile(database, value)
@@ -9528,21 +9546,27 @@ fn helper_value<DB: DatabaseLike>(
     let declared = function.normalized_return_type_name(database)?;
     let query = sql_query_body(database, function).ok()??;
     let value = selected_expression(&query)?;
-    let typed = match value {
+    (of_declared_type(database, value, &declared) && reads_alike_anywhere(database, value))
+        .then(|| value.clone())
+}
+
+/// Whether `value` is a cast to `declared` or a call of functions all
+/// declared to return it.
+fn of_declared_type<DB: DatabaseLike>(database: &DB, value: &Expr, declared: &str) -> bool {
+    match value {
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             data_type,
             ..
         } => normalize_postgres_type(&data_type.to_string()) == declared,
-        Expr::Function(inner) => reached(database, inner).is_some_and(|functions| {
+        Expr::Function(call) => reached(database, call).is_some_and(|functions| {
             !functions.is_empty()
                 && functions.iter().all(|function| {
-                    function.normalized_return_type_name(database).as_ref() == Some(&declared)
+                    function.normalized_return_type_name(database).as_deref() == Some(declared)
                 })
         }),
         _ => false,
-    };
-    (typed && reads_alike_anywhere(database, value)).then(|| value.clone())
+    }
 }
 
 /// The functions `call` may reach.
@@ -9727,7 +9751,7 @@ mod tests {
 
     use super::{
         folded_literal, reads_row_in_subquery, row_columns, stepped, tested_sets, walked_test,
-        widened, written_conjunction,
+        widened, written_conjunction, yields_alike,
     };
     use crate::rules::implication_support::Flattened;
 
@@ -9777,11 +9801,51 @@ mod tests {
             ("CASE WHEN false THEN 1 WHEN x THEN 2 END", None),
             ("NULL AND false", Some("false")),
             ("NULL OR false", Some("NULL")),
+            ("NULL AND NULL", Some("NULL")),
         ] {
             assert_eq!(
                 folded_literal(&expression(written)).map(|value| value.to_string()),
                 folded.map(str::to_owned),
                 "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_value_yields_alike_through_definers_and_builtins_reading_no_session_state() {
+        use sql_traits::prelude::*;
+
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE SCHEMA authz;
+             CREATE FUNCTION authz.flag() RETURNS BOOLEAN LANGUAGE sql STABLE AS 'SELECT true';
+             CREATE FUNCTION authz.owned() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp AS 'SELECT true';
+             CREATE FUNCTION authz.rolled() RETURNS BOOLEAN LANGUAGE sql VOLATILE SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp AS 'SELECT true';
+             CREATE FUNCTION authz.invoked() RETURNS BOOLEAN LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS 'SELECT true';
+             CREATE FUNCTION authz.kind_is(kind TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+               SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'SELECT true';",
+        )
+        .expect("schema parses");
+        let flag = database
+            .functions()
+            .find(|function| function.target_name().name() == "flag")
+            .expect("flag is declared");
+        for (value, alike) in [
+            ("true", true),
+            ("NULL", true),
+            ("'true'", false),
+            ("authz.owned()", true),
+            ("authz.rolled()", false),
+            ("authz.invoked()", false),
+            ("authz.kind_is(current_setting('role'))", true),
+            ("authz.kind_is(current_user::text)", false),
+        ] {
+            assert_eq!(
+                yields_alike(&database, flag, &expression(value)),
+                alike,
+                "{value}"
             );
         }
     }

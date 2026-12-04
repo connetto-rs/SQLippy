@@ -10962,6 +10962,34 @@ fn a_definer_filtering_by_a_helper_reading_the_role_setting_is_read_per_caller()
             "SELECT CASE WHEN caller_kind IN ('authenticated', 'delegated')\n          THEN authz.caller_id() END",
             "SELECT CASE caller_kind WHEN 'bot_installation' THEN NULL WHEN 'none' THEN NULL\n          ELSE authz.caller_id() END",
         )],
+        vec![(
+            "AS $$\n        SELECT current_setting('role') $$;",
+            "RETURN current_setting('role');",
+        )],
+        vec![(
+            "SELECT authz_private.user_id(authz.caller_kind()) $$",
+            "SELECT authz_private.user_id(authz.caller_kind()::text) $$",
+        )],
+        vec![
+            (
+                "SELECT current_setting('role') $$;",
+                "SELECT CASE WHEN current_setting('role') <> 'none'\n          THEN current_setting('role') END $$;",
+            ),
+            (
+                "user_id(caller_kind TEXT) RETURNS UUID\n      LANGUAGE sql STABLE",
+                "user_id(caller_kind TEXT) RETURNS UUID\n      LANGUAGE sql STABLE STRICT",
+            ),
+        ],
+        vec![
+            (
+                "    CREATE TABLE platform_user_blocks",
+                "    CREATE FUNCTION authz.is_user() RETURNS BOOLEAN\n      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$\n        SELECT authz.caller_kind() IN ('authenticated', 'delegated') $$;\n    CREATE TABLE platform_user_blocks",
+            ),
+            (
+                "WHERE block.id = (SELECT authz.user_id())",
+                "WHERE block.id = (SELECT authz.caller_id()) AND authz.is_user()",
+            ),
+        ],
     ] {
         assert_eq!(
             exposed_kinded_blocks(&edits),
@@ -10999,6 +11027,10 @@ fn a_definer_filtering_by_a_helper_reading_the_role_setting_is_reported_where_a_
             "USING (id = (SELECT authz.caller_id()));",
             "USING (id = (SELECT authz.caller_id()) AND expires_at IS NULL);",
         ),
+        (
+            "user_id(caller_kind TEXT) RETURNS UUID\n      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$\n        SELECT CASE WHEN caller_kind IN ('authenticated', 'delegated')",
+            "user_id(caller_kind CHAR(16)) RETURNS UUID\n      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$\n        SELECT CASE WHEN caller_kind IN ('authenticated', 'delegated', 'bot_installation ')",
+        ),
     ] {
         assert_eq!(
             exposed_kinded_blocks(&[edit]),
@@ -11006,4 +11038,32 @@ fn a_definer_filtering_by_a_helper_reading_the_role_setting_is_reported_where_a_
             "{edit:?}"
         );
     }
+}
+
+#[test]
+fn a_definer_inserting_a_value_of_a_helper_reading_the_role_setting_meets_each_callers_check() {
+    let grant = "authz.user_unblocked() TO authenticated, bot_installation, delegated;";
+    let block_self = format!(
+        "{grant}
+    GRANT INSERT ON platform_user_blocks TO authenticated, delegated;
+    CREATE POLICY own_insert ON platform_user_blocks FOR INSERT TO authenticated, delegated
+      WITH CHECK (id = authz.caller_id());
+    CREATE FUNCTION authz.block_self() RETURNS VOID
+      LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        INSERT INTO public.platform_user_blocks (id) VALUES (authz.user_id()) $$;
+    GRANT EXECUTE ON FUNCTION authz.block_self() TO authenticated, bot_installation, delegated;"
+    );
+    assert_eq!(
+        exposed_kinded_blocks(&[(grant, &block_self)]),
+        Vec::<String>::new()
+    );
+    let authenticated_only = block_self.replacen(
+        "FOR INSERT TO authenticated, delegated",
+        "FOR INSERT TO authenticated",
+        1,
+    );
+    assert_eq!(
+        exposed_kinded_blocks(&[(grant, &authenticated_only)]),
+        ["block_self()"]
+    );
 }
