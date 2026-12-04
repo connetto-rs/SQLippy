@@ -118,6 +118,7 @@ mod consumed_key_support;
 mod credential_support;
 mod cte_support;
 mod datetime_support;
+mod documentation_support;
 mod existence_oracle_support;
 mod expression_site_support;
 mod external_key_support;

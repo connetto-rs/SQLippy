@@ -157,3 +157,5 @@ mod current_time_equality;
 pub use current_time_equality::CurrentTimeEquality;
 mod session_time_zone_dependence;
 pub use session_time_zone_dependence::SessionTimeZoneDependence;
+mod duplicate_table_doc;
+pub use duplicate_table_doc::DuplicateTableDoc;
