@@ -44,3 +44,5 @@ mod closed_set_as_text;
 pub use closed_set_as_text::ClosedSetAsText;
 mod homogeneous_column;
 pub use homogeneous_column::HomogeneousColumn;
+mod missing_column_doc;
+pub use missing_column_doc::MissingColumnDoc;
