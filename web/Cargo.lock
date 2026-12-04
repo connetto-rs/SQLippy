@@ -3043,7 +3043,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c6174ef37bcbb51ee2ef24032d03e45a6674b202"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#566710124f4543117d1d60459e95f61192d25bbf"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3105,7 +3105,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#140ff042897f7deb18f1bbcfc53c49a39a976180"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
 dependencies = [
  "log",
  "recursive",
@@ -3115,7 +3115,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#c7a0bf0758357b92b1d7c8dfe8dc11671d438ed0"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#7a97a5a642f3ad493cf4840fc131ad8c4421c15a"
 dependencies = [
  "recursive",
  "seahash",
@@ -3128,7 +3128,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#279a42e62745f5393e3c748ea8aee9408143f86b"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#a0e109d9276ab1d4d78060143a0a8b1253293bd7"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3162,7 +3162,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#140ff042897f7deb18f1bbcfc53c49a39a976180"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
 dependencies = [
  "proc-macro2",
  "quote",

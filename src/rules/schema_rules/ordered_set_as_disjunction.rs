@@ -18,7 +18,7 @@ use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        closed_set_support::{CheckedRows, closed_set},
+        closed_set_support::closed_set,
         literal_support::text_literal,
         not_in_support::{factors, null_extended},
         null_support::may_hold_null,
@@ -28,6 +28,7 @@ use crate::{
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
+use sql_traits::structs::CheckedRows;
 
 schema_rule!(
     /// Struct defining a rule that reports a disjunction of equalities

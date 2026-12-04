@@ -142,6 +142,7 @@ mod superkey_primary_keys;
 mod table_name_dispatches;
 mod tenant_local_references;
 mod tenant_unique_constraints;
+mod text_length_checks;
 mod text_references;
 mod trigger_filters_in_body;
 mod type_name_case_collisions;
