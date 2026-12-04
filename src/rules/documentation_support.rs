@@ -6,11 +6,13 @@
 pub(crate) fn repeated_documentation<T: Copy>(mut documented: Vec<(T, &str)>) -> Vec<(T, T)> {
     documented.sort_by(|left, right| left.1.split_whitespace().cmp(right.1.split_whitespace()));
     let mut repeats = Vec::new();
-    for group in
-        documented.chunk_by(|left, right| left.1.split_whitespace().eq(right.1.split_whitespace()))
-    {
-        if let Some(((first, _), later)) = group.split_first() {
-            repeats.extend(later.iter().map(|&(item, _)| (item, *first)));
+    let mut earliest: Option<(T, &str)> = None;
+    for (item, documentation) in documented {
+        match earliest {
+            Some((first, text)) if text.split_whitespace().eq(documentation.split_whitespace()) => {
+                repeats.push((item, first));
+            }
+            _ => earliest = Some((item, documentation)),
         }
     }
     repeats
