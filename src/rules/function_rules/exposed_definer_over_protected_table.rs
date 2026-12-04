@@ -72,6 +72,7 @@ use crate::{
             called, listed_arguments, plain, positional_arguments, relation_arguments,
         },
         literal_support::literal,
+        not_in_support::{factors, null_extended},
         null_support::may_hold_null,
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
@@ -313,9 +314,15 @@ use super::plpgsql_ambiguous_name::collision;
 /// outer filters, since a row passing it exists, and `x IN (SELECT y …)`
 /// holds `x` equal to `y`. A query nested in a condition of a `WHERE` is
 /// filtered by the other conditions of that `WHERE` too, since its outcome
-/// reaches the result only for outer rows passing them. A column the
-/// filters fix with `=` to a literal stands for that literal in a row
-/// tested with `IN` against a set, and the literal for the column.
+/// reaches the result only for outer rows passing them. The read of the
+/// query a condition of a `WHERE` tests `x IN` or `x NOT IN` holds `x`
+/// equal to the `y` it projects too, each field of a row with the column at
+/// its position, when the query is one `SELECT` limiting no row and both
+/// are columns of stored tables no row holds `NULL` in that no outer join
+/// extends with nulls, since only the rows whose `y` equals `x` decide the
+/// test. A column the filters fix with `=` to a literal stands for that
+/// literal in a row tested with `IN` against a set, and the literal for
+/// the column.
 ///
 /// A read whose columns reach, unchanged and in order, the result of a
 /// function that is not `VOLATILE` and returns a set, through `UNION` arms
@@ -746,7 +753,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         self.read_body(
             function,
             |query| Lineage::of(function, query),
-            |reads, query| reads.confines_query(query, &[], &[]),
+            |reads, query| reads.confines_query(query, &[], &[], &[]),
         )
         .map(|confined| confined.is_some_and(|confined| confined.iter().all(|read| *read)))
     }
@@ -1044,7 +1051,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 Statement::Query(Box::new(query)),
                 path,
                 &|_| Lineage::default(),
-                &mut |reads, query| reads.confines_query(query, &[], &[]),
+                &mut |reads, query| reads.confines_query(query, &[], &[], &[]),
             )?;
             if confined != Some(true) {
                 return Ok(false);
@@ -2712,12 +2719,14 @@ struct Maintenance {
 impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// Whether `query` and every query nested in it confine their reads,
     /// where `held` holds for every outer row the result of `query` reaches
-    /// the function's result through and `owners` are the queries around it
-    /// whose `WITH` holds items in reach.
+    /// the function's result through, each pair of `tested` holds a value
+    /// tested `IN` `query` equal to the column `query` projects for it, and
+    /// `owners` are the queries around it whose `WITH` holds items in reach.
     fn confines_query(
         &mut self,
         query: &Query,
         held: &[&Expr],
+        tested: &[(&Expr, &Expr)],
         owners: &[&Query],
     ) -> Result<bool, LookupError> {
         let mut owners = owners.to_vec();
@@ -2726,7 +2735,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         }
         self.items.enter(query);
         let confined = match self.confines_nested(query, held, &owners) {
-            Ok(true) => self.confines(&query.body, held, &owners, &query.locks),
+            Ok(true) => self.confines(&query.body, held, tested, &owners, &query.locks),
             other => other,
         };
         self.items.leave(query);
@@ -2735,7 +2744,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
 
     /// Whether each query nested directly in `query` confines its reads. One
     /// in a condition of a `WHERE` also holds the other conditions of that
-    /// `WHERE`, since the outer row passes them whenever its outcome counts.
+    /// `WHERE`, since the outer row passes them whenever its outcome counts,
+    /// and one an `IN` of a `WHERE` tests a value against the pairs
+    /// [`Self::tested_pairs`] finds.
     fn confines_nested(
         &mut self,
         query: &Query,
@@ -2744,12 +2755,18 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     ) -> Result<bool, LookupError> {
         let mut beside = Vec::new();
         conditions_beside(&query.body, &mut beside);
+        let mut tests = Vec::new();
+        in_tests(&query.body, &mut tests);
         let outcome = nested_queries(query, 1, |nested| {
             let mut within = held.to_vec();
             if let Some((_, others)) = beside.iter().find(|(at, _)| ptr::eq(*at, nested)) {
                 within.extend_from_slice(others);
             }
-            match self.confines_query(nested, &within, owners) {
+            let tested = match self.tested_pairs(&tests, nested) {
+                Ok(tested) => tested,
+                Err(error) => return ControlFlow::Break(Some(error)),
+            };
+            match self.confines_query(nested, &within, &tested, owners) {
                 Ok(true) => ControlFlow::Continue(()),
                 Ok(false) => ControlFlow::Break(None),
                 Err(error) => ControlFlow::Break(Some(error)),
@@ -2762,23 +2779,84 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         }
     }
 
+    /// Each value and the column `nested` projects for it that the `IN` of
+    /// `tests` over `nested` compares, when `nested` is one `SELECT` limiting
+    /// no row and the value is a column holding a value on every row of the
+    /// `SELECT` testing it, as [`Self::holds_value`] reads it. For such a
+    /// value only the rows of `nested` projecting a column equal to it can
+    /// decide the test, whether it holds or is negated, once the column
+    /// holds a value too, so the read of `nested` holds the two equal.
+    fn tested_pairs<'t>(
+        &self,
+        tests: &[(&'t Select, &'t Expr)],
+        nested: &Query,
+    ) -> Result<Vec<(&'t Expr, &'t Expr)>, LookupError> {
+        let Some((select, test, found)) = tests.iter().find_map(|&(select, test)| match test {
+            Expr::In {
+                target: InTarget::Subquery(set),
+                ..
+            } if ptr::eq(set.as_ref(), nested) && limits_nothing(set) => match set.body.as_ref() {
+                SetExpr::Select(found) => Some((select, test, found.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        }) else {
+            return Ok(Vec::new());
+        };
+        let mut pairs = Vec::new();
+        for (value, column) in carried_pairs(test, found) {
+            if self.holds_value(&select.from, value)? {
+                pairs.push((value, column));
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// Whether the column `reference` names holds a value on every row the
+    /// `FROM` items `from` yield, as a column of a stored table among them
+    /// that no row holds `NULL` in, as [`may_hold_null`] reads it, and that
+    /// no outer join among them extends with nulls.
+    fn holds_value(&self, from: &[TableWithJoins], reference: &Expr) -> Result<bool, LookupError> {
+        let Some((ColumnDefinition::Base { column, .. }, binding)) =
+            self.context.reference(reference).ok().flatten()
+        else {
+            return Ok(false);
+        };
+        let Some(entry) = binding.entry() else {
+            return Ok(false);
+        };
+        let factor = entry.factor();
+        let Some(joined) = from.iter().find(|joined| {
+            factors(joined)
+                .into_iter()
+                .any(|found| ptr::eq(found, factor))
+        }) else {
+            return Ok(false);
+        };
+        Ok(self.stored(factor)?.is_some()
+            && !null_extended(joined, factor, false)
+            && !self.body.confinement.may_hold_null(column)?)
+    }
+
     /// Whether every `SELECT` of `body`, outside nested queries, confines its
     /// reads and the locks `locks` takes on its rows, a body that writes or
     /// reads `TABLE` never, nor one locking the rows of a set operation, a
-    /// parenthesized query or a `VALUES` list.
+    /// parenthesized query or a `VALUES` list. The pairs of `tested` hold for
+    /// a `SELECT` body.
     fn confines(
         &self,
         body: &SetExpr,
         held: &[&Expr],
+        tested: &[(&Expr, &Expr)],
         owners: &[&Query],
         locks: &[LockClause],
     ) -> Result<bool, LookupError> {
         match body {
-            SetExpr::Select(select) => self.confines_select(select, held, owners, locks),
+            SetExpr::Select(select) => self.confines_select(select, held, tested, owners, locks),
             _ if !locks.is_empty() => Ok(false),
             SetExpr::SetOperation { left, right, .. } => {
-                Ok(self.confines(left, held, owners, &[])?
-                    && self.confines(right, held, owners, &[])?)
+                Ok(self.confines(left, held, &[], owners, &[])?
+                    && self.confines(right, held, &[], owners, &[])?)
             }
             SetExpr::Query(_) | SetExpr::Values(_) => Ok(true),
             _ => Ok(false),
@@ -2787,7 +2865,8 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
 
     /// Whether each relation with row-level security a `SELECT` reads is
     /// confined by the filters that drop its rows, the conditions `held` of
-    /// the outer rows, and what the sets they test its columns against tell.
+    /// the outer rows, the values `tested` holds equal to its columns, and
+    /// what the sets they test its columns against tell.
     /// A relation `locks` locks has to be a stored table, and one with
     /// row-level security has its rows admitted by each caller's gates for
     /// a locking `SELECT`, which every caller holds `UPDATE` on a column of,
@@ -2796,10 +2875,11 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         &self,
         select: &Select,
         held: &[&Expr],
+        tested: &[(&Expr, &Expr)],
         owners: &[&Query],
         locks: &[LockClause],
     ) -> Result<bool, LookupError> {
-        let filters = self.filters(select, held, owners)?;
+        let filters = self.filters(select, held, tested, owners)?;
         let inserted = self
             .inserted
             .as_ref()
@@ -3115,14 +3195,23 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         Ok(Some(assigned))
     }
 
-    /// The filters of `select`, with the conditions `held` of the outer rows
-    /// and the queries `owners` around it whose `WITH` holds items in reach.
+    /// The filters of `select`, with the conditions `held` of the outer rows,
+    /// the pairs of `tested` whose column holds a value on every row of
+    /// `select`, as [`Self::holds_value`] reads it, and the queries `owners`
+    /// around it whose `WITH` holds items in reach.
     fn filters<'e>(
         &self,
         select: &'e Select,
         held: &'e [&'e Expr],
+        tested: &[(&'e Expr, &'e Expr)],
         owners: &[&'e Query],
     ) -> Result<Filters<'e>, LookupError> {
+        let mut kept = Vec::with_capacity(tested.len());
+        for &(value, column) in tested {
+            if self.holds_value(&select.from, column)? {
+                kept.push((value, column));
+            }
+        }
         let filter: Vec<&Expr> = select.selection.iter().flat_map(conjuncts).collect();
         let mut sources = self.sources(select, owners);
         let found: Vec<&Select> = filter
@@ -3159,6 +3248,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         }
         Ok(Filters {
             held,
+            tested: kept,
             filter,
             witnessed,
             sources,
@@ -3216,9 +3306,13 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             sources: &filters.sources,
         };
         let dropping = filters.dropping(&resolver, position);
-        let mut equalities = Equalities::of(&resolver, &dropping, position, |condition| {
-            self.found_select(condition, &filters.owners, true)
-        })?;
+        let mut equalities = Equalities::of(
+            &resolver,
+            &dropping,
+            &filters.tested,
+            position,
+            |condition| self.found_select(condition, &filters.owners, true),
+        )?;
         equalities.follow_keys(
             self.body.confinement.database,
             &self.stored_relations(filters)?,
@@ -4244,7 +4338,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let mut found = Vec::new();
         for condition in &filters.filter {
             if let Some(select) = self.found_select(condition, &filters.owners, true) {
-                found.push(self.filters(select, &[], owners)?);
+                found.push(self.filters(select, &[], &[], owners)?);
             }
         }
         for scope in iter::once(filters).chain(&found) {
@@ -4648,7 +4742,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         }) else {
             return Ok(None);
         };
-        let filters = self.filters(select, &[], &[])?;
+        let filters = self.filters(select, &[], &[], &[])?;
         let stated = self.stated(&filters, from, position)?;
         let relation = relation_at(from, position);
         let mut filter = Vec::new();
@@ -4750,7 +4844,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         let relation = relation_at(from, position);
         let database = self.body.confinement.database;
         if let Some(table) = self.stored(relation)? {
-            let filters = self.filters(select, &[], owners)?;
+            let filters = self.filters(select, &[], &[], owners)?;
             let Stated {
                 resolver,
                 equalities,
@@ -5533,6 +5627,51 @@ fn conditions_beside<'q>(body: &'q SetExpr, beside: &mut Vec<(*const Query, Vec<
     }
 }
 
+/// Pushes onto `found` each `IN` over a subquery that a condition of the
+/// `WHERE` of a `SELECT` of `body` makes through `AND`, `OR`, `NOT` and
+/// parentheses, with that `SELECT`.
+fn in_tests<'q>(body: &'q SetExpr, found: &mut Vec<(&'q Select, &'q Expr)>) {
+    /// Pushes the tests `condition` of `select` makes.
+    fn within<'q>(
+        select: &'q Select,
+        condition: &'q Expr,
+        found: &mut Vec<(&'q Select, &'q Expr)>,
+    ) {
+        match condition {
+            Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr: inner,
+            } => within(select, inner, found),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And | BinaryOperator::Or,
+                right,
+            } => {
+                within(select, left, found);
+                within(select, right, found);
+            }
+            Expr::In {
+                target: InTarget::Subquery(_),
+                ..
+            } => found.push((select, condition)),
+            _ => {}
+        }
+    }
+    match body {
+        SetExpr::Select(select) => {
+            if let Some(selection) = &select.selection {
+                within(select, selection, found);
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            in_tests(left, found);
+            in_tests(right, found);
+        }
+        _ => {}
+    }
+}
+
 /// Hands `each` every query of `node` that `depth` of its queries enclose,
 /// until `each` breaks.
 fn nested_queries<N: Visit + ?Sized, B>(
@@ -5623,33 +5762,37 @@ impl<'r> Node<'r> {
 impl<'r> Equalities<'r> {
     /// The classes the conditions `a.x = b.y`, `a.x IN (SELECT b.y …)` and
     /// `(a.x, a.z) IN (SELECT b.y, b.w …)` among `filters` form, the query
-    /// of an `IN` as `found` reads it, with those the `USING` joins `resolver` reads
-    /// form for the relation at `position` of its `FROM` item. A `USING`
-    /// join holds the merged column equal to the column of each relation it
-    /// merges whose row is present, and the column of its first join equal
-    /// on both sides wherever that join drops rows of the relation.
+    /// of an `IN` as `found` reads it, and the pairs of `tested` form, with
+    /// those the `USING` joins `resolver` reads form for the relation at
+    /// `position` of its `FROM` item. A `USING` join holds the merged column
+    /// equal to the column of each relation it merges whose row is present,
+    /// and the column of its first join equal on both sides wherever that
+    /// join drops rows of the relation.
     fn of<'x, DB: DatabaseLike>(
         resolver: &Resolver<'r, '_, '_, DB>,
         filters: &[(Clause, &'x Expr)],
+        tested: &[(&'x Expr, &'x Expr)],
         position: usize,
         found: impl Fn(&'x Expr) -> Option<&'x Select>,
     ) -> Result<Self, LookupError> {
         let mut equalities = Self::default();
+        let mut pairs = tested.to_vec();
         for &(_, filter) in filters {
-            let pairs = match unnested(filter) {
-                Expr::In { .. } => match found(filter) {
-                    Some(select) => carried_pairs(filter, select),
-                    None => continue,
-                },
-                equality => equated(equality),
-            };
-            for (left, right) in pairs {
-                if let (Some((left, kind)), Some((right, other))) =
-                    (resolver.equated(left)?, resolver.equated(right)?)
-                    && kind == other
-                {
-                    equalities.link(left, right);
+            match unnested(filter) {
+                Expr::In { .. } => {
+                    if let Some(select) = found(filter) {
+                        pairs.extend(carried_pairs(filter, select));
+                    }
                 }
+                equality => pairs.extend(equated(equality)),
+            }
+        }
+        for (left, right) in pairs {
+            if let (Some((left, kind)), Some((right, other))) =
+                (resolver.equated(left)?, resolver.equated(right)?)
+                && kind == other
+            {
+                equalities.link(left, right);
             }
         }
         let from = resolver.from;
@@ -5847,6 +5990,10 @@ enum Clause {
 /// The filters of a `SELECT`, with the conditions held of its outer rows.
 struct Filters<'e> {
     held: &'e [&'e Expr],
+    /// Each value an `IN` tests against the rows of the `SELECT` with the
+    /// column it projects for it, held equal as [`Reads::tested_pairs`]
+    /// finds them.
+    tested: Vec<(&'e Expr, &'e Expr)>,
     /// The conjuncts of the `WHERE`.
     filter: Vec<&'e Expr>,
     /// The conjuncts of the `WHERE` of each query an `EXISTS` or `IN` of

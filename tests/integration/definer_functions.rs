@@ -5056,6 +5056,170 @@ fn a_semi_join_carries_its_filter_to_the_outer_column_it_equates() {
     );
 }
 
+#[test]
+fn a_negated_in_holds_its_value_equal_to_the_column_it_reads_when_neither_holds_null() {
+    let function = |name: &str, notes: &str, filter: &str, tested: &str, read: &str| {
+        let tested = tested.replace(
+            "SET",
+            &format!("(SELECT kept.organization_id FROM public.{read})"),
+        );
+        format!(
+            "CREATE FUNCTION {name}() RETURNS SETOF INT
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT note.id FROM public.{notes} note WHERE {filter} AND {tested} $$;"
+        )
+    };
+    let either = "(note.organization_id > 0 OR note.organization_id IS NULL)";
+    let negated = "note.organization_id NOT IN SET";
+    assert_eq!(
+        exposed_to_app(&format!(
+            "CREATE TABLE unvalued_notes (id INT NOT NULL, organization_id INT);
+             CREATE TABLE valued_notes (id INT NOT NULL, organization_id INT NOT NULL);
+             CREATE TABLE kept (organization_id INT NOT NULL);
+             CREATE TABLE loose (organization_id INT);
+             ALTER TABLE kept ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE loose ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON unvalued_notes, valued_notes, kept, loose TO app;
+             CREATE POLICY positive_kept ON kept FOR SELECT TO app
+               USING (organization_id > 0 OR organization_id IS NULL);
+             CREATE POLICY positive_loose ON loose FOR SELECT TO app
+               USING (organization_id > 0);
+             {}{}{}{}{}{}{}{}",
+            function("not_in", "valued_notes", either, negated, "kept"),
+            function(
+                "plain_in",
+                "valued_notes",
+                either,
+                "note.organization_id IN SET",
+                "kept"
+            ),
+            function(
+                "negated_in",
+                "valued_notes",
+                either,
+                "NOT (note.organization_id IN SET)",
+                "kept"
+            ),
+            function(
+                "row_not_in",
+                "valued_notes",
+                either,
+                "(note.organization_id, note.id) NOT IN
+                   (SELECT kept.organization_id, kept.organization_id FROM public.kept)",
+                "kept"
+            ),
+            function("nullable_value", "unvalued_notes", either, negated, "kept"),
+            function(
+                "nullable_column",
+                "valued_notes",
+                "note.organization_id > 0",
+                negated,
+                "loose kept"
+            ),
+            function("limited", "valued_notes", either, negated, "kept LIMIT 1"),
+            function(
+                "left_joined",
+                "valued_notes",
+                either,
+                negated,
+                "valued_notes other LEFT JOIN public.kept ON kept.organization_id = other.id"
+            ),
+        )),
+        [
+            "left_joined()",
+            "limited()",
+            "nullable_column()",
+            "nullable_value()"
+        ]
+    );
+}
+
+#[test]
+fn a_negated_row_in_carries_the_outer_exclusion_to_the_rows_it_reads() {
+    let caller = "(SELECT authz.caller_id())";
+    let organization = "(permission.namespace_id, permission.organization_id)";
+    let unblocked =
+        format!("NOT ({organization} IN (SELECT * FROM authz.blocking_organizations()))");
+    let granted = |name: &str, filter: &str| {
+        format!(
+            "CREATE FUNCTION authz.{name}() RETURNS SETOF INT
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT permission.resource_id FROM public.user_grants permission
+                 WHERE permission.user_id = {caller} AND {filter} $$;
+             GRANT EXECUTE ON FUNCTION authz.{name}() TO app;"
+        )
+    };
+    let deactivated = format!(
+        "NOT ({organization} IN (SELECT membership.namespace_id, membership.organization_id
+           FROM public.memberships membership
+           WHERE membership.user_id = {caller} AND membership.deactivated))"
+    );
+    let correlated = "NOT EXISTS (SELECT 1 FROM public.memberships membership
+           WHERE membership.namespace_id = permission.namespace_id
+             AND membership.organization_id = permission.organization_id
+             AND membership.user_id = permission.user_id AND membership.deactivated)";
+    let deployment = Deployment::default()
+        .with_app_role("app")
+        .with_credential("authz.caller_id()")
+        .expect("credential parses");
+    assert_eq!(
+        exposed(
+            deployment,
+            &format!(
+                "CREATE ROLE app NOLOGIN;
+                 CREATE SCHEMA authz;
+                 ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+                 CREATE FUNCTION authz.caller_id() RETURNS INT
+                   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+                   AS $$ SELECT NULLIF(current_setting('app.user_id', true), '')::INT $$;
+                 CREATE TABLE blocks (namespace_id INT NOT NULL, organization_id INT NOT NULL,
+                   user_id INT NOT NULL);
+                 CREATE TABLE memberships (namespace_id INT NOT NULL, organization_id INT NOT NULL,
+                   user_id INT NOT NULL, deactivated BOOLEAN NOT NULL);
+                 CREATE TABLE user_grants (namespace_id INT NOT NULL, organization_id INT NOT NULL,
+                   resource_id INT NOT NULL, user_id INT NOT NULL);
+                 ALTER TABLE blocks ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE user_grants ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON blocks, memberships, user_grants TO app;
+                 CREATE FUNCTION authz.blocking_organizations()
+                   RETURNS TABLE (namespace_id INT, organization_id INT)
+                   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                     SELECT block.namespace_id, block.organization_id FROM public.blocks block
+                     WHERE block.user_id = {caller} $$;
+                 GRANT EXECUTE ON FUNCTION authz.caller_id() TO app;
+                 GRANT EXECUTE ON FUNCTION authz.blocking_organizations() TO app;
+                 CREATE POLICY blocks_select ON blocks FOR SELECT TO app
+                   USING (user_id = {caller});
+                 CREATE POLICY memberships_select ON memberships FOR SELECT TO app
+                   USING (user_id = {caller});
+                 CREATE POLICY memberships_blocked ON memberships AS RESTRICTIVE FOR SELECT TO app
+                   USING (NOT ((namespace_id, organization_id)
+                     IN (SELECT * FROM authz.blocking_organizations())));
+                 CREATE POLICY user_grants_select ON user_grants FOR SELECT TO app
+                   USING (user_id = {caller});
+                 CREATE POLICY user_grants_blocked ON user_grants AS RESTRICTIVE FOR SELECT TO app
+                   USING (NOT ((namespace_id, organization_id)
+                     IN (SELECT * FROM authz.blocking_organizations())));
+                 {}{}{}",
+                granted("correlated", &format!("{unblocked} AND {correlated}")),
+                granted("negated_in", &format!("{unblocked} AND {deactivated}")),
+                granted(
+                    "swapped",
+                    &format!(
+                        "{unblocked} AND {}",
+                        deactivated.replace(
+                            "membership.namespace_id, membership.organization_id",
+                            "membership.organization_id, membership.namespace_id"
+                        )
+                    )
+                ),
+            ),
+        ),
+        ["swapped()"]
+    );
+}
+
 /// Teams of organizations whose members hold memberships, `keys` declaring
 /// the keys of `teams` and `deferral` closing the key of `team_members` onto
 /// it, with a team administrator helper that excludes blocked organizations.
