@@ -20,9 +20,10 @@ use crate::{
     rules::{
         cte_support::stored_table,
         key_support::{identifying_keys, key_pairs},
-        plpgsql_flow_support::plpgsql_block,
         policy_support::{only_equalities, unnested},
-        trigger_support::{fires_for_clients, record_field, row_trigger, shadows_record, stored},
+        trigger_support::{
+            fires_for_clients, record_field, row_trigger, shadows_record, stored, trigger_block,
+        },
     },
     traits::{Constrainer, ForeignKeyRule, GenericConstrainer, Reporter},
 };
@@ -215,7 +216,7 @@ fn deletes_parent_after_delete<DB: DatabaseLike>(
         }
         let Some((function, block)) = trigger
             .function(database)
-            .and_then(|function| Some((function, plpgsql_block(function)?)))
+            .and_then(|function| Some((function, trigger_block(function, trigger)?)))
         else {
             continue;
         };

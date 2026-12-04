@@ -15,9 +15,8 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         guarded_parent_support::{Parent, always_runs},
-        plpgsql_flow_support::plpgsql_block,
         policy_support::{Command, Stage, applied, applies_to, held_by_name, is_tautology},
-        trigger_support::{fires_for_clients, fires_on_insert, row_trigger},
+        trigger_support::{fires_for_clients, fires_on_insert, row_trigger, trigger_block},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
@@ -169,7 +168,9 @@ fn minted<DB: DatabaseLike>(
             && fires_on_insert(trigger)
             && trigger.condition().is_none()
             && fires_for_clients(database, trigger)?
-            && let Some(block) = trigger.function(database).and_then(plpgsql_block)
+            && let Some(block) = trigger
+                .function(database)
+                .and_then(|function| trigger_block(function, trigger))
             && always_runs(&block, "new", |statement| parent.inserts(statement, !after))
             && (after || (parent.guarded(true)? && parent.settled()? && parent.kept()?))
         {

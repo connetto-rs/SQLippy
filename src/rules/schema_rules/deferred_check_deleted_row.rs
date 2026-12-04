@@ -23,11 +23,11 @@ use crate::{
         function_body_support::parameter,
         guarded_parent_support::sole_relation,
         key_support::equality_keys,
-        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
         policy_support::{equalities, sql_query_body, unnested},
         trigger_support::{
             evaluated, fires_on_insert, fires_on_update, new_field, row_trigger, stored,
-            triggers_with_functions,
+            trigger_block, triggers_with_functions,
         },
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -406,7 +406,7 @@ impl<DB: DatabaseLike> SchemaRule for DeferredCheckDeletedRow<DB> {
             if !deferrable || !fires_with_new || !row_trigger(trigger, TriggerPeriod::After) {
                 continue;
             }
-            let Some(block) = plpgsql_block(function) else {
+            let Some(block) = trigger_block(function, trigger) else {
                 continue;
             };
             let Relation::Table(table) = trigger.relation(database)? else {

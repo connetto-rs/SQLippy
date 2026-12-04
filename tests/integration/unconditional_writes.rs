@@ -265,6 +265,15 @@ fn an_insert_whose_guarded_before_write_mints_the_key_is_not_reported() {
             "DELETE FROM grantees WHERE id = OLD.id;",
             "DELETE FROM grantees WHERE (id, kind) = (OLD.id, OLD.kind);",
         )],
+        &[(
+            "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO NOTHING;",
+            "IF TG_WHEN = 'BEFORE' THEN
+               INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO NOTHING;
+             ELSE
+               INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind)
+                 ON CONFLICT (id, kind) DO UPDATE SET kind = EXCLUDED.kind;
+             END IF;",
+        )],
     ] {
         assert_eq!(
             reported(&guarded_insert(edits)),
@@ -322,6 +331,15 @@ fn an_insert_whose_guarded_before_write_may_adopt_a_parent_is_reported() {
         &[(
             "DEFERRABLE INITIALLY DEFERRED",
             "DEFERRABLE INITIALLY IMMEDIATE",
+        )],
+        &[(
+            "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO NOTHING;",
+            "IF TG_WHEN = 'AFTER' THEN
+               INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO NOTHING;
+             ELSE
+               INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind)
+                 ON CONFLICT (id, kind) DO UPDATE SET kind = EXCLUDED.kind;
+             END IF;",
         )],
     ] {
         assert_eq!(reported(&guarded_insert(edits)), ["users.i"], "{edits:?}");

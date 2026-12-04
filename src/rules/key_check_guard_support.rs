@@ -27,11 +27,11 @@ use crate::{
         expression_site_support::is_null_literal,
         function_reach_support::keyword_arguments,
         key_support::key_pairs,
-        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
         policy_support::{acting, client_roles, sets_only_search_path},
         trigger_support::{
             Written, evaluated, fires_for_clients, names_record, new_field, new_field_write,
-            new_fields_as_columns, row, row_trigger, shadows_new, stored,
+            new_fields_as_columns, row, row_trigger, shadows_new, stored, trigger_block,
         },
     },
 };
@@ -114,7 +114,7 @@ pub(crate) fn key_check<DB: DatabaseLike>(
         let Some(function) = trigger.function(database) else {
             return unguarded;
         };
-        let Some(block) = plpgsql_block(function) else {
+        let Some(block) = trigger_block(function, trigger) else {
             return unguarded;
         };
         let reading = guard.read(trigger.condition(), &block);

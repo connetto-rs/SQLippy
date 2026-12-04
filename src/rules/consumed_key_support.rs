@@ -26,7 +26,7 @@ use crate::{
         function_reach_support::Reach,
         guarded_parent_support::{always_runs_unless, lone_select, qualified},
         key_support::{checked_whenever_set, equality_keys, key_pairs},
-        plpgsql_flow_support::{FlowState, FlowVisitor, Untracked, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, Untracked, walk_block},
         policy_read_support::reads_every_row,
         policy_support::{
             acting, client_roles, conjuncts, equated, is_column_reference, is_contradiction,
@@ -34,7 +34,7 @@ use crate::{
         },
         trigger_support::{
             WritesTable, evaluated, fires_for_clients, fires_on_insert, names_new_field, new_field,
-            new_fields_as_columns, row, row_trigger, stored, stored_parts,
+            new_fields_as_columns, row, row_trigger, stored, stored_parts, trigger_block,
         },
     },
 };
@@ -154,7 +154,7 @@ pub(crate) fn consumptions<'db, DB: DatabaseLike>(
         };
         let Some((function, block)) = trigger
             .function(database)
-            .and_then(|function| Some((function, plpgsql_block(function)?)))
+            .and_then(|function| Some((function, trigger_block(function, trigger)?)))
         else {
             continue;
         };
@@ -836,7 +836,7 @@ fn reissue_refused<DB: DatabaseLike>(
         }
         let Some((function, block)) = trigger
             .function(database)
-            .and_then(|function| Some((function, plpgsql_block(function)?)))
+            .and_then(|function| Some((function, trigger_block(function, trigger)?)))
         else {
             continue;
         };

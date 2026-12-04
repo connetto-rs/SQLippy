@@ -14,9 +14,10 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         function_reach_support::Reach,
-        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
         trigger_support::{
-            WritesElsewhere, evaluated, fires_on_update, row, row_trigger, triggers_with_functions,
+            WritesElsewhere, evaluated, fires_on_update, row, row_trigger, trigger_block,
+            triggers_with_functions,
         },
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -161,7 +162,7 @@ impl<DB: DatabaseLike> SchemaRule for UnfilteredChangeTrigger<DB> {
             {
                 continue;
             }
-            let Some(block) = plpgsql_block(function) else {
+            let Some(block) = trigger_block(function, trigger) else {
                 continue;
             };
             let (Relation::Table(table) | Relation::ForeignTable(table)) =

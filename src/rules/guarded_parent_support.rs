@@ -20,9 +20,7 @@ use sqlparser::ast::{
     Statement, TableFactor, TableInheritance, TableObject, TriggerEvent, TriggerPeriod,
     UnaryOperator, Visit,
 };
-use sqlparser_plpgsql::embedded::{
-    AliasTarget, Block, DeclarationKind, Loop, LoopControl, Node, NodeKind, Target,
-};
+use sqlparser_plpgsql::embedded::{Block, Loop, Node, NodeKind};
 
 use crate::rules::{
     closed_set_support::{Identity, checked_values, identity, kept_literal},
@@ -30,12 +28,13 @@ use crate::rules::{
     function_reach_support::Reach,
     key_support::{KeyPairs, equality_keys, key_pairs, no_inheritors},
     null_support::may_hold_null,
-    plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+    plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
     policy_read_support::reads_every_row,
     policy_support::{conjuncts, equated, only_equalities},
     trigger_support::{
-        WritesTable, Written, evaluated, fires_for_clients, fires_on_insert, names_record,
-        new_field_write, row, row_trigger, stored, stored_parts,
+        WritesTable, Written, evaluated, fires_for_clients, fires_on_insert, loop_writes,
+        names_record, names_row, new_field_write, row, row_trigger, shadows_record, stored,
+        stored_parts, trigger_block, written_targets,
     },
 };
 
@@ -221,7 +220,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                     .is_none_or(|condition| self.holds(condition))
                 && fires_for_clients(self.database, trigger)?
                 && let Some(function) = trigger.function(self.database)
-                && let Some(block) = plpgsql_block(function)
+                && let Some(block) = trigger_block(function, trigger)
             {
                 let mut guard = Guard {
                     parent: self,
@@ -284,7 +283,9 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                     .deferral()
                     .is_none_or(|deferral| deferral == ConstraintDeferral::NotDeferrable)
                 && fires_for_clients(self.database, trigger)?
-                && let Some(block) = trigger.function(self.database).and_then(plpgsql_block)
+                && let Some(block) = trigger
+                    .function(self.database)
+                    .and_then(|function| trigger_block(function, trigger))
                 && always_runs(&block, "new", |statement| self.inserts_or_finds(statement))
             {
                 return Ok(true);
@@ -387,7 +388,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                 continue;
             };
             if !reads_every_row(self.database, function, self.referenced)?
-                || !plpgsql_block(function).is_some_and(|block| {
+                || !trigger_block(function, trigger).is_some_and(|block| {
                     always_runs(&block, "old", |statement| self.deletes(statement))
                 })
             {
@@ -904,7 +905,7 @@ impl<DB: DatabaseLike> FlowVisitor for Guard<'_, '_, DB> {
     type State = Checked;
 
     fn enter(&mut self, block: &Block, _state: &mut Checked) {
-        self.followed &= !shadows(block, "new");
+        self.followed &= !shadows_record(block, "new");
     }
 
     fn repeat(&mut self, repeated: &Loop, _state: &mut Checked) {
@@ -955,7 +956,7 @@ impl<S: AsRef<str>> FlowVisitor for Settles<'_, S> {
     type State = Unit;
 
     fn enter(&mut self, block: &Block, _state: &mut Unit) {
-        self.settled &= !shadows(block, "new");
+        self.settled &= !shadows_record(block, "new");
     }
 
     fn repeat(&mut self, repeated: &Loop, _state: &mut Unit) {
@@ -998,7 +999,10 @@ pub(crate) fn before_triggers_leave<DB: DatabaseLike, S: AsRef<str>>(
             && fires(trigger)
             && fires_for_clients(database, trigger)?
         {
-            let Some(block) = trigger.function(database).and_then(plpgsql_block) else {
+            let Some(block) = trigger
+                .function(database)
+                .and_then(|function| trigger_block(function, trigger))
+            else {
                 return Ok(false);
             };
             let mut settles = Settles {
@@ -1068,7 +1072,7 @@ impl<F: Fn(&Statement) -> bool, E: Fn(&Expr, bool) -> bool> FlowVisitor for Alwa
     type State = Ran;
 
     fn enter(&mut self, block: &Block, _state: &mut Ran) {
-        self.unfollowed |= shadows(block, self.record);
+        self.unfollowed |= shadows_record(block, self.record);
     }
 
     fn repeat(&mut self, repeated: &Loop, _state: &mut Ran) {
@@ -1092,54 +1096,5 @@ impl<F: Fn(&Statement) -> bool, E: Fn(&Expr, bool) -> bool> FlowVisitor for Alwa
         self.unfollowed |= written_targets(node)
             .iter()
             .any(|target| names_row(target, self.record));
-    }
-}
-
-/// Whether `block` declares a variable or an alias that hides the trigger
-/// row `record` names.
-fn shadows(block: &Block, record: &str) -> bool {
-    block.declarations.iter().any(|declaration| {
-        declaration.name == record
-            || matches!(&declaration.kind, DeclarationKind::Alias(AliasTarget::Name(name))
-                if stored_parts(name).iter().any(|part| part == record))
-    })
-}
-
-/// Whether a loop assigns the trigger row `record` names, or a part of it,
-/// on each iteration.
-fn loop_writes(repeated: &Loop, record: &str) -> bool {
-    match &repeated.control {
-        LoopControl::Range { variable, .. } | LoopControl::Cursor { variable, .. } => {
-            variable == record
-        }
-        LoopControl::Query { targets, .. }
-        | LoopControl::Dynamic { targets, .. }
-        | LoopControl::Array { targets, .. } => {
-            targets.iter().any(|target| names_row(target, record))
-        }
-        LoopControl::Unconditional | LoopControl::While(_) => false,
-    }
-}
-
-/// Whether a part of `target`'s name is the trigger row `record` names.
-fn names_row(target: &Target, record: &str) -> bool {
-    stored_parts(&target.name).iter().any(|part| part == record)
-}
-
-/// The targets a step assigns.
-fn written_targets(node: &Node) -> Vec<&Target> {
-    match &node.kind {
-        NodeKind::Assignment(assignment) => vec![&assignment.target],
-        NodeKind::Statement {
-            into: Some(into), ..
-        }
-        | NodeKind::Dynamic {
-            into: Some(into), ..
-        } => into.targets.iter().collect(),
-        NodeKind::Fetch(fetch) => fetch.targets.iter().collect(),
-        NodeKind::Diagnostics(diagnostics) => {
-            diagnostics.items.iter().map(|item| &item.target).collect()
-        }
-        _ => Vec::new(),
     }
 }
