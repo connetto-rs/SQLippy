@@ -221,20 +221,12 @@ pub(crate) fn trigger_block<F: FunctionLike, T: TriggerLike>(
     trigger: &T,
 ) -> Option<Block> {
     let mut block = plpgsql_block(function)?;
-    let timing = match trigger.timing() {
-        Some(TriggerPeriod::Before) => "BEFORE",
-        Some(TriggerPeriod::After) => "AFTER",
-        Some(TriggerPeriod::InsteadOf) => "INSTEAD OF",
-        Some(TriggerPeriod::For) | None => return Some(block),
-    };
-    let mut rebinds = Rebinds {
-        variable: "tg_when",
-        found: false,
-    };
-    walk_block(&mut rebinds, &block, Untracked);
-    if !rebinds.found {
+    if let Some(timing) = trigger.timing()
+        && !rebinds(&block, "tg_when")
+    {
+        let timing = timing.to_string();
         let decides = |condition: &Query| {
-            evaluated(condition).and_then(|condition| timing_decides(condition, timing))
+            evaluated(condition).and_then(|condition| timing_decides(condition, &timing))
         };
         prune(&mut block.statements, &decides);
         for handler in &mut block.handlers {
@@ -242,6 +234,16 @@ pub(crate) fn trigger_block<F: FunctionLike, T: TriggerLike>(
         }
     }
     Some(block)
+}
+
+/// Whether `block` declares the trigger variable `variable` or assigns it.
+fn rebinds(block: &Block, variable: &str) -> bool {
+    let mut rebinds = Rebinds {
+        variable,
+        found: false,
+    };
+    walk_block(&mut rebinds, block, Untracked);
+    rebinds.found
 }
 
 /// Finds a declaration or an assignment of the trigger variable `variable`.

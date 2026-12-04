@@ -1224,9 +1224,17 @@ fn a_supertype_row_written_on_the_branch_the_trigger_timing_takes_passes() {
             "IF NOT (TG_WHEN = 'AFTER' OR TG_WHEN = 'INSTEAD OF') THEN {UNKEYED_INSERT}
              ELSE {KEYED_INSERT} END IF;"
         ),
+        format!(
+            "IF TG_WHEN <> 'AFTER' AND TG_WHEN <> 'INSTEAD OF' THEN {UNKEYED_INSERT}
+             ELSE {KEYED_INSERT} END IF;"
+        ),
         format!("CASE WHEN TG_WHEN = 'BEFORE' THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END CASE;"),
         format!("IF TG_WHEN = 'BEFORE' THEN RETURN NEW; END IF; {KEYED_INSERT}"),
         format!("IF TG_WHEN = 'BEFORE' THEN NEW.id := 0; END IF; {KEYED_INSERT}"),
+        format!(
+            "CASE NEW.id WHEN 0 THEN IF TG_WHEN = 'BEFORE' THEN RETURN NEW; END IF; END CASE;
+             {KEYED_INSERT}"
+        ),
     ] {
         assert_eq!(
             reported(&subtyped_grantees(&[(KEYED_INSERT, &body)])),
