@@ -40,6 +40,8 @@ mod foreign_key_broken_before_repair;
 pub use foreign_key_broken_before_repair::ForeignKeyBrokenBeforeRepair;
 mod function_without_safe_search_path;
 pub use function_without_safe_search_path::FunctionWithoutSafeSearchPath;
+mod missing_function_doc;
+pub use missing_function_doc::MissingFunctionDoc;
 
 use std::borrow::Cow;
 

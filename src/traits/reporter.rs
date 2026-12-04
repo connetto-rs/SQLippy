@@ -452,6 +452,28 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         )
     }
 
+    /// Reports a violation on `relation` through the method for its kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interruption::Halted`] when the caller needs no further
+    /// violations.
+    pub fn relation(
+        &mut self,
+        relation: Relation<'_, DB>,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
+        match relation {
+            Relation::Table(table) | Relation::ForeignTable(table) => {
+                self.table(table, message, resolution)
+            }
+            Relation::View(view) => self.view(view, message, resolution),
+            Relation::MaterializedView(view) => self.materialized_view(view, message, resolution),
+            Relation::Sequence(sequence) => self.sequence(sequence, message, resolution),
+        }
+    }
+
     /// Reports a violation on a materialized view, unless an allowance for
     /// this rule names the materialized view.
     ///
