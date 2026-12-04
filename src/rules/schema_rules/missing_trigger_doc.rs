@@ -64,15 +64,15 @@ impl<DB: DatabaseLike> SchemaRule for MissingTriggerDoc<DB> {
     ) -> Result<(), Interruption> {
         for triggered in triggered_relations(database)? {
             let relation_name = triggered.name;
-            for trigger in triggered.triggers {
+            for trigger in &triggered.triggers {
                 if trigger.trigger_doc(database)?.is_some()
                     || trigger.parent_trigger(database)?.is_some()
                 {
                     continue;
                 }
                 let trigger_name = trigger.name();
-                reporter.relation(
-                    triggered.relation,
+                triggered.report(
+                    reporter,
                     format!("Trigger '{trigger_name}' on '{relation_name}' has no documentation."),
                     format!(
                         "Document trigger '{trigger_name}' with a comment block above its CREATE TRIGGER."

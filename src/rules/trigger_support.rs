@@ -6,7 +6,7 @@ use std::{borrow::Cow, ops::ControlFlow};
 use sql_traits::{
     errors::LookupError,
     structs::TriggerEnablement,
-    traits::{DatabaseLike, FunctionLike, Relation, TableLike, TriggerLike, ViewLike},
+    traits::{DatabaseLike, FunctionLike, TableLike, TriggerLike, ViewLike},
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk_mut,
 };
@@ -31,12 +31,34 @@ use crate::rules::{
     plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, walk_block},
     policy_support::is_column_reference,
 };
+use crate::{error::Interruption, traits::Reporter};
 
 /// A table or view with the triggers on it.
 pub(crate) struct TriggeredRelation<'db, DB: DatabaseLike> {
-    pub(crate) relation: Relation<'db, DB>,
+    host: Host<'db, DB>,
     pub(crate) name: &'db str,
     pub(crate) triggers: Vec<&'db DB::Trigger>,
+}
+
+/// The kind of relation PostgreSQL and SQLite let a trigger fire on.
+enum Host<'db, DB: DatabaseLike> {
+    Table(&'db DB::Table),
+    View(&'db DB::View),
+}
+
+impl<DB: DatabaseLike> TriggeredRelation<'_, DB> {
+    /// Reports a violation on the table or view the triggers are on.
+    pub(crate) fn report(
+        &self,
+        reporter: &mut Reporter<'_, DB>,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
+        match self.host {
+            Host::Table(table) => reporter.table(table, message, resolution),
+            Host::View(view) => reporter.view(view, message, resolution),
+        }
+    }
 }
 
 /// Every table and view of `database`, with the triggers on it.
@@ -46,14 +68,14 @@ pub(crate) fn triggered_relations<DB: DatabaseLike>(
     let mut relations = Vec::new();
     for table in database.tables() {
         relations.push(TriggeredRelation {
-            relation: Relation::Table(table),
+            host: Host::Table(table),
             name: table.table_name(),
             triggers: table.triggers(database)?.collect(),
         });
     }
     for view in database.views() {
         relations.push(TriggeredRelation {
-            relation: Relation::View(view),
+            host: Host::View(view),
             name: view.view_name(),
             triggers: view.triggers(database).collect(),
         });
