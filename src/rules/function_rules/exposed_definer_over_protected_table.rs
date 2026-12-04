@@ -8298,6 +8298,7 @@ fn call_of<F: FunctionLike>(function: &F, arguments: Vec<Expr>) -> Function {
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
+        keep: None,
     }
 }
 
