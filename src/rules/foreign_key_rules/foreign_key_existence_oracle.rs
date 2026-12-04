@@ -33,11 +33,12 @@ use crate::{
         function_reach_support::Reach,
         key_check_guard_support::{KeyCheck, KeyWrite, key_check, rewritten_key_columns},
         literal_support::{literal, string_value},
-        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
         policy_support::{acting, client_roles, compared_fields},
         trigger_support::{
             WritesTable, Written, evaluated, fires_for_clients, fires_on_insert, names_new_field,
             names_record, new_field_write, row_trigger, shadows_new, stored, stored_parts,
+            trigger_block,
         },
         type_support::underlying_type,
     },
@@ -475,7 +476,7 @@ impl<'a, DB: DatabaseLike> TriggerWrite<'a, DB> {
         for (trigger, always) in triggers {
             let after = trigger
                 .function(self.database)
-                .and_then(plpgsql_block)
+                .and_then(|function| trigger_block(function, trigger))
                 .is_some_and(|block| {
                     let mut flow = KeyFlow {
                         writer: self,

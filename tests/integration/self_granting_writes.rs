@@ -1204,6 +1204,68 @@ fn a_subtype_whose_supertype_row_no_trigger_writes_at_the_insert_is_reported() {
     }
 }
 
+const KEYED_INSERT: &str =
+    "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT (id, kind) DO NOTHING;";
+
+const UNKEYED_INSERT: &str =
+    "INSERT INTO grantees (id, kind) VALUES (NEW.id, NEW.kind) ON CONFLICT DO NOTHING;";
+
+#[test]
+fn a_supertype_row_written_on_the_branch_the_trigger_timing_takes_passes() {
+    for body in [
+        format!("IF TG_WHEN = 'BEFORE' THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END IF;"),
+        format!("IF 'AFTER' <> tg_when THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END IF;"),
+        format!("IF TG_WHEN = 'AFTER' THEN {KEYED_INSERT} ELSE {UNKEYED_INSERT} END IF;"),
+        format!(
+            "IF TG_WHEN IN ('BEFORE', 'INSTEAD OF') THEN {UNKEYED_INSERT}
+             ELSIF NEW.id > 0 THEN {KEYED_INSERT} ELSE {KEYED_INSERT} END IF;"
+        ),
+        format!(
+            "IF NOT (TG_WHEN = 'AFTER' OR TG_WHEN = 'INSTEAD OF') THEN {UNKEYED_INSERT}
+             ELSE {KEYED_INSERT} END IF;"
+        ),
+        format!(
+            "IF TG_WHEN <> 'AFTER' AND TG_WHEN <> 'INSTEAD OF' THEN {UNKEYED_INSERT}
+             ELSE {KEYED_INSERT} END IF;"
+        ),
+        format!("CASE WHEN TG_WHEN = 'BEFORE' THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END CASE;"),
+        format!("IF TG_WHEN = 'BEFORE' THEN RETURN NEW; END IF; {KEYED_INSERT}"),
+        format!("IF TG_WHEN = 'BEFORE' THEN NEW.id := 0; END IF; {KEYED_INSERT}"),
+        format!(
+            "CASE NEW.id WHEN 0 THEN IF TG_WHEN = 'BEFORE' THEN RETURN NEW; END IF; END CASE;
+             {KEYED_INSERT}"
+        ),
+    ] {
+        assert_eq!(
+            reported(&subtyped_grantees(&[(KEYED_INSERT, &body)])),
+            Vec::<String>::new(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_supertype_row_the_trigger_timing_may_leave_unwritten_is_reported() {
+    for body in [
+        format!("IF TG_WHEN = 'AFTER' THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END IF;"),
+        format!("IF TG_WHEN = 'after' THEN {KEYED_INSERT} ELSE {UNKEYED_INSERT} END IF;"),
+        format!(
+            "IF TG_WHEN = 'BEFORE' OR NEW.id > 0 THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END IF;"
+        ),
+        format!("CASE WHEN TG_WHEN = 'AFTER' THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END CASE;"),
+        format!(
+            "DECLARE tg_when TEXT := 'BEFORE';
+             BEGIN IF TG_WHEN = 'BEFORE' THEN {UNKEYED_INSERT} ELSE {KEYED_INSERT} END IF; END;"
+        ),
+    ] {
+        assert_eq!(
+            reported(&subtyped_grantees(&[(KEYED_INSERT, &body)])),
+            ["Warn members.w"],
+            "{body}"
+        );
+    }
+}
+
 #[test]
 fn a_recursive_arm_adding_rows_without_a_credential_is_reported() {
     for arm in [

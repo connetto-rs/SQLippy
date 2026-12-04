@@ -36,7 +36,7 @@ use crate::{
         literal_support::text_literal,
         plpgsql_flow_support::plpgsql_block,
         policy_support::{Command, applied, sql_query_body, unnested},
-        trigger_support::{evaluated, row, stored, triggers_with_functions},
+        trigger_support::{evaluated, row, stored, trigger_block, triggers_with_functions},
         walk_support::{holds_subquery, stopped},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -1130,7 +1130,7 @@ impl<DB: DatabaseLike> SchemaRule for AuthorizationInTrigger<DB> {
                 continue;
             }
             let commands: Vec<Command> = trigger.events().iter().filter_map(command).collect();
-            let raises = plpgsql_block(function).is_some_and(|block| block_raises(&block));
+            let raises = trigger_block(function, trigger).is_some_and(|block| block_raises(&block));
             let policy_row = table.stored_table_name();
             let mut found = None;
             'policies: for policy in table.policies(database)? {

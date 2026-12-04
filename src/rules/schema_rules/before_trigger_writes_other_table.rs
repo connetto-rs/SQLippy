@@ -12,9 +12,10 @@ use crate::{
         expression_site_support::is_null_literal,
         function_reach_support::Reach,
         guarded_parent_support::Parent,
-        plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
+        plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
         trigger_support::{
-            WritesElsewhere, evaluated, fires_on_insert, row_trigger, triggers_with_functions,
+            WritesElsewhere, evaluated, fires_on_insert, row_trigger, trigger_block,
+            triggers_with_functions,
         },
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -176,7 +177,7 @@ impl<DB: DatabaseLike> SchemaRule for BeforeTriggerWritesOtherTable<DB> {
             if !row_trigger(trigger, TriggerPeriod::Before) || !fires_on_insert(trigger) {
                 continue;
             }
-            let Some(block) = plpgsql_block(function) else {
+            let Some(block) = trigger_block(function, trigger) else {
                 continue;
             };
             let (Relation::Table(table) | Relation::ForeignTable(table)) =

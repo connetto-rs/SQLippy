@@ -12,17 +12,24 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        Delete, Expr, FromTable, Ident, Insert, Merge, ObjectName, ObjectNamePart, Query,
-        SelectItem, Statement, TableFactor, TableObject, TableWithJoins, TriggerEvent,
-        TriggerObject, TriggerObjectKind, TriggerPeriod, Update, VisitorMut,
+        BinaryOperator, Delete, Expr, FromTable, Ident, InTarget, Insert, Merge, ObjectName,
+        ObjectNamePart, Query, SelectItem, Statement, TableFactor, TableObject, TableWithJoins,
+        TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator, Update,
+        VisitorMut,
     },
     keywords::Keyword,
     tokenizer::Token,
 };
-use sqlparser_plpgsql::embedded::{AliasTarget, Block, DeclarationKind, Target};
+use sqlparser_plpgsql::embedded::{
+    AliasTarget, Block, Branch, DeclarationKind, Loop, LoopControl, Node, NodeKind, Target,
+};
 
 use crate::rules::{
-    cte_support::stored_table, function_reach_support::Sought, policy_support::is_column_reference,
+    cte_support::stored_table,
+    function_reach_support::Sought,
+    literal_support::text_literal,
+    plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, walk_block},
+    policy_support::is_column_reference,
 };
 
 /// The name PostgreSQL stores for `ident`.
@@ -151,13 +158,245 @@ pub(crate) fn shadows_new(block: &Block) -> bool {
 }
 
 /// Whether `block` declares a variable or an alias that hides the trigger
-/// row `record`, `new` or `old`.
-pub(crate) fn shadows_record(block: &Block, record: &str) -> bool {
+/// variable `variable`, such as `new`, `old` or `tg_when`.
+pub(crate) fn shadows_record(block: &Block, variable: &str) -> bool {
     block.declarations.iter().any(|declaration| {
-        declaration.name == record
+        declaration.name == variable
             || matches!(&declaration.kind, DeclarationKind::Alias(AliasTarget::Name(name))
-                if stored_parts(name).iter().any(|part| part == record))
+                if stored_parts(name).iter().any(|part| part == variable))
     })
+}
+
+/// Whether a loop assigns the trigger variable `variable`, or a part of it,
+/// on each iteration.
+pub(crate) fn loop_writes(repeated: &Loop, variable: &str) -> bool {
+    match &repeated.control {
+        LoopControl::Range {
+            variable: named, ..
+        }
+        | LoopControl::Cursor {
+            variable: named, ..
+        } => named == variable,
+        LoopControl::Query { targets, .. }
+        | LoopControl::Dynamic { targets, .. }
+        | LoopControl::Array { targets, .. } => {
+            targets.iter().any(|target| names_row(target, variable))
+        }
+        LoopControl::Unconditional | LoopControl::While(_) => false,
+    }
+}
+
+/// Whether a part of `target`'s name is the trigger variable `variable`.
+pub(crate) fn names_row(target: &Target, variable: &str) -> bool {
+    stored_parts(&target.name)
+        .iter()
+        .any(|part| part == variable)
+}
+
+/// The targets a step assigns.
+pub(crate) fn written_targets(node: &Node) -> Vec<&Target> {
+    match &node.kind {
+        NodeKind::Assignment(assignment) => vec![&assignment.target],
+        NodeKind::Statement {
+            into: Some(into), ..
+        }
+        | NodeKind::Dynamic {
+            into: Some(into), ..
+        } => into.targets.iter().collect(),
+        NodeKind::Fetch(fetch) => fetch.targets.iter().collect(),
+        NodeKind::Diagnostics(diagnostics) => {
+            diagnostics.items.iter().map(|item| &item.target).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The PL/pgSQL body of `function` as `trigger` runs it, without the `IF`
+/// and searched `CASE` branches the trigger's timing rules out and those
+/// after a branch it makes hold. A condition is decided only when it
+/// compares `TG_WHEN` alone with text literals, under `NOT`, `AND` and `OR`,
+/// and the body never declares or assigns `TG_WHEN`.
+pub(crate) fn trigger_block<F: FunctionLike, T: TriggerLike>(
+    function: &F,
+    trigger: &T,
+) -> Option<Block> {
+    let mut block = plpgsql_block(function)?;
+    if let Some(timing) = trigger.timing()
+        && !rebinds(&block, "tg_when")
+    {
+        let timing = timing.to_string();
+        let decides = |condition: &Query| {
+            evaluated(condition).and_then(|condition| timing_decides(condition, &timing))
+        };
+        prune(&mut block.statements, &decides);
+        for handler in &mut block.handlers {
+            prune(&mut handler.statements, &decides);
+        }
+    }
+    Some(block)
+}
+
+/// Whether `block` declares the trigger variable `variable` or assigns it.
+fn rebinds(block: &Block, variable: &str) -> bool {
+    let mut rebinds = Rebinds {
+        variable,
+        found: false,
+    };
+    walk_block(&mut rebinds, block, Untracked);
+    rebinds.found
+}
+
+/// Finds a declaration or an assignment of the trigger variable `variable`.
+struct Rebinds<'v> {
+    variable: &'v str,
+    found: bool,
+}
+
+impl FlowVisitor for Rebinds<'_> {
+    type State = Untracked;
+
+    fn enter(&mut self, block: &Block, _state: &mut Untracked) {
+        self.found |= shadows_record(block, self.variable);
+    }
+
+    fn repeat(&mut self, repeated: &Loop, _state: &mut Untracked) {
+        self.found |= loop_writes(repeated, self.variable);
+    }
+
+    fn step(&mut self, node: &Node, _state: &mut Untracked) {
+        self.found |= written_targets(node)
+            .iter()
+            .any(|target| names_row(target, self.variable));
+    }
+}
+
+/// Whether `condition` holds while `TG_WHEN` is `timing`, `None` unless it
+/// compares `TG_WHEN` alone with text literals, under parentheses, `NOT`,
+/// `AND` and `OR`.
+fn timing_decides(condition: &Expr, timing: &str) -> Option<bool> {
+    match condition {
+        Expr::Nested(inner) => timing_decides(inner, timing),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => timing_decides(expr, timing).map(|holds| !holds),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            let (left, right) = (
+                timing_decides(left, timing)?,
+                timing_decides(right, timing)?,
+            );
+            Some(if *op == BinaryOperator::And {
+                left && right
+            } else {
+                left || right
+            })
+        }
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq),
+            right,
+        } => {
+            let text = if names_record(left, "tg_when") {
+                text_literal(right)
+            } else if names_record(right, "tg_when") {
+                text_literal(left)
+            } else {
+                None
+            }?;
+            Some((text == timing) == (*op == BinaryOperator::Eq))
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            negated,
+            ..
+        } if names_record(expr, "tg_when") => {
+            let mut listed = false;
+            for item in list {
+                listed |= text_literal(item)? == timing;
+            }
+            Some(listed != *negated)
+        }
+        _ => None,
+    }
+}
+
+/// Removes from `nodes`, at every depth, the `IF` and searched `CASE`
+/// branches `decides` rules out and those after a branch it makes hold,
+/// putting in place of an `IF` or a `CASE` left without a branch the
+/// statements it then runs.
+fn prune(nodes: &mut Vec<Node>, decides: &impl Fn(&Query) -> Option<bool>) {
+    for mut node in std::mem::take(nodes) {
+        match &mut node.kind {
+            NodeKind::Block(block) => {
+                prune(&mut block.statements, decides);
+                for handler in &mut block.handlers {
+                    prune(&mut handler.statements, decides);
+                }
+            }
+            NodeKind::Loop(repeated) => prune(&mut repeated.statements, decides),
+            NodeKind::If(conditional) => {
+                if let Some(taken) = prune_branches(&mut conditional.branches, decides) {
+                    conditional.otherwise = taken;
+                } else {
+                    prune(&mut conditional.otherwise, decides);
+                }
+                if conditional.branches.is_empty() {
+                    nodes.append(&mut conditional.otherwise);
+                    continue;
+                }
+            }
+            NodeKind::Case(case) if case.subject.is_none() => {
+                if let Some(taken) = prune_branches(&mut case.branches, decides) {
+                    case.otherwise = Some(taken);
+                } else if let Some(otherwise) = &mut case.otherwise {
+                    prune(otherwise, decides);
+                }
+                if case.branches.is_empty()
+                    && let Some(mut otherwise) = case.otherwise.take()
+                {
+                    nodes.append(&mut otherwise);
+                    continue;
+                }
+            }
+            NodeKind::Case(case) => {
+                for branch in &mut case.branches {
+                    prune(&mut branch.statements, decides);
+                }
+                if let Some(otherwise) = &mut case.otherwise {
+                    prune(otherwise, decides);
+                }
+            }
+            _ => {}
+        }
+        nodes.push(node);
+    }
+}
+
+/// Drops from `branches` those `decides` rules out and those after one it
+/// makes hold, answering the statements of that one.
+fn prune_branches(
+    branches: &mut Vec<Branch>,
+    decides: &impl Fn(&Query) -> Option<bool>,
+) -> Option<Vec<Node>> {
+    for mut branch in std::mem::take(branches) {
+        match decides(&branch.condition) {
+            Some(false) => {}
+            Some(true) => {
+                prune(&mut branch.statements, decides);
+                return Some(branch.statements);
+            }
+            None => {
+                prune(&mut branch.statements, decides);
+                branches.push(branch);
+            }
+        }
+    }
+    None
 }
 
 /// The trigger row an identifier names, `Some(true)` for `NEW` and
