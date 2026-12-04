@@ -1905,6 +1905,7 @@ fn sole_relation_call(select: &Select) -> Option<(Function, Option<&TableAlias>)
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
+        keep: None,
     };
     Some((call, alias.as_ref()))
 }
