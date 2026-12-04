@@ -359,7 +359,11 @@ fn an_unreadable_helper_body_surfaces_a_lookup_error() {
         builder = builder.add_function(Arc::new(function), metadata);
     }
     for trigger in catalog.triggers() {
-        builder = builder.add_trigger(Arc::new(trigger.clone()), ());
+        let metadata = catalog
+            .trigger_metadata(trigger)
+            .expect("trigger metadata")
+            .clone();
+        builder = builder.add_trigger(Arc::new(trigger.clone()), metadata);
     }
     let database: PgDieselDatabase = builder.into();
     let constrainer: GenericConstrainer<PgDieselDatabase> =

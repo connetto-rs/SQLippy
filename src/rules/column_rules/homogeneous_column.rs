@@ -15,7 +15,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        closed_set_support::{CheckedRows, names_cast_column, names_column},
+        closed_set_support::{names_cast_column, names_column},
         grant_support::is_subscribed,
         key_support::checked_whenever_set,
         literal_support::literal,
@@ -24,6 +24,7 @@ use crate::{
     },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };
+use sql_traits::structs::CheckedRows;
 
 rule_definition!(
     /// Struct defining a rule that reports a homogeneous column, one holding
@@ -170,7 +171,7 @@ fn held<DB: DatabaseLike>(
 ) -> Result<bool, LookupError> {
     let stored = column.stored_column_name();
     for check in column.check_constraints(database)? {
-        if CheckedRows::Stored.checked_by(database, check)?
+        if CheckedRows::Stored.checked_by(check, database)?
             && conjuncts(check.expression(database))
                 .into_iter()
                 .any(|conjunct| fixes(conjunct, &stored, fixed))

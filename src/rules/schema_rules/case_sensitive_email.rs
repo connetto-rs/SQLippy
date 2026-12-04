@@ -25,7 +25,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        closed_set_support::{CheckedRows, names_cast_column},
+        closed_set_support::names_cast_column,
         function_reach_support::{
             call_arguments, calls_builtin, calls_catalog, literal_key, split,
         },
@@ -38,6 +38,7 @@ use crate::{
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
     vocabulary::Vocabulary,
 };
+use sql_traits::structs::CheckedRows;
 
 rule_definition!(
     /// Struct defining a rule that reports an email column compared
@@ -353,7 +354,7 @@ fn email_column<DB: DatabaseLike>(
             let stored = column.stored_column_name();
             let mut held = None;
             for check in column.check_constraints(database)? {
-                if !CheckedRows::Stored.checked_by(database, check)? {
+                if !CheckedRows::Stored.checked_by(check, database)? {
                     continue;
                 }
                 held = held.or_else(|| {

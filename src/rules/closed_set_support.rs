@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
+    structs::CheckedRows,
     traits::{
         CheckConstraintLike, ColumnCollation, ColumnLike, DataTypeLike, DatabaseLike,
         EnumerationKind,
@@ -19,34 +20,6 @@ use crate::rules::{
     policy_support::{conjuncts, equated, unwrapped},
     type_support::underlying_type,
 };
-
-/// The rows a rule relies on a check to have checked.
-#[derive(Clone, Copy)]
-pub(crate) enum CheckedRows {
-    /// The rows written from now on, which every enforced check checks.
-    Written,
-    /// Every stored row, which only a validated check has checked, since a
-    /// `NOT VALID` check skips the rows that predate it.
-    Stored,
-}
-
-impl CheckedRows {
-    /// Whether `check` has checked these rows.
-    ///
-    /// # Errors
-    ///
-    /// Returns the lookup error reading whether `check` is validated raised.
-    pub(crate) fn checked_by<DB: DatabaseLike>(
-        self,
-        database: &DB,
-        check: &DB::CheckConstraint,
-    ) -> Result<bool, LookupError> {
-        match self {
-            Self::Written => Ok(check.is_enforced()),
-            Self::Stored => check.is_validated(database),
-        }
-    }
-}
 
 /// The stored name of the column `expression` names under parentheses, bare
 /// or qualified.
@@ -159,7 +132,7 @@ pub(crate) fn closed_set<'db, DB: DatabaseLike>(
     }
     let stored = column.stored_column_name();
     for check in column.check_constraints(database)? {
-        if !rows.checked_by(database, check)? {
+        if !rows.checked_by(check, database)? {
             continue;
         }
         for conjunct in conjuncts(check.expression(database)) {

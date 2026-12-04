@@ -6,9 +6,10 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::closed_set_support::{CheckedRows, closed_set},
+    rules::closed_set_support::closed_set,
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };
+use sql_traits::structs::CheckedRows;
 
 rule_definition!(
     /// Struct defining a rule that reports a text column a check restricts

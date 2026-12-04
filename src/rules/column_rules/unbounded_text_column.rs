@@ -12,35 +12,29 @@ use crate::{
 };
 use sql_traits::{
     errors::LookupError,
+    structs::CheckedRows,
     traits::{CheckConstraintLike, ColumnLike, DataTypeLike, DatabaseLike, TableLike},
 };
 
-/// Whether `column` declares an enforced length or an enforced check bounds
-/// its length, reading a call to `regex_function` as the `~` it stands for.
+/// Whether `column`'s text lengths have an upper end, or an enforced check
+/// bounds its length through a regular expression, reading a call to
+/// `regex_function` as the `~` it stands for.
 fn is_bounded<DB: DatabaseLike>(
     database: &DB,
     column: &DB::Column,
     regex_function: Option<&str>,
 ) -> Result<bool, LookupError> {
     if column
-        .data_type(database)
-        .max_character_length(database)
-        .is_some()
+        .text_lengths(database, CheckedRows::Written)?
+        .is_some_and(|lengths| lengths.longest.is_some())
     {
         return Ok(true);
     }
     let stored = column.stored_column_name();
-    for check in column
+    Ok(column
         .check_constraints(database)?
         .filter(|check| check.is_enforced())
-    {
-        if check.is_upper_bounded_text_constraint(database)?.is_some()
-            || pattern_bounds_length(check.expression(database), &stored, regex_function)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        .any(|check| pattern_bounds_length(check.expression(database), &stored, regex_function)))
 }
 
 /// Struct defining a rule that requires every textual column to have an upper
