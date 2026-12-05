@@ -36,8 +36,9 @@ use crate::{
         InnerJoinNullableForeignKey, InvokerWithoutSearchPath, JoinOnNonKeyColumns,
         JsonStoredAsText, JsonType, KeyWithoutExactEquality, LatentPolicyReadCycle,
         LeakproofUserFunction, LinearArrayMembership, MaterializedViewExposed, MisquotedSearchPath,
-        MissingColumnDoc, MissingFunctionDoc, MissingPrimaryKey, MissingTableDoc,
-        MissingTriggerDoc, MixedCaseColumnName, MixedCaseForeignKeyName, MixedCaseTableName,
+        MissingColumnDoc, MissingFunctionDoc, MissingIndexDoc, MissingPrimaryKey,
+        MissingSequenceDoc, MissingTableDoc, MissingTriggerDoc, MissingTypeDoc, MissingViewDoc,
+        MixedCaseColumnName, MixedCaseForeignKeyName, MixedCaseTableName,
         MixedIntervalUnitComparison, MixedMultivaluedFacts, MomentStoredAsText, MoneyType,
         MonotonicFlagReset, MultiplePermissivePolicies, NarrowIntegerKey,
         NarrowerReferencingColumn, NeedlessIndexPredicate, NestedPolicySubquery, NilUuidSentinel,
@@ -361,7 +362,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
     reason = "one registration line per built-in schema rule"
 )]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 103] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 107] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -465,6 +466,10 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(DuplicateTriggerDoc::default()),
         Box::new(MissingTriggerDoc::default()),
         Box::new(DuplicateFunctionDoc::default()),
+        Box::new(MissingViewDoc::default()),
+        Box::new(MissingTypeDoc::default()),
+        Box::new(MissingSequenceDoc::default()),
+        Box::new(MissingIndexDoc::default()),
     ];
     for rule in schema_rules {
         constrainer.register_schema_rule_with_floor(rule, Level::Allow);
