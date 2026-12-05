@@ -295,3 +295,107 @@ fn functions_of_one_schema_repeating_words_are_reported_and_overloads_are_not() 
         ["twice(INT)", "twice(NUMERIC)"]
     );
 }
+
+#[test]
+fn undocumented_views_and_materialized_views_are_reported() {
+    assert_eq!(
+        findings(
+            MissingViewDoc::default(),
+            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
+             -- Notes nobody has written yet.
+             CREATE VIEW drafts AS SELECT id FROM notes WHERE body IS NULL;
+             CREATE OR REPLACE VIEW drafts AS SELECT id, body FROM notes WHERE body IS NULL;
+             CREATE VIEW written AS SELECT id FROM notes WHERE body IS NOT NULL;
+             CREATE VIEW cleared AS SELECT id FROM notes;
+             COMMENT ON VIEW cleared IS 'Every note.';
+             COMMENT ON VIEW cleared IS '';
+             CREATE MATERIALIZED VIEW counted AS SELECT count(*) AS total FROM notes;
+             COMMENT ON MATERIALIZED VIEW counted IS 'How many notes there are.';
+             CREATE MATERIALIZED VIEW snapshot AS SELECT id FROM notes;"
+        ),
+        ["cleared", "snapshot", "written"]
+    );
+}
+
+#[test]
+fn sqlite_comment_blocks_document_views() {
+    assert_eq!(
+        raised::<SQLiteDialect>(
+            &MissingViewDoc::default().into(),
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+             -- Notes nobody has written yet.
+             CREATE VIEW drafts AS SELECT id FROM notes WHERE body IS NULL;
+             CREATE VIEW written AS SELECT id FROM notes WHERE body IS NOT NULL;"
+        ),
+        ["written"]
+    );
+}
+
+#[test]
+fn undocumented_types_and_domains_are_reported() {
+    assert_eq!(
+        findings(
+            MissingTypeDoc::default(),
+            "-- How a user feels when writing a note.
+             CREATE TYPE mood AS ENUM ('happy', 'sad');
+             ALTER TYPE mood RENAME TO feeling;
+             CREATE TYPE point2 AS (x INT, y INT);
+             CREATE TYPE size AS ENUM ('small', 'large');
+             COMMENT ON TYPE size IS 'How big a note is.';
+             CREATE DOMAIN positive AS INT CONSTRAINT positive_check CHECK (VALUE > 0);
+             COMMENT ON CONSTRAINT positive_check ON DOMAIN positive IS 'Rejects zero.';
+             -- A count of something that exists.
+             CREATE DOMAIN amount AS INT CHECK (VALUE >= 0);
+             CREATE DOMAIN cleared AS TEXT;
+             COMMENT ON DOMAIN cleared IS 'Text.';
+             COMMENT ON DOMAIN cleared IS NULL;"
+        ),
+        ["cleared", "point2", "positive"]
+    );
+}
+
+#[test]
+fn undocumented_sequences_are_reported_and_column_owned_ones_are_not() {
+    assert_eq!(
+        findings(
+            MissingSequenceDoc::default(),
+            "CREATE TABLE tickets (id BIGINT GENERATED ALWAYS AS IDENTITY, n SERIAL, code BIGINT);
+             CREATE SEQUENCE ticket_code OWNED BY tickets.code;
+             -- Numbers invoices without gaps between years.
+             CREATE SEQUENCE invoice_number;
+             CREATE SEQUENCE batch_number;
+             CREATE SEQUENCE order_number;
+             COMMENT ON SEQUENCE order_number IS 'Numbers orders.';"
+        ),
+        ["batch_number"]
+    );
+}
+
+#[test]
+fn undocumented_indexes_are_reported_and_constraint_indexes_and_partition_copies_are_not() {
+    assert_eq!(
+        findings(
+            MissingIndexDoc::default(),
+            &format!(
+                "{EVENTS}
+                 -- Finds the events of a kind.
+                 CREATE INDEX events_kind ON events (kind);
+                 CREATE TABLE notes (id INT PRIMARY KEY, author INT, slug TEXT UNIQUE);
+                 CREATE INDEX notes_author ON notes (author);
+                 CREATE INDEX ON notes (slug, author);
+                 CREATE UNIQUE INDEX notes_lower_slug ON notes (lower(slug));
+                 COMMENT ON INDEX notes_lower_slug IS 'Keeps slugs unique regardless of case.';
+                 CREATE MATERIALIZED VIEW authors AS SELECT DISTINCT author FROM notes;
+                 CREATE INDEX authors_author ON authors (author);
+                 CREATE MATERIALIZED VIEW slugs AS SELECT slug FROM notes;
+                 -- Looks a note up by its slug.
+                 CREATE INDEX slugs_slug ON slugs (slug);"
+            )
+        ),
+        [
+            "authors",
+            "notes.notes_author",
+            "notes.notes_slug_author_idx"
+        ]
+    );
+}
