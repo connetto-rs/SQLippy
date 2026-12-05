@@ -8,7 +8,9 @@ use crate::common::{
     organizations_item,
 };
 use crate::rule_findings::findings;
+use sql_traits::errors::LookupError;
 use sqlippy::prelude::*;
+use sqlparser::dialect::PostgreSqlDialect;
 
 const SECRETS: &str = "CREATE ROLE app;
     CREATE TABLE secrets (id INT PRIMARY KEY);
@@ -1806,6 +1808,302 @@ fn a_before_trigger_writing_the_key_after_testing_it_is_reported() {
             ["runs.runs_performer"],
             "{write}"
         );
+    }
+}
+
+/// A body raising unless `test`, false where `NULL`, holds of `NEW`.
+fn requiring(test: &str) -> String {
+    format!(
+        "IF NOT coalesce({test}, false) THEN
+           RAISE EXCEPTION 'performer % is not readable', NEW.performed_by_id;
+         END IF;"
+    )
+}
+
+#[test]
+fn a_before_trigger_confining_the_key_to_rows_its_query_reads_is_clean() {
+    for (header, body) in [
+        (
+            "",
+            requiring("NEW.performed_by_id IN (SELECT person.id FROM people person)"),
+        ),
+        (
+            "SET search_path = pg_catalog, pg_temp",
+            requiring("NEW.performed_by_id IN (SELECT person.id FROM public.people person)"),
+        ),
+        (
+            "",
+            requiring("NEW.performed_by_id IN (SELECT id FROM people WHERE id > 0)"),
+        ),
+        (
+            "",
+            requiring("NEW.performed_by_id = ANY (ARRAY(SELECT person.id FROM people person))"),
+        ),
+        (
+            "",
+            requiring(
+                "(NEW.performed_by_id IN (SELECT person.id FROM people person))
+                 OR (NEW.performed_by_id IS NULL AND NEW.note IS NOT NULL)",
+            ),
+        ),
+        (
+            "",
+            "IF NOT EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id) THEN
+               RAISE EXCEPTION 'not readable';
+             END IF;"
+                .to_owned(),
+        ),
+        (
+            "",
+            "IF NEW.performed_by_id IN (SELECT person.id FROM people person) THEN RETURN NEW; END IF;
+             RAISE EXCEPTION 'not readable';"
+                .to_owned(),
+        ),
+        (
+            "",
+            requiring(
+                "EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id
+                   AND person.id IN (SELECT other.id FROM people other))",
+            ),
+        ),
+        (
+            "",
+            requiring("NEW.performed_by_id IN (SELECT person.id FROM people person ORDER BY person.id)"),
+        ),
+        (
+            "",
+            format!(
+                "{} {}",
+                requiring("NEW.performed_by_id IN (SELECT person.id FROM people person)"),
+                requiring("EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id)"),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            confined_runs(
+                header,
+                &body,
+                "UPDATE OF performed_by_id",
+                PERFORMER_SET,
+                ""
+            ),
+            Vec::<String>::new(),
+            "{header} {body}"
+        );
+    }
+}
+
+#[test]
+fn a_before_trigger_whose_query_reads_otherwise_than_a_check_is_reported() {
+    for (header, body, extra) in [
+        (
+            "",
+            format!(
+                "DECLARE performed_by_id INT := 2;
+                 BEGIN {} END;",
+                requiring("EXISTS (SELECT 1 FROM people person WHERE person.id = performed_by_id)")
+            ),
+            "",
+        ),
+        (
+            "",
+            format!(
+                "DECLARE id INT := 2;
+                 BEGIN {} END;",
+                requiring("NEW.performed_by_id IN (SELECT id FROM people)")
+            ),
+            "",
+        ),
+        (
+            "",
+            requiring("NEW.performed_by_id IN (SELECT run.performed_by_id FROM runs run)"),
+            "",
+        ),
+        (
+            "",
+            requiring("NEW.performed_by_id IN (SELECT NEW.performed_by_id FROM people)"),
+            "",
+        ),
+        (
+            "SET search_path = shadow, public",
+            requiring("NEW.performed_by_id IN (SELECT person.id FROM people person)"),
+            "CREATE SCHEMA shadow;
+             CREATE TABLE shadow.people (id INT PRIMARY KEY);",
+        ),
+        (
+            "SECURITY DEFINER",
+            requiring("NEW.performed_by_id IN (SELECT person.id FROM people person)"),
+            "",
+        ),
+        (
+            "",
+            requiring(
+                "EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id
+                   AND person.id IN (SELECT other.id FROM
+                     (SELECT * FROM people UNION SELECT * FROM generate_series(1, 1)) other))",
+            ),
+            "",
+        ),
+        (
+            "",
+            requiring(
+                "EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id
+                   AND person.id IN (SELECT other.id FROM people other ORDER BY other.id))",
+            ),
+            "",
+        ),
+    ] {
+        assert_eq!(
+            confined_runs(
+                header,
+                &body,
+                "UPDATE OF performed_by_id",
+                PERFORMER_SET,
+                extra
+            ),
+            ["runs.runs_performer"],
+            "{header} {body} {extra}"
+        );
+    }
+}
+
+#[test]
+fn a_before_trigger_query_naming_an_unresolvable_relation_or_column_fails_the_lookup() {
+    let invalid_name: fn(&LookupError) -> bool =
+        |error| matches!(error, LookupError::InvalidObjectName { .. });
+    let ambiguous: fn(&LookupError) -> bool =
+        |error| matches!(error, LookupError::AmbiguousTableLookup { .. });
+    for (test, expected) in [
+        (
+            "NEW.performed_by_id IN (SELECT person.id FROM elsewhere.public.people person)",
+            invalid_name,
+        ),
+        (
+            "NEW.performed_by_id IN (SELECT id FROM people person, people other)",
+            ambiguous,
+        ),
+    ] {
+        let mut constrainer: GenericConstrainer<ParserDB> =
+            ForeignKeyExistenceOracle::default().into();
+        constrainer.set_deployment(Deployment::default().with_app_role("app"));
+        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+            "{SECRETS} {PERFORMED_RUNS}
+             CREATE FUNCTION require_performer() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN {} RETURN NEW; END $$;
+             CREATE TRIGGER runs_performer BEFORE UPDATE OF performed_by_id ON runs FOR EACH ROW
+               {PERFORMER_SET} EXECUTE FUNCTION require_performer();",
+            requiring(test)
+        ))
+        .expect("schema parses");
+        let diagnostics = constrainer.diagnostics(&database);
+        assert!(
+            matches!(diagnostics.as_slice(), [Error::Lookup(error)] if expected(error)),
+            "{test}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_column_named_like_its_referenced_column_reads_the_written_row() {
+    let holders = |test: &str| {
+        objects(&format!(
+            "CREATE TABLE holders (holder_id INT PRIMARY KEY);
+             ALTER TABLE holders ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY holders_read ON holders FOR SELECT TO app USING (holder_id = 1);
+             GRANT SELECT ON holders TO app;
+             CREATE TABLE holdings (
+                 id INT PRIMARY KEY,
+                 holder_id INT CONSTRAINT holdings_holder REFERENCES holders (holder_id)
+             );
+             ALTER TABLE holdings ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY holdings_read ON holdings FOR SELECT TO app USING (true);
+             CREATE POLICY holdings_update ON holdings FOR UPDATE TO app USING (true) WITH CHECK (true);
+             GRANT SELECT, UPDATE ON holdings TO app;
+             CREATE FUNCTION require_holder() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NOT coalesce({test}, false) THEN RAISE EXCEPTION 'holder is not readable'; END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER holdings_holder BEFORE UPDATE OF holder_id ON holdings FOR EACH ROW
+               WHEN (NEW.holder_id IS DISTINCT FROM OLD.holder_id AND NEW.holder_id IS NOT NULL)
+               EXECUTE FUNCTION require_holder();"
+        ))
+    };
+    for (test, expected) in [
+        (
+            "EXISTS (SELECT 1 FROM holders holder WHERE holder.holder_id = NEW.holder_id)",
+            vec![],
+        ),
+        (
+            "NEW.holder_id IN (SELECT holder.holder_id FROM holders holder)",
+            vec![],
+        ),
+        (
+            "NEW.holder_id IN (SELECT NEW.holder_id FROM holders)",
+            vec!["holdings.holdings_holder"],
+        ),
+        (
+            "NEW.holder_id IN (SELECT NEW.holder_id FROM holders holdings)",
+            vec!["holdings.holdings_holder"],
+        ),
+    ] {
+        assert_eq!(holders(test), expected, "{test}");
+    }
+}
+
+#[test]
+fn a_before_trigger_query_must_yield_a_whole_unique_key_of_a_readable_row() {
+    let installed = |test: &str| {
+        objects(&format!(
+            "CREATE TABLE installations (
+                 namespace_id INT,
+                 id INT,
+                 organization_id INT,
+                 PRIMARY KEY (namespace_id, id),
+                 UNIQUE (organization_id, namespace_id, id)
+             );
+             ALTER TABLE installations ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY installations_read ON installations FOR SELECT TO app
+               USING (organization_id = 1);
+             GRANT SELECT ON installations TO app;
+             CREATE TABLE jobs (
+                 id INT PRIMARY KEY,
+                 organization_id INT NOT NULL,
+                 installation_namespace_id INT,
+                 installation_id INT,
+                 CONSTRAINT jobs_installation
+                   FOREIGN KEY (organization_id, installation_namespace_id, installation_id)
+                   REFERENCES installations (organization_id, namespace_id, id)
+             );
+             ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY jobs_read ON jobs FOR SELECT TO app USING (true);
+             CREATE POLICY jobs_update ON jobs FOR UPDATE TO app USING (true) WITH CHECK (true);
+             GRANT SELECT, UPDATE (installation_namespace_id, installation_id) ON jobs TO app;
+             CREATE FUNCTION require_installation() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NOT coalesce({test}, false) THEN RAISE EXCEPTION 'installation is not readable'; END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER jobs_installation BEFORE UPDATE OF installation_namespace_id, installation_id
+               ON jobs FOR EACH ROW
+               WHEN ((NEW.installation_namespace_id, NEW.installation_id)
+                   IS DISTINCT FROM (OLD.installation_namespace_id, OLD.installation_id)
+                 AND NEW.installation_id IS NOT NULL)
+               EXECUTE FUNCTION require_installation();"
+        ))
+    };
+    for (test, expected) in [
+        (
+            "(NEW.installation_namespace_id, NEW.installation_id)
+               IN (SELECT installation.namespace_id, installation.id FROM installations installation)",
+            vec![],
+        ),
+        (
+            "NEW.installation_id IN (SELECT installation.id FROM installations installation)",
+            vec!["jobs.jobs_installation"],
+        ),
+    ] {
+        assert_eq!(installed(test), expected, "{test}");
     }
 }
 

@@ -7,16 +7,19 @@
 //! meets a condition, on every path that keeps the row, holds every checked
 //! row to that condition.
 
-use std::{borrow::Cow, mem, ptr};
+use std::{borrow::Cow, mem, ops::ControlFlow, ptr};
 
 use sql_traits::{
     errors::LookupError,
-    structs::ColumnPrivilege,
+    structs::{
+        ColumnDefinition, ColumnDefinitionScope, ColumnPrivilege, ColumnScope, IdentifierCase,
+    },
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, TriggerLike},
+    utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionSecurity, Query, ReferentialAction, TriggerEvent,
-    TriggerPeriod, UnaryOperator, Value,
+    BinaryOperator, Expr, Function, FunctionSecurity, Query, ReferentialAction, Select,
+    TriggerEvent, TriggerPeriod, UnaryOperator, Value, Visitor,
 };
 use sqlparser_plpgsql::embedded::{Block, Loop, LoopControl, Node, NodeKind, Target};
 
@@ -26,13 +29,16 @@ use crate::{
         existence_oracle_support::resolves_alike,
         expression_site_support::is_null_literal,
         function_reach_support::keyword_arguments,
+        function_rules::collision,
         key_support::key_pairs,
         plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
-        policy_support::{acting, client_roles, sets_only_search_path},
+        policy_support::{acting, client_roles, is_column_reference, sets_only_search_path},
         trigger_support::{
             Written, evaluated, fires_for_clients, names_record, new_field, new_field_write,
-            new_fields_as_columns, row, row_trigger, shadows_new, stored, trigger_block,
+            new_fields_as_query_columns, row, row_trigger, shadows_new, stored, table_column,
+            trigger_block,
         },
+        walk_support::holds_subquery,
     },
 };
 
@@ -85,16 +91,21 @@ pub(crate) enum KeyCheck {
 /// or `NULL` with the key columns unwritten, since a trigger may change the
 /// key after another tested it, and a key column must not be generated,
 /// which `NEW` holds no value for before the row is stored. A condition
-/// counts only when it reads `NEW`'s key columns and no other column,
-/// variable or query, and resolves its names on the function's search path
-/// as on the schema's. An `ASSERT` holds nothing, since a session may turn
-/// assertions off.
+/// counts only when it reads `NEW`'s key columns and no other column or
+/// variable outside its queries, and resolves its names on the function's
+/// search path as on the schema's. Inside a query every other name must
+/// bind a column of a relation the query reads, no relation there may
+/// expose a key column under the referencing table's name, and no name may
+/// reach a variable, so that the condition reads the same rows with the
+/// caller's rights as a check on the table reading the key columns. An
+/// `ASSERT` holds nothing, since a session may turn assertions off.
 pub(crate) fn key_check<DB: DatabaseLike>(
     database: &DB,
     foreign_key: &DB::ForeignKey,
     write: KeyWrite,
 ) -> Result<KeyCheck, LookupError> {
     let unguarded = Ok(KeyCheck::Meeting(Vec::new()));
+    let table = foreign_key.host_table(database);
     let mut keys = Vec::new();
     for column in foreign_key.host_columns(database)? {
         if column.generation_expression().is_some() {
@@ -102,9 +113,13 @@ pub(crate) fn key_check<DB: DatabaseLike>(
         }
         keys.push(column.stored_column_name());
     }
-    let guard = Guard { keys, write };
+    let guard = Guard {
+        table: table.stored_table_name(),
+        keys,
+        write,
+    };
     let mut readings = Vec::new();
-    for trigger in foreign_key.host_table(database).triggers(database)? {
+    for trigger in table.triggers(database)? {
         if !row_trigger(trigger, TriggerPeriod::Before)
             || !guard.fires(trigger)
             || !fires_for_clients(database, trigger)?
@@ -134,7 +149,23 @@ pub(crate) fn key_check<DB: DatabaseLike>(
             return Ok(KeyCheck::Skipped);
         };
         let path = function.search_path(database)?;
-        for fact in found {
+        let mut colliding = None;
+        for condition in found {
+            let Some(fact) = guard.columns(&condition) else {
+                continue;
+            };
+            if holds_subquery(&condition) {
+                if !binds_alike(database, &condition, &guard)? {
+                    continue;
+                }
+                let colliding = match colliding {
+                    Some(colliding) => colliding,
+                    None => *colliding.insert(collision(database, function)?.is_some()),
+                };
+                if colliding {
+                    continue;
+                }
+            }
             if let Some(path) = &path
                 && !resolves_alike(database, &fact, path)?
             {
@@ -206,6 +237,8 @@ pub(crate) fn rewritten_key_columns<DB: DatabaseLike>(
 
 /// The key columns of a foreign key and the command writing them.
 struct Guard<'k> {
+    /// The stored name of the referencing table.
+    table: Cow<'k, str>,
     /// The stored names of the referencing columns.
     keys: Vec<Cow<'k, str>>,
     write: KeyWrite,
@@ -216,8 +249,8 @@ struct Reading {
     /// Whether it returns `NEW` or `NULL` with the key columns unwritten on
     /// every path.
     kept: bool,
-    /// The conditions every row it returns into the check meets, `None`
-    /// when it returns none.
+    /// The conditions, over `NEW` as written, every row it returns into the
+    /// check meets, `None` when it returns none.
     checked: Option<Vec<Expr>>,
 }
 
@@ -447,7 +480,7 @@ impl Guard<'_> {
                 } else if self.unchecked(right, holds) {
                     self.facts(left, holds)
                 } else if *op == BinaryOperator::Or {
-                    self.columns(condition).into_iter().collect()
+                    vec![condition.clone()]
                 } else {
                     Vec::new()
                 }
@@ -461,12 +494,23 @@ impl Guard<'_> {
             ) => {
                 // A negation is true where its operand is false.
                 let mut facts = self.facts(expr, false);
-                facts.extend(self.columns(condition));
+                facts.push(condition.clone());
                 facts
             }
             (Expr::IsNotDistinctFrom(left, right), true)
             | (Expr::IsDistinctFrom(left, right), false) => self.key_equality(left, right),
-            (_, true) => self.columns(condition).into_iter().collect(),
+            // `NOT EXISTS`, never `NULL`, is false only where its query yields a row.
+            (
+                Expr::Exists {
+                    subquery,
+                    negated: true,
+                },
+                false,
+            ) => vec![Expr::Exists {
+                subquery: subquery.clone(),
+                negated: false,
+            }],
+            (_, true) => vec![condition.clone()],
             (_, false) => Vec::new(),
         }
     }
@@ -475,24 +519,28 @@ impl Guard<'_> {
     /// checked row's key column, never `NULL`, makes equal, when one names a
     /// key column of `NEW`.
     fn key_equality(&self, left: &Expr, right: &Expr) -> Vec<Expr> {
-        for (key, value) in [(left, right), (right, left)] {
-            if self.key_position(key).is_some()
-                && let Some(equality) = self.columns(&Expr::BinaryOp {
-                    left: Box::new(key.clone()),
-                    op: BinaryOperator::Eq,
-                    right: Box::new(value.clone()),
-                })
-            {
-                return vec![equality];
-            }
-        }
-        Vec::new()
+        [(left, right), (right, left)]
+            .into_iter()
+            .find(|(key, _)| self.key_position(key).is_some())
+            .map(|(key, value)| Expr::BinaryOp {
+                left: Box::new(key.clone()),
+                op: BinaryOperator::Eq,
+                right: Box::new(value.clone()),
+            })
+            .into_iter()
+            .collect()
     }
 
-    /// `condition` with `NEW`'s key columns written bare, or `None` when it
-    /// reads another column, a variable or a query.
+    /// `condition` with `NEW`'s key columns written as the referencing
+    /// table's, or `None` when it reads another column or a variable
+    /// outside its queries.
     fn columns(&self, condition: &Expr) -> Option<Expr> {
-        new_fields_as_columns(condition, |field| self.keys.iter().any(|key| key == field))
+        new_fields_as_query_columns(condition, |field| self.is_key(field), &self.table)
+    }
+
+    /// Whether `field` is the stored name of a key column.
+    fn is_key(&self, field: &str) -> bool {
+        self.keys.iter().any(|key| key == field)
     }
 
     /// The position of the key column `expression` names as a field of
@@ -525,6 +573,151 @@ impl Guard<'_> {
                     (old_field(old)? == self.keys[position]).then_some(1 << position)
                 })
                 .fold(0, |mask, position| mask | position),
+        }
+    }
+}
+
+/// Whether every column reference inside the queries of `condition` binds
+/// the same once `guard` writes `NEW`'s key fields there as columns of the
+/// referencing table. Each other reference binds a column of a relation the
+/// query reads, and no relation in reach exposes such a column.
+fn binds_alike<DB: DatabaseLike>(
+    database: &DB,
+    condition: &Expr,
+    guard: &Guard<'_>,
+) -> Result<bool, LookupError> {
+    /// Checks each outermost query of the condition.
+    struct Queries<'g, 'k, DB> {
+        database: &'g DB,
+        guard: &'g Guard<'k>,
+        depth: usize,
+    }
+
+    impl<DB: DatabaseLike> Visitor for Queries<'_, '_, DB> {
+        /// A lookup failure, or `Ok` on a reference binding otherwise.
+        type Break = Result<(), LookupError>;
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+            self.depth += 1;
+            if self.depth > 1 {
+                return ControlFlow::Continue(());
+            }
+            match ColumnScope::from_query(query, self.database, IdentifierCase::Folded) {
+                Ok(local) => walk(
+                    query,
+                    &mut Bindings {
+                        local: &local,
+                        scopes: Vec::new(),
+                        guard: self.guard,
+                    },
+                ),
+                Err(error) => ControlFlow::Break(Err(error)),
+            }
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+
+    match walk(
+        condition,
+        &mut Queries {
+            database,
+            guard,
+            depth: 0,
+        },
+    ) {
+        ControlFlow::Continue(()) => Ok(true),
+        ControlFlow::Break(outcome) => outcome.map(|()| false),
+    }
+}
+
+/// How the relations in reach of a column reference bind it.
+enum Binding {
+    /// A relation exposes it with a known definition.
+    Column,
+    /// A relation of unknown columns may expose it.
+    Opaque,
+    /// No relation exposes it.
+    Unbound,
+    /// The walk stands where no scope is known.
+    Unscoped,
+}
+
+/// Finds a reference in one query that binds otherwise once `NEW`'s key
+/// fields are written as columns of the referencing table, each resolved in
+/// the `SELECT` holding it.
+struct Bindings<'s, 'q, 'db, 'k, DB: DatabaseLike> {
+    local: &'s ColumnScope<'q, 'db, DB>,
+    /// One entry per query and per `SELECT` the walk stands in, innermost
+    /// last, `None` for a query's own clauses or a `SELECT` without a scope.
+    scopes: Vec<Option<ColumnDefinitionScope<'s, 'q, 'db, DB>>>,
+    guard: &'s Guard<'k>,
+}
+
+impl<DB: DatabaseLike> Bindings<'_, '_, '_, '_, DB> {
+    /// How the scope the walk stands in binds `reference`.
+    fn binding(&self, reference: &Expr) -> Result<Binding, LookupError> {
+        let definition = match self.scopes.as_slice() {
+            [.., Some(select)] => select.resolve_column_definition(reference)?,
+            [None] => self.local.resolve_column_definition(reference)?,
+            _ => return Ok(Binding::Unscoped),
+        };
+        Ok(match definition {
+            Some(ColumnDefinition::Opaque) => Binding::Opaque,
+            Some(_) => Binding::Column,
+            None => Binding::Unbound,
+        })
+    }
+
+    /// Whether `reference` binds the same once `NEW`'s key fields are
+    /// written as columns of the referencing table.
+    fn binds_alike(&self, reference: &Expr) -> Result<bool, LookupError> {
+        Ok(match (self.binding(reference)?, new_field(reference)) {
+            (Binding::Column, None) => true,
+            (Binding::Unbound, Some(field)) if self.guard.is_key(&field) => matches!(
+                self.binding(&table_column(&self.guard.table, &field))?,
+                Binding::Unbound
+            ),
+            _ => false,
+        })
+    }
+}
+
+impl<DB: DatabaseLike> Visitor for Bindings<'_, '_, '_, '_, DB> {
+    /// A lookup failure, or `Ok` on a reference binding otherwise.
+    type Break = Result<(), LookupError>;
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.scopes.push(None);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        self.scopes.push(self.local.scope_for_select(select));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        if !is_column_reference(expression) {
+            return ControlFlow::Continue(());
+        }
+        match self.binds_alike(expression) {
+            Ok(true) => ControlFlow::Continue(()),
+            Ok(false) => ControlFlow::Break(Ok(())),
+            Err(error) => ControlFlow::Break(Err(error)),
         }
     }
 }
@@ -570,7 +763,8 @@ fn never_null(expression: &Expr) -> bool {
         Expr::IsNull { .. }
         | Expr::IsNotNull { .. }
         | Expr::IsDistinctFrom(..)
-        | Expr::IsNotDistinctFrom(..) => true,
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::Exists { .. } => true,
         Expr::Function(call) => false_coalesced(call).is_some(),
         _ => false,
     }

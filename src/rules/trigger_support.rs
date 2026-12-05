@@ -143,35 +143,90 @@ pub(crate) fn names_new_field(expression: &Expr, column: &str) -> bool {
 /// column of its stored name, or `None` when it reads another column or
 /// field, a variable or a query.
 pub(crate) fn new_fields_as_columns(value: &Expr, admits: impl Fn(&str) -> bool) -> Option<Expr> {
-    /// Rewrites `NEW`'s admitted fields, breaking on any other column or a
-    /// query.
-    struct Fields<F> {
+    rewritten_new_fields(value, admits, None)
+}
+
+/// `value` with each field of `NEW` that `admits` accepts written as the
+/// column of its stored name, qualified inside a query by `table`, the
+/// stored name of the trigger's table, or `None` when it reads another
+/// column or field or a variable outside its queries. Every other reference
+/// inside a query stays as written, for the caller to bind.
+pub(crate) fn new_fields_as_query_columns(
+    value: &Expr,
+    admits: impl Fn(&str) -> bool,
+    table: &str,
+) -> Option<Expr> {
+    rewritten_new_fields(value, admits, Some(table))
+}
+
+/// The column of the stored name `field` of the table whose stored name is
+/// `table`, as a reference inside a query of a check on that table.
+pub(crate) fn table_column(table: &str, field: &str) -> Expr {
+    Expr::CompoundIdentifier(vec![Ident::with_quote('"', table), Ident::new(field)])
+}
+
+/// `value` with `NEW`'s fields that `admits` accepts written bare, inside
+/// queries qualified by `table`, or `None` when it reads another reference
+/// outside queries or a query without `table`.
+fn rewritten_new_fields(
+    value: &Expr,
+    admits: impl Fn(&str) -> bool,
+    table: Option<&str>,
+) -> Option<Expr> {
+    /// Rewrites `NEW`'s admitted fields, breaking on any other reference
+    /// outside queries or on a query it may not enter.
+    struct Fields<'t, F> {
         admits: F,
+        table: Option<&'t str>,
+        depth: usize,
     }
 
-    impl<F: Fn(&str) -> bool> VisitorMut for Fields<F> {
+    impl<F: Fn(&str) -> bool> VisitorMut for Fields<'_, F> {
         type Break = ();
 
         fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-            ControlFlow::Break(())
+            if self.table.is_none() {
+                return ControlFlow::Break(());
+            }
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
         }
 
         fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
             if !is_column_reference(expression) {
                 return ControlFlow::Continue(());
             }
-            let Some(field) = new_field(expression).filter(|field| (self.admits)(field)) else {
-                return ControlFlow::Break(());
-            };
-            *expression = Expr::Identifier(Ident::new(field));
+            match (
+                new_field(expression).filter(|field| (self.admits)(field)),
+                self.table,
+            ) {
+                (Some(field), Some(table)) if self.depth > 0 => {
+                    *expression = table_column(table, &field);
+                }
+                (Some(field), _) => *expression = Expr::Identifier(Ident::new(field)),
+                (None, _) if self.depth == 0 => return ControlFlow::Break(()),
+                (None, _) => {}
+            }
             ControlFlow::Continue(())
         }
     }
 
     let mut rewritten = value.clone();
-    walk_mut(&mut rewritten, &mut Fields { admits })
-        .is_continue()
-        .then_some(rewritten)
+    walk_mut(
+        &mut rewritten,
+        &mut Fields {
+            admits,
+            table,
+            depth: 0,
+        },
+    )
+    .is_continue()
+    .then_some(rewritten)
 }
 
 /// What a write to a PL/pgSQL target does to `NEW.column`.

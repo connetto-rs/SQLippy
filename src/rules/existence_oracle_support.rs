@@ -4521,7 +4521,8 @@ fn scalar(query: &Query) -> Option<&Expr> {
 /// Whether `role` may write a key of its choosing through `statement` on
 /// `child`, past its policies and unconfined by them, while `read` holds
 /// the `SELECT` policies it meets on the referenced table, when it may read
-/// it. Every written row whose key is checked also meets each of `guards`.
+/// it. Every written row whose key is checked also meets each of `guards`,
+/// and a guard settling the key as a check's conjunct would confines it.
 pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
     confinement: &Confinement<'a, DB>,
     child: &'a DB::Table,
@@ -4534,6 +4535,11 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
     let Some(security) = row_security(confinement.database, child, statement, role)? else {
         return Ok(false);
     };
+    for guard in guards {
+        if confinement.settles_key(guard)? {
+            return Ok(false);
+        }
+    }
     let reads_matched_rows = |gate| match read {
         Some(read) => confinement.reads_matched_rows(gate, read, role, guards),
         None => Ok(false),
