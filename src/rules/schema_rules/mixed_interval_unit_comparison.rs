@@ -1,5 +1,6 @@
 //! Submodule providing the `MixedIntervalUnitComparison` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{fmt::Display, iter::successors, ops::ControlFlow};
 
 use sql_traits::{
@@ -12,7 +13,7 @@ use sqlparser::ast::{
     BinaryOperator, Distinct, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, InTarget, NamedWindowDefinition,
     NamedWindowExpr, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, Statement,
-    TableFactor, TableWithJoins, Visit, Visitor, WindowFrameBound, WindowFrameUnits, WindowSpec,
+    TableFactor, TableWithJoins, Visitor, WindowFrameBound, WindowFrameUnits, WindowSpec,
     WindowType,
 };
 
@@ -776,7 +777,7 @@ impl<DB: DatabaseLike, L> Visitor for Mixes<'_, '_, '_, DB, L> {
 
 /// The mixed interval comparisons of `node`, whose expressions `context`
 /// binds and types, each located by `locate`.
-fn mixes<DB: DatabaseLike, V: Visit + ?Sized, L>(
+fn mixes<DB: DatabaseLike, V: Walk + ?Sized, L>(
     database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
@@ -801,7 +802,7 @@ impl TypedFinder for Finder {
         true
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

@@ -1,12 +1,13 @@
 //! Submodule providing the `UnindexedRecursiveJoin` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, ViewLike},
 };
-use sqlparser::ast::{Statement, Visit};
+use sqlparser::ast::Statement;
 
 use crate::{
     error::Interruption,
@@ -79,7 +80,7 @@ fn judge_leaves<'q, DB: DatabaseLike>(
 
 /// The unindexed recursive joins of `node`, resolving walked relations on
 /// `path`, or on the database's search path when `None`.
-fn unindexed<DB: DatabaseLike, V: Visit + ?Sized>(
+fn unindexed<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
@@ -146,7 +147,7 @@ fn unindexed<DB: DatabaseLike, V: Visit + ?Sized>(
 }
 
 impl ExpressionFinder for UnindexedJoins {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,
@@ -154,7 +155,7 @@ impl ExpressionFinder for UnindexedJoins {
         unindexed(database, node, None)
     }
 
-    fn find_in_body<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         function: &DB::Function,

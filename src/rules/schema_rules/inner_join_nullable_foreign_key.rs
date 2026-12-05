@@ -1,5 +1,6 @@
 //! Submodule providing the `InnerJoinNullableForeignKey` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{cell::Cell, collections::BTreeSet, ops::ControlFlow, ptr, rc::Rc};
 
 use sql_traits::{
@@ -13,7 +14,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     Expr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SetExpr, Statement,
-    TableFactor, TableWithJoins, Visit, Visitor,
+    TableFactor, TableWithJoins, Visitor,
 };
 
 use crate::{
@@ -151,7 +152,7 @@ impl<DB: DatabaseLike> QueryRule for InnerJoinNullableForeignKey<DB> {
 struct InnerJoins;
 
 impl ExpressionFinder for InnerJoins {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,

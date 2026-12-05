@@ -1,5 +1,6 @@
 //! Submodule providing the `CatalogNameAsText` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -8,7 +9,7 @@ use sql_traits::{
     traits::{ColumnLike, DataTypeLike, DatabaseLike, TableLike, ViewLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{BinaryOperator, Expr, InTarget, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, InTarget, Visitor};
 
 use crate::{
     engine::Engine,
@@ -250,7 +251,7 @@ impl TypedFinder for Finder {
         true
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

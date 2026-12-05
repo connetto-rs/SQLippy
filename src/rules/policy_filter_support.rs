@@ -2,6 +2,7 @@
 //! with, shared by the rules that ask whether PostgreSQL can find those rows
 //! through an index.
 
+use sql_traits::utils::walk::Walk;
 use std::{collections::HashMap, ops::ControlFlow};
 
 use sql_traits::{
@@ -10,7 +11,7 @@ use sql_traits::{
     traits::DatabaseLike,
     utils::walk::walk,
 };
-use sqlparser::ast::{BinaryOperator, Expr, Query, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Query, Visitor};
 
 use crate::{
     deployment::Deployment,
@@ -54,7 +55,7 @@ struct Caller<'a, 'db, DB: DatabaseLike> {
 impl<DB: DatabaseLike> Caller<'_, '_, DB> {
     /// Whether a side derives from the caller, judged against the policy's
     /// row outside sublinks and with no column reference inside them.
-    fn derives<V: Visit>(&self, node: &V, in_sublink: bool) -> Result<bool, LookupError> {
+    fn derives<V: Walk>(&self, node: &V, in_sublink: bool) -> Result<bool, LookupError> {
         if in_sublink {
             return Ok(holds_caller(self.deployment, node)
                 && walk(node, &mut ColumnReference).is_continue());

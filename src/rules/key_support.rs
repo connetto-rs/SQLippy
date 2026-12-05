@@ -1,6 +1,7 @@
 //! Unique keys, foreign keys and the equalities of a `SELECT`, shared by the
 //! rules that ask whether an equality pins rows down.
 
+use sql_traits::utils::walk::Walk;
 use std::{iter, ops::ControlFlow};
 
 use sql_traits::{
@@ -12,7 +13,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     Distinct, Expr, GroupByExpr, InTarget, OrderBy, OrderByKind, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, TableFactor, Value, ValueWithSpan, Visit, Visitor,
+    SelectItemQualifiedWildcardKind, TableFactor, Value, ValueWithSpan, Visitor,
 };
 
 use crate::rules::{
@@ -49,7 +50,7 @@ impl<DB: DatabaseLike> Instance<'_, DB> {
     /// Whether `part` reads a column of this relation, itself or through a
     /// subquery it holds, resolved in `scope` and, inside the subquery, in
     /// the statement's scope `full`.
-    pub(crate) fn read_in<V: Visit + ?Sized>(
+    pub(crate) fn read_in<V: Walk + ?Sized>(
         &self,
         database: &DB,
         full: &ColumnScope<'_, '_, DB>,

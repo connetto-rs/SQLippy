@@ -1,5 +1,6 @@
 //! Submodule providing the `OrderedSetAsDisjunction` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{collections::HashSet, ops::ControlFlow};
 
 use sql_traits::{
@@ -10,7 +11,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     BinaryOperator, Delete, Expr, InTarget, JoinConstraint, JoinOperator, Select, Statement,
-    TableFactor, UnaryOperator, Update, Visit, Visitor,
+    TableFactor, UnaryOperator, Update, Visitor,
 };
 
 use crate::{
@@ -732,7 +733,7 @@ impl TypedFinder for Finder {
         false
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

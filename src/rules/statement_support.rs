@@ -1,6 +1,7 @@
 //! Walks over the queries of a statement an application sends, shared by the
 //! query rules.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -13,7 +14,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         Delete, Expr, FromTable, Insert, LimitClause, Query, Select, SetExpr, Statement, Update,
-        UpdateTableFromKind, Visit, Visitor, With,
+        UpdateTableFromKind, Visitor, With,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -127,7 +128,7 @@ impl<F: FnMut(&Expr) -> Result<(), LookupError>> OwnLevel<F> {
     }
 
     /// Runs `check` over one clause of the `SELECT`.
-    pub(crate) fn over<V: Visit + ?Sized>(&mut self, part: &V) -> Result<(), LookupError> {
+    pub(crate) fn over<V: Walk + ?Sized>(&mut self, part: &V) -> Result<(), LookupError> {
         walk(part, self).break_value().map_or(Ok(()), Err)
     }
 

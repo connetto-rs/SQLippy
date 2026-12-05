@@ -1,12 +1,13 @@
 //! Submodule providing the `RepeatedRecursionBound` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{collections::BTreeMap, convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
     traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, TableFactor, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, TableFactor, Visitor};
 
 use crate::{
     engine::Engine,
@@ -182,7 +183,7 @@ impl Visitor for Bounds {
 }
 
 /// The recursion bounds a node holds, each once.
-fn bounds_of<V: Visit + ?Sized>(node: &V) -> Vec<String> {
+fn bounds_of<V: Walk + ?Sized>(node: &V) -> Vec<String> {
     let mut bounds = Bounds::default();
     let ControlFlow::Continue(()) = walk(node, &mut bounds);
     bounds.0.sort();

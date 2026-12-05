@@ -1,5 +1,6 @@
 //! Submodule providing the `UnseededPolicySet` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -8,7 +9,7 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Select, TableFactor, Visit, Visitor};
+use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Select, TableFactor, Visitor};
 
 use crate::{
     deployment::{Declaration, Deployment},
@@ -196,7 +197,7 @@ impl<DB: DatabaseLike> Visitor for Seed<'_, '_, DB> {
 }
 
 /// Reports unconstrained seeds in a reachable function body.
-fn check_body<DB: DatabaseLike, V: Visit + ?Sized>(
+fn check_body<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     function: &DB::Function,
     body: &V,

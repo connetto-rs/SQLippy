@@ -3,6 +3,7 @@
 //! PostgreSQL gives its expressions, and reported by the rules that judge an
 //! expression by what its operands are.
 
+use sql_traits::utils::walk::Walk;
 use std::fmt::Display;
 
 use sql_traits::{
@@ -10,7 +11,6 @@ use sql_traits::{
     structs::{ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{CheckConstraintLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike},
 };
-use sqlparser::ast::Visit;
 
 use crate::{
     error::{Interruption, PolicySite},
@@ -82,7 +82,7 @@ pub(crate) trait TypedFinder {
     /// # Errors
     ///
     /// Returns the lookup error resolving a name of `node` raised.
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

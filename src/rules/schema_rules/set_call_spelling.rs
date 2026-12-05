@@ -1,9 +1,10 @@
 //! Submodule providing the `SetCallSpelling` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
-use sqlparser::ast::{Expr, InTarget, Query, Statement, Visit, Visitor};
+use sqlparser::ast::{Expr, InTarget, Query, Statement, Visitor};
 
 use crate::{
     engine::Engine,
@@ -205,7 +206,7 @@ impl<DB: DatabaseLike> Visitor for Spellings<'_, DB> {
 struct Finder;
 
 impl ExpressionFinder for Finder {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,

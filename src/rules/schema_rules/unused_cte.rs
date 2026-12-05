@@ -1,9 +1,10 @@
 //! Submodule providing the `UnusedCte` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
-use sqlparser::ast::{ObjectName, Query, Statement, Visit, Visitor};
+use sqlparser::ast::{ObjectName, Query, Statement, Visitor};
 
 use crate::{
     engine::Engine,
@@ -81,7 +82,7 @@ impl Visitor for Unread {
 }
 
 impl ExpressionFinder for UnusedItems {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         _database: &DB,
         node: &V,

@@ -1,6 +1,7 @@
 //! Submodule providing the query rules that read unique keys and foreign
 //! keys.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -13,7 +14,7 @@ use sql_traits::{
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, FunctionArguments, GroupByExpr, Join, JoinConstraint,
     JoinOperator, LimitClause, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    Statement, Visit, Visitor,
+    Statement, Visitor,
 };
 
 use crate::{
@@ -548,7 +549,7 @@ impl<DB: DatabaseLike> QueryRule for DistinctOverReferencedSide<DB> {
 /// many rows the `FROM` produces: a window call, or a call that may run an
 /// aggregate, unless it is written with `DISTINCT` or is one of the
 /// aggregates a repeated row cannot change.
-fn counts_rows<DB: DatabaseLike, V: Visit + ?Sized>(
+fn counts_rows<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     part: &V,
 ) -> Result<bool, LookupError> {

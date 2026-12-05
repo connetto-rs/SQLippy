@@ -1,11 +1,12 @@
 //! Submodule providing the `NonterminatingRecursiveCte` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{
     BinaryOperator, Cte, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, Query, Statement, Value, Visit, Visitor,
+    Ident, Query, Statement, Value, Visitor,
 };
 
 use crate::{
@@ -359,7 +360,7 @@ fn forward(expression: &Expr) -> bool {
 }
 
 impl ExpressionFinder for UnendingItems {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         _database: &DB,
         node: &V,

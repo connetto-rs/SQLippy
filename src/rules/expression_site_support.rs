@@ -2,12 +2,13 @@
 //! function bodies and statements, walked for one kind of expression and
 //! reported by the rules finding it.
 
+use sql_traits::utils::walk::Walk;
 use sql_traits::{
     errors::LookupError,
     traits::{CheckConstraintLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike},
 };
 use sqlparser::{
-    ast::{Expr, Query, Statement, Value, Visit},
+    ast::{Expr, Query, Statement, Value},
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -44,7 +45,7 @@ pub(crate) trait ExpressionFinder {
     /// # Errors
     ///
     /// Returns the lookup error resolving a name of `node` raised.
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,
@@ -56,7 +57,7 @@ pub(crate) trait ExpressionFinder {
     /// # Errors
     ///
     /// Returns the lookup error resolving a name of `node` raised.
-    fn find_in_body<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         _function: &DB::Function,

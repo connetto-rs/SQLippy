@@ -1,6 +1,7 @@
 //! Submodule providing the rules that report comparisons of PostgreSQL
 //! geometric values.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -9,7 +10,7 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike, OperatorLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{Expr, Statement, Visit, Visitor};
+use sqlparser::ast::{Expr, Statement, Visitor};
 
 use crate::{
     engine::Engine,
@@ -308,7 +309,7 @@ impl<DB: DatabaseLike> Visitor for Comparisons<'_, '_, '_, DB> {
 
 /// The expressions of `node` the rule `judged` reports, each with its
 /// finding.
-fn comparisons<DB: DatabaseLike, V: Visit + ?Sized>(
+fn comparisons<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
@@ -331,7 +332,7 @@ impl TypedFinder for Judged {
         true
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,
