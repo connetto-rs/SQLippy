@@ -2,6 +2,7 @@
 //! schema holds them: column, domain and function types, and casts or calls
 //! in defaults, checks, policies, views and SQL function bodies.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -16,7 +17,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         ArrayElemTypeDef, DataType, ExactNumberInfo, Expr, FunctionArguments, TimezoneInfo,
-        TypedString, Visit, Visitor,
+        TypedString, Visitor,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -238,7 +239,7 @@ impl Visitor for WrittenTypes {
 }
 
 /// The flawed constructs written in a node.
-fn written_in<V: Visit + ?Sized>(node: &V) -> Vec<(TypeFlaw, String)> {
+fn written_in<V: Walk + ?Sized>(node: &V) -> Vec<(TypeFlaw, String)> {
     let mut found = WrittenTypes::default();
     let _ = walk(node, &mut found);
     found.0

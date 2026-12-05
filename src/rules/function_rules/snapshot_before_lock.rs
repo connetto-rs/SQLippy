@@ -1,6 +1,7 @@
 //! Functions that take a lock and then read rows the transaction's snapshot
 //! may predate.
 
+use sql_traits::utils::walk::Walk;
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
@@ -13,7 +14,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionBehavior, InTarget, ObjectName, Query, SetExpr, Statement,
-    TableFactor, UnaryOperator, Visit, Visitor,
+    TableFactor, UnaryOperator, Visitor,
 };
 use sqlparser_plpgsql::embedded::{Node, NodeKind};
 
@@ -472,7 +473,7 @@ impl<'db, DB: DatabaseLike> Locks<'db, DB> {
         }
     }
 
-    fn fragment<V: Visit + ?Sized>(&mut self, node: &V, state: &mut Snapshot) {
+    fn fragment<V: Walk + ?Sized>(&mut self, node: &V, state: &mut Snapshot) {
         let mut fragment = Fragment {
             database: self.database,
             locks: Vec::new(),

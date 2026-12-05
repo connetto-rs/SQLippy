@@ -1,5 +1,6 @@
 //! Submodule providing the `CaseSensitiveEmail` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -14,7 +15,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, SelectItem, SetExpr,
-        Statement, Visit, Visitor,
+        Statement, Visitor,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -453,7 +454,7 @@ impl TypedFinder for Finder<'_> {
         false
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

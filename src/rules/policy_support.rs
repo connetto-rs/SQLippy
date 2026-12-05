@@ -1,5 +1,6 @@
 //! Facts about row-level security policies shared by the policy rules.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, collections::BTreeSet, mem, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -15,7 +16,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, CreatePolicyCommand, Expr, FunctionArguments, FunctionSecurity, ObjectName,
-        Owner, Query, Select, Statement, TableFactor, Visit, Visitor,
+        Owner, Query, Select, Statement, TableFactor, Visitor,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -701,13 +702,13 @@ impl Visitor for CallerTerm<'_> {
 
 /// Whether the node holds a term identifying the caller: a declared
 /// credential, a `current_setting` call or a read of the current role.
-pub(crate) fn holds_caller<V: Visit>(deployment: &Deployment, node: &V) -> bool {
+pub(crate) fn holds_caller<V: Walk>(deployment: &Deployment, node: &V) -> bool {
     walk(node, &mut CallerTerm(deployment)).is_break()
 }
 
 /// Whether a policy operand on `table` is derived from the caller alone,
 /// holding a caller term and no reference to the row being checked.
-pub(crate) fn derives_from_caller<DB: DatabaseLike, V: Visit>(
+pub(crate) fn derives_from_caller<DB: DatabaseLike, V: Walk>(
     database: &DB,
     table: &DB::Table,
     deployment: &Deployment,
@@ -718,7 +719,7 @@ pub(crate) fn derives_from_caller<DB: DatabaseLike, V: Visit>(
 
 /// Row references of a policy expression on `table`, to `column` alone when
 /// given.
-fn row_references<'db, DB: DatabaseLike, V: Visit>(
+fn row_references<'db, DB: DatabaseLike, V: Walk>(
     database: &'db DB,
     table: &'db DB::Table,
     column: Option<&'db DB::Column>,
@@ -742,7 +743,7 @@ fn row_references<'db, DB: DatabaseLike, V: Visit>(
 
 /// Returns whether a policy expression on `table` depends on the row it is
 /// evaluated for, or on its `column` alone when given.
-pub(crate) fn reads_row<'db, DB: DatabaseLike, V: Visit>(
+pub(crate) fn reads_row<'db, DB: DatabaseLike, V: Walk>(
     database: &'db DB,
     table: &'db DB::Table,
     column: Option<&'db DB::Column>,
@@ -867,7 +868,7 @@ impl<'p, 'a, DB: DatabaseLike> Evaluating<'p, 'a, DB> {
     }
 
     /// Whether the caller may evaluate `node`.
-    fn evaluates<N: Visit + ?Sized>(&mut self, node: &N) -> Result<bool, LookupError> {
+    fn evaluates<N: Walk + ?Sized>(&mut self, node: &N) -> Result<bool, LookupError> {
         match walk(node, self) {
             ControlFlow::Continue(()) => Ok(true),
             ControlFlow::Break(found) => found.map_or(Ok(false), Err),

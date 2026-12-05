@@ -2,6 +2,7 @@
 //! domains, views, function bodies and statements write, for the rules
 //! reporting a form that reads fewer terms.
 
+use sql_traits::utils::walk::Walk;
 use sql_traits::{
     errors::LookupError,
     structs::{
@@ -13,7 +14,7 @@ use sql_traits::{
         PolicyLike, TableLike, ViewLike,
     },
 };
-use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator, Visit};
+use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator};
 use sqlparser_expr_eval::{Atom, Minimal, Site, Volatility, minimal};
 
 use crate::{
@@ -129,7 +130,7 @@ fn may_simplify(expression: &Expr, site: Site) -> bool {
 /// Whether a clause within `node` may have a simpler form, a `WHERE` or an
 /// `ON` only when `filters` holds, and a select-list value at any of
 /// `value_sites`.
-fn clauses_may_simplify<N: Visit + ?Sized>(node: &N, filters: bool, value_sites: &[Site]) -> bool {
+fn clauses_may_simplify<N: Walk + ?Sized>(node: &N, filters: bool, value_sites: &[Site]) -> bool {
     let mut found = false;
     let visited = visit_clauses(node, |clause, expression| {
         found = found
@@ -213,7 +214,7 @@ fn simpler_form<DB: DatabaseLike>(
 /// # Errors
 ///
 /// Returns the lookup errors reading a clause.
-fn clause_forms<N: Visit + ?Sized, DB: DatabaseLike>(
+fn clause_forms<N: Walk + ?Sized, DB: DatabaseLike>(
     database: &DB,
     node: &N,
     read: &Read<'_>,
@@ -256,7 +257,7 @@ fn clause_forms<N: Visit + ?Sized, DB: DatabaseLike>(
 /// # Errors
 ///
 /// Returns the lookup errors reading a clause.
-fn context_forms<N: Visit + ?Sized, DB: DatabaseLike>(
+fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
     database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &N,

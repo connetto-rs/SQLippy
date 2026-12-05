@@ -1,5 +1,6 @@
 //! Submodule providing the `UnfilteredChangeTrigger` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -120,7 +121,7 @@ struct Unfiltered<'r, 'db, DB: DatabaseLike> {
 impl<DB: DatabaseLike> Unfiltered<'_, '_, DB> {
     /// Records a write `node` makes to another table on a path that has not
     /// compared `OLD` with `NEW`.
-    fn wrote<V: sqlparser::ast::Visit + ?Sized>(&mut self, node: &V, state: Compared) {
+    fn wrote<V: Walk + ?Sized>(&mut self, node: &V, state: Compared) {
         if !state.0 && !self.reach.occurrences(node).is_empty() {
             self.found = true;
         }

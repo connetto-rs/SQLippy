@@ -1,5 +1,6 @@
 //! Submodule providing the `CteShadowsRelation` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -8,7 +9,7 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike, Relation, TableLike, ViewLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{Ident, Query, Statement, Visit, Visitor};
+use sqlparser::ast::{Ident, Query, Statement, Visitor};
 
 use crate::{
     error::Interruption,
@@ -41,7 +42,7 @@ impl Visitor for Items {
 
 /// The items of `node` whose name `path`, or the database's search path when
 /// `None`, resolves to a stored relation.
-fn shadowing<DB: DatabaseLike, V: Visit + ?Sized>(
+fn shadowing<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
@@ -73,7 +74,7 @@ fn shadowing<DB: DatabaseLike, V: Visit + ?Sized>(
 }
 
 impl ExpressionFinder for ShadowingItems {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,
@@ -81,7 +82,7 @@ impl ExpressionFinder for ShadowingItems {
         shadowing(database, node, None)
     }
 
-    fn find_in_body<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         function: &DB::Function,

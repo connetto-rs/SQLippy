@@ -1,5 +1,6 @@
 //! Nullable column operands of scalar concatenation.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -8,7 +9,7 @@ use sql_traits::{
     traits::{ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, TableLike, ViewLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{BinaryOperator, Expr, Query, Statement, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Query, Statement, Visitor};
 
 use crate::{
     error::Interruption,
@@ -207,7 +208,7 @@ impl<DB: DatabaseLike> Visitor for Concatenations<'_, '_, '_, DB> {
 }
 
 /// Finds chains in a node whose names and types `context` resolves.
-fn found<DB: DatabaseLike, V: Visit + ?Sized>(
+fn found<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,

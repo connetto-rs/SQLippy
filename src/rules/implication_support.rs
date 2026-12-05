@@ -1,6 +1,7 @@
 //! Whether a filter implies the conditions of row-level-security policies,
 //! compared as written once the columns each tests go by one name.
 
+use sql_traits::utils::walk::{Walk, WalkMut};
 use std::{borrow::Cow, convert::Infallible, iter, mem, ops::ControlFlow, ptr, slice};
 
 use sql_traits::{
@@ -13,8 +14,7 @@ use sqlparser::ast::{
     AccessExpr, BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, JoinConstraint,
     JoinOperator, LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr,
-    TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions,
+    TableAlias, TableFactor, UnaryOperator, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::rules::{
@@ -702,7 +702,7 @@ pub(crate) fn is_column(expression: &Expr) -> bool {
 
 /// Whether `node` mentions a column, which in a policy can be one of the
 /// row's.
-fn references_column<V: Visit>(node: &V) -> bool {
+fn references_column<V: Walk>(node: &V) -> bool {
     walk_expressions(node, |expression| {
         if is_column(expression) {
             ControlFlow::Break(())
@@ -715,7 +715,7 @@ fn references_column<V: Visit>(node: &V) -> bool {
 
 /// Whether `node` mentions a column or reads an input parameter as `$n`,
 /// either of which may hold another value where it is read again.
-pub(crate) fn reads_column_or_parameter<V: Visit>(node: &V) -> bool {
+pub(crate) fn reads_column_or_parameter<V: Walk>(node: &V) -> bool {
     walk_expressions(node, |expression| {
         if is_column(expression) || parameter_ordinal(expression).is_some() {
             ControlFlow::Break(())
@@ -774,7 +774,7 @@ pub(crate) struct StoredRelation {
 /// reference is ambiguous, or a reference other than a parameter is read
 /// inside a subquery that reads anything but stored tables or may name its
 /// output where a column is expected.
-pub(crate) fn renamed<'q, N: Visit + VisitMut + Clone>(
+pub(crate) fn renamed<'q, N: Walk + WalkMut + Clone>(
     node: &N,
     rename: impl Fn(&Expr) -> Option<Term>,
     relation: impl Fn(&ObjectName) -> Option<StoredRelation>,
@@ -969,7 +969,7 @@ impl<'r, 'q> Resolver<'r, 'q> {
     }
 
     /// `node` renamed, or `None` when a reference does not resolve.
-    fn renamed<N: Visit + VisitMut + Clone>(mut self, node: &N) -> Option<N> {
+    fn renamed<N: Walk + WalkMut + Clone>(mut self, node: &N) -> Option<N> {
         if walk(node, &mut self).is_break() {
             return None;
         }

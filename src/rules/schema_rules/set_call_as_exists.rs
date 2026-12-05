@@ -1,9 +1,10 @@
 //! Submodule providing the `SetCallAsExists` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{collections::HashSet, ops::ControlFlow, ptr};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
-use sqlparser::ast::{Expr, Query, SelectItem, Statement, UnaryOperator, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, SelectItem, Statement, UnaryOperator, Visitor};
 
 use crate::{
     engine::Engine,
@@ -208,7 +209,7 @@ impl<DB: DatabaseLike> Visitor for Checks<'_, DB> {
 struct Finder;
 
 impl ExpressionFinder for Finder {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,

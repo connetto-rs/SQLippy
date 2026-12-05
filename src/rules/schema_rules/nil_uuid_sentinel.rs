@@ -1,11 +1,12 @@
 //! Submodule providing the `NilUuidSentinel` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget,
-    Statement, Visit, Visitor,
+    Statement, Visitor,
 };
 
 use crate::{
@@ -316,7 +317,7 @@ impl Visitor for SentinelTests<'_> {
 
 /// The tests against the nil UUID on `engine` in `node` but the `exempt`
 /// ones, each described and rendered as SQL.
-fn sentinel_tests<V: Visit + ?Sized>(
+fn sentinel_tests<V: Walk + ?Sized>(
     node: &V,
     engine: Engine,
     exempt: Vec<&Expr>,
@@ -338,7 +339,7 @@ fn sentinel_tests<V: Visit + ?Sized>(
 struct Finder(Engine);
 
 impl ExpressionFinder for Finder {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         _database: &DB,
         node: &V,

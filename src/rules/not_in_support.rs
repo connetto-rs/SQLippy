@@ -1,6 +1,7 @@
 //! `NOT IN` over a subquery or a list holding a `NULL`, shared by the rules
 //! reporting it.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -14,7 +15,7 @@ use sqlparser::ast::{
     BinaryOperator, CastKind, Cte, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select,
     SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, UnaryOperator,
-    Value, Visit, Visitor, With,
+    Value, Visitor, With,
 };
 
 use crate::rules::{
@@ -839,7 +840,7 @@ impl<DB: DatabaseLike> Visitor for NotIns<'_, DB> {
 }
 
 /// The `NOT IN` subqueries and `NULL` lists a node holds.
-fn not_ins<DB: DatabaseLike, V: Visit + ?Sized>(
+fn not_ins<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     node: &V,
 ) -> Result<Vec<NotIn>, LookupError> {
@@ -862,7 +863,7 @@ pub(crate) struct NotInCheck {
 }
 
 impl ExpressionFinder for NotInCheck {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,

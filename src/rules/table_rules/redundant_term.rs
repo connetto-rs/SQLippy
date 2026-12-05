@@ -1,5 +1,6 @@
 //! Submodule providing the `RedundantTerm` rule.
 
+use sql_traits::utils::walk::Walk;
 use sql_traits::{
     errors::LookupError,
     structs::{
@@ -386,7 +387,7 @@ pub(crate) fn assumed<'db, DB: DatabaseLike>(
 /// # Errors
 ///
 /// Returns the lookup errors reading a clause.
-fn clause_findings<DB: DatabaseLike, N: sqlparser::ast::Visit + ?Sized>(
+fn clause_findings<DB: DatabaseLike, N: Walk + ?Sized>(
     context: &ExpressionContext<'_, '_, DB>,
     node: &N,
 ) -> Result<Vec<ClauseFinding>, LookupError> {

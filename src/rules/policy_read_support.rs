@@ -1,6 +1,7 @@
 //! The tables a policy clause reads through its sublinks, the views they read
 //! and the functions it calls, each with the role whose policies apply there.
 
+use sql_traits::utils::walk::Walk;
 use std::{collections::BTreeSet, ops::ControlFlow};
 
 use sql_traits::{
@@ -11,7 +12,7 @@ use sql_traits::{
     },
     utils::walk::walk,
 };
-use sqlparser::ast::{Expr, FunctionSecurity, Query, Visit, Visitor};
+use sqlparser::ast::{Expr, FunctionSecurity, Query, Visitor};
 
 use crate::rules::{function_rules::unreadable_body, policy_support::held_by_name};
 
@@ -302,7 +303,7 @@ impl<DB: DatabaseLike> Visitor for SublinkReads<'_, DB> {
 /// Returns whether the node holds a sublink or a call that reads a table
 /// past no policy, and every table it reads, past policies or not. A query
 /// passed as the node is read as a sublink.
-pub(crate) fn sublink_reads<'db, DB: DatabaseLike, N: Visit + ?Sized>(
+pub(crate) fn sublink_reads<'db, DB: DatabaseLike, N: Walk + ?Sized>(
     database: &'db DB,
     policy: &'db DB::Policy,
     node: Option<&N>,
@@ -321,7 +322,7 @@ pub(crate) fn reads_relation<DB: DatabaseLike>(
 }
 
 /// Collects relation reads from a policy clause.
-fn collect_reads<'db, DB: DatabaseLike, N: Visit + ?Sized>(
+fn collect_reads<'db, DB: DatabaseLike, N: Walk + ?Sized>(
     database: &'db DB,
     policy: &'db DB::Policy,
     node: Option<&N>,

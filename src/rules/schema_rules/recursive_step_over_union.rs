@@ -1,9 +1,8 @@
 //! Submodule providing the `RecursiveStepOverUnion` rule.
 
+use sql_traits::utils::walk::Walk;
 use sql_traits::{errors::LookupError, traits::DatabaseLike};
-use sqlparser::ast::{
-    SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins, Visit,
-};
+use sqlparser::ast::{SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins};
 
 use crate::{
     engine::Engine,
@@ -59,7 +58,7 @@ fn union_factor(factor: &TableFactor) -> bool {
 struct UnionSteps(Engine);
 
 impl ExpressionFinder for UnionSteps {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         _database: &DB,
         node: &V,

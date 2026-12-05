@@ -1,13 +1,13 @@
 //! The `WHERE`, `ON` and select-list expressions of the queries and
 //! statements within a node.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{errors::LookupError, utils::walk::walk};
 use sqlparser::ast::{
     Expr, FromTable, JoinConstraint, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableFactor, TableWithJoins, UnaryOperator, UpdateTableFromKind, Value, Visit,
-    Visitor,
+    Statement, TableFactor, TableWithJoins, UnaryOperator, UpdateTableFromKind, Value, Visitor,
 };
 
 use crate::{engine::Engine, rules::cte_support::join_constraint};
@@ -30,7 +30,7 @@ pub(crate) enum Clause {
 /// # Errors
 ///
 /// Returns the first error `visit` returns.
-pub(crate) fn visit_clauses<N: Visit + ?Sized>(
+pub(crate) fn visit_clauses<N: Walk + ?Sized>(
     node: &N,
     visit: impl FnMut(Clause, &Expr) -> Result<(), LookupError>,
 ) -> Result<(), LookupError> {

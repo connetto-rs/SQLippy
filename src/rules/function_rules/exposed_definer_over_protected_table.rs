@@ -24,7 +24,7 @@ use sql_traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
         PolicyLike, Relation, RoleLike, TableLike, TriggerLike, UserDefinedTypeLike,
     },
-    utils::walk::{walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
+    utils::walk::{self, walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
     utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
 use sqlparser::{
@@ -36,7 +36,7 @@ use sqlparser::{
         ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
         SetOperator, SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance,
         TableObject, TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
-        UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visit, Visitor,
+        UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor,
         VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
@@ -2449,7 +2449,7 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
     }
 
     /// Whether `node` evaluates alike for a caller and for the owner.
-    fn reads_alike<N: Visit + ?Sized>(&mut self, node: &N) -> Result<bool, LookupError> {
+    fn reads_alike<N: walk::Walk + ?Sized>(&mut self, node: &N) -> Result<bool, LookupError> {
         match walk(node, self) {
             ControlFlow::Continue(()) => Ok(true),
             ControlFlow::Break(found) => found.map_or(Ok(false), Err),
@@ -5802,7 +5802,7 @@ fn in_tests<'q>(body: &'q SetExpr, found: &mut Vec<(&'q Select, &'q Expr)>) {
 
 /// Hands `each` every query of `node` that `depth` of its queries enclose,
 /// until `each` breaks.
-fn nested_queries<N: Visit + ?Sized, B>(
+fn nested_queries<N: walk::Walk + ?Sized, B>(
     node: &N,
     depth: usize,
     each: impl FnMut(&Query) -> ControlFlow<B>,
@@ -7539,7 +7539,7 @@ impl<DB: DatabaseLike> Keyed<'_, DB> {
 /// The calls in `node` written with the name of `callee`, whatever schema
 /// or path they resolve on, each by the address of the expression or the
 /// relation written as the call. Every call that may reach `callee` is one.
-fn calls_of<F: FunctionLike, N: Visit + ?Sized>(node: &N, callee: &F) -> Vec<*const ()> {
+fn calls_of<F: FunctionLike, N: walk::Walk + ?Sized>(node: &N, callee: &F) -> Vec<*const ()> {
     struct Calls<'n> {
         name: &'n str,
         found: Vec<*const ()>,
@@ -8503,7 +8503,7 @@ fn present(from: &TableWithJoins, position: usize) -> bool {
 
 /// The relations of every `FROM` item of the `SELECT`s `node` holds that
 /// [`present`] takes, which no outer join fills with `NULL`s.
-fn present_relations<N: Visit + ?Sized>(node: &N) -> Vec<*const TableFactor> {
+fn present_relations<N: walk::Walk + ?Sized>(node: &N) -> Vec<*const TableFactor> {
     struct Present(Vec<*const TableFactor>);
     impl Visitor for Present {
         type Break = Infallible;
