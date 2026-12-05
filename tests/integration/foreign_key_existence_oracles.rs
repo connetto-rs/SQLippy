@@ -8,7 +8,9 @@ use crate::common::{
     organizations_item,
 };
 use crate::rule_findings::findings;
+use sql_traits::errors::LookupError;
 use sqlippy::prelude::*;
+use sqlparser::dialect::PostgreSqlDialect;
 
 const SECRETS: &str = "CREATE ROLE app;
     CREATE TABLE secrets (id INT PRIMARY KEY);
@@ -1857,6 +1859,25 @@ fn a_before_trigger_confining_the_key_to_rows_its_query_reads_is_clean() {
              RAISE EXCEPTION 'not readable';"
                 .to_owned(),
         ),
+        (
+            "",
+            requiring(
+                "EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id
+                   AND person.id IN (SELECT other.id FROM people other))",
+            ),
+        ),
+        (
+            "",
+            requiring("NEW.performed_by_id IN (SELECT person.id FROM people person ORDER BY person.id)"),
+        ),
+        (
+            "",
+            format!(
+                "{} {}",
+                requiring("NEW.performed_by_id IN (SELECT person.id FROM people person)"),
+                requiring("EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id)"),
+            ),
+        ),
     ] {
         assert_eq!(
             confined_runs(
@@ -1914,6 +1935,23 @@ fn a_before_trigger_whose_query_reads_otherwise_than_a_check_is_reported() {
             requiring("NEW.performed_by_id IN (SELECT person.id FROM people person)"),
             "",
         ),
+        (
+            "",
+            requiring(
+                "EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id
+                   AND person.id IN (SELECT other.id FROM
+                     (SELECT * FROM people UNION SELECT * FROM generate_series(1, 1)) other))",
+            ),
+            "",
+        ),
+        (
+            "",
+            requiring(
+                "EXISTS (SELECT 1 FROM people person WHERE person.id = NEW.performed_by_id
+                   AND person.id IN (SELECT other.id FROM people other ORDER BY other.id))",
+            ),
+            "",
+        ),
     ] {
         assert_eq!(
             confined_runs(
@@ -1925,6 +1963,42 @@ fn a_before_trigger_whose_query_reads_otherwise_than_a_check_is_reported() {
             ),
             ["runs.runs_performer"],
             "{header} {body} {extra}"
+        );
+    }
+}
+
+#[test]
+fn a_before_trigger_query_naming_an_unresolvable_relation_or_column_fails_the_lookup() {
+    let invalid_name: fn(&LookupError) -> bool =
+        |error| matches!(error, LookupError::InvalidObjectName { .. });
+    let ambiguous: fn(&LookupError) -> bool =
+        |error| matches!(error, LookupError::AmbiguousTableLookup { .. });
+    for (test, expected) in [
+        (
+            "NEW.performed_by_id IN (SELECT person.id FROM elsewhere.public.people person)",
+            invalid_name,
+        ),
+        (
+            "NEW.performed_by_id IN (SELECT id FROM people person, people other)",
+            ambiguous,
+        ),
+    ] {
+        let mut constrainer: GenericConstrainer<ParserDB> =
+            ForeignKeyExistenceOracle::default().into();
+        constrainer.set_deployment(Deployment::default().with_app_role("app"));
+        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+            "{SECRETS} {PERFORMED_RUNS}
+             CREATE FUNCTION require_performer() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN {} RETURN NEW; END $$;
+             CREATE TRIGGER runs_performer BEFORE UPDATE OF performed_by_id ON runs FOR EACH ROW
+               {PERFORMER_SET} EXECUTE FUNCTION require_performer();",
+            requiring(test)
+        ))
+        .expect("schema parses");
+        let diagnostics = constrainer.diagnostics(&database);
+        assert!(
+            matches!(diagnostics.as_slice(), [Error::Lookup(error)] if expected(error)),
+            "{test}: {diagnostics:?}"
         );
     }
 }
