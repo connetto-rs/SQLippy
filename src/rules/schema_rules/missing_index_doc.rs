@@ -1,6 +1,6 @@
 //! Submodule providing the `MissingIndexDoc` rule.
 
-use sql_traits::traits::{DatabaseLike, IndexLike, Relation, TableIndexLike, TableLike, ViewLike};
+use sql_traits::traits::{DatabaseLike, IndexLike, TableIndexLike, TableLike, ViewLike};
 
 use crate::{
     error::Interruption,
@@ -75,24 +75,23 @@ impl<DB: DatabaseLike> SchemaRule for MissingIndexDoc<DB> {
                 ),
             )?;
         }
-        for index in database.materialized_view_indexes() {
-            if index.index_doc(database)?.is_some() {
-                continue;
-            }
-            let Relation::MaterializedView(view) = index.relation(database)? else {
-                continue;
-            };
+        for view in database.materialized_views() {
             let view_name = view.view_name();
-            let index_name = index.name().unwrap_or("unnamed");
-            reporter.materialized_view(
-                view,
-                format!(
-                    "Index '{index_name}' on materialized view '{view_name}' has no documentation."
-                ),
-                format!(
-                    "Document index '{index_name}' with a comment block above its CREATE INDEX or with COMMENT ON INDEX, naming the queries it serves."
-                ),
-            )?;
+            for index in database.indexes_on_materialized_view(view)? {
+                if index.index_doc(database)?.is_some() {
+                    continue;
+                }
+                let index_name = index.name().unwrap_or("unnamed");
+                reporter.materialized_view(
+                    view,
+                    format!(
+                        "Index '{index_name}' on materialized view '{view_name}' has no documentation."
+                    ),
+                    format!(
+                        "Document index '{index_name}' with a comment block above its CREATE INDEX or with COMMENT ON INDEX, naming the queries it serves."
+                    ),
+                )?;
+            }
         }
         Ok(())
     }
