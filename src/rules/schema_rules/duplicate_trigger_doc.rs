@@ -73,7 +73,7 @@ impl<DB: DatabaseLike> SchemaRule for DuplicateTriggerDoc<DB> {
     ) -> Result<(), Interruption> {
         for triggered in triggered_relations(database)? {
             let mut documented = Vec::new();
-            for trigger in triggered.triggers {
+            for trigger in triggered.triggers.iter().copied() {
                 if let Some(documentation) = trigger.trigger_doc(database)? {
                     documented.push((trigger, documentation));
                 }
@@ -82,8 +82,8 @@ impl<DB: DatabaseLike> SchemaRule for DuplicateTriggerDoc<DB> {
             for (later, earlier) in repeated_documentation(documented) {
                 let later_name = later.name();
                 let earlier_name = earlier.name();
-                reporter.relation(
-                    triggered.relation,
+                triggered.report(
+                    reporter,
                     format!(
                         "Trigger '{later_name}' on '{relation_name}' has the same documentation as trigger '{earlier_name}'."
                     ),
