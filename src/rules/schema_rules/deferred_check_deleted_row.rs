@@ -1,5 +1,6 @@
 //! Submodule providing the `DeferredCheckDeletedRow` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -126,7 +127,7 @@ impl FlowState for Established {
 }
 
 /// Whether `node` reads a field of `NEW`.
-fn reads_new<N: sqlparser::ast::Visit>(node: &N) -> bool {
+fn reads_new<N: Walk>(node: &N) -> bool {
     struct ReadsNew;
     impl Visitor for ReadsNew {
         type Break = ();

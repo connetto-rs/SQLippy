@@ -2,6 +2,7 @@
 //! reads, and the terms of a recursive item, shared by the rules on common
 //! table expressions.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, collections::HashMap, convert::Infallible, iter, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -14,7 +15,7 @@ use sql_traits::{
 use sqlparser::ast::{
     BinaryOperator, Cte, Expr, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator,
     ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    TableAlias, TableFactor, TableWithJoins, Visit, Visitor, With,
+    TableAlias, TableFactor, TableWithJoins, Visitor, With,
 };
 
 use crate::rules::{
@@ -795,7 +796,7 @@ impl<'s, 'q> Items<'s, 'q> {
 /// Visits recursive items without restricting their joined relations.
 pub(crate) fn recursive_items<V, E, F>(node: &V, mut judge: F) -> Result<(), E>
 where
-    V: Visit + ?Sized,
+    V: Walk + ?Sized,
     F: FnMut(&Cte, &RecursiveItem<'_>) -> Result<(), E>,
 {
     scoped_recursive_items(node, |item, recursive, _, _| judge(item, recursive))
@@ -812,7 +813,7 @@ where
 /// Returns the first error `judge` returns.
 pub(crate) fn scoped_recursive_items<V, E, F>(node: &V, mut judge: F) -> Result<(), E>
 where
-    V: Visit + ?Sized,
+    V: Walk + ?Sized,
     F: FnMut(&Cte, &RecursiveItem<'_>, Option<&Items<'_, '_>>, &Query) -> Result<(), E>,
 {
     below(node, None, None, None, &mut judge)
@@ -825,7 +826,7 @@ type ItemJudge<'j, E> =
 /// Calls [`scoped_query`] with `scope` on every query of `node` that no
 /// other query of `node` holds, other than `owner` and the bodies of its
 /// `WITH` items, each under `root`, or as its own root when `None`.
-fn below<V: Visit + ?Sized, E>(
+fn below<V: Walk + ?Sized, E>(
     node: &V,
     owner: Option<&Query>,
     scope: Option<&Items<'_, '_>>,

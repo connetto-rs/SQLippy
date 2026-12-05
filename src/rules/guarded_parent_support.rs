@@ -4,6 +4,7 @@
 //! refuses at commit while no subtype row holds its key, or which a subtype
 //! row holds the key of whenever an `ON CONFLICT` clause skips the insert.
 
+use sql_traits::utils::walk::Walk;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -18,7 +19,7 @@ use sqlparser::ast::{
     BinaryOperator, ConflictTarget, Delete, Expr, FromTable, GroupByExpr, Ident, InTarget, Insert,
     ObjectNamePart, OnConflict, OnConflictAction, OnInsert, Query, Select, SelectItem, SetExpr,
     Statement, TableFactor, TableInheritance, TableObject, TriggerEvent, TriggerPeriod,
-    UnaryOperator, Visit,
+    UnaryOperator,
 };
 use sqlparser_plpgsql::embedded::{Block, Loop, Node, NodeKind};
 
@@ -895,7 +896,7 @@ struct Guard<'p, 'db, DB: DatabaseLike> {
 
 impl<DB: DatabaseLike> Guard<'_, '_, DB> {
     /// Whether `node` may write either table.
-    fn writes<N: Visit + ?Sized>(&mut self, node: &N) -> bool {
+    fn writes<N: Walk + ?Sized>(&mut self, node: &N) -> bool {
         !self.table_writes.occurrences(node).is_empty()
             || !self.referenced_writes.occurrences(node).is_empty()
     }

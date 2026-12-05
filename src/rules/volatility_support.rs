@@ -1,6 +1,7 @@
 //! Finds the terms of an expression that PostgreSQL may evaluate to another
 //! value on each call.
 
+use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -10,7 +11,7 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
 use sqlparser::ast::{
-    ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionBehavior, InTarget, Visit, Visitor,
+    ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionBehavior, InTarget, Visitor,
 };
 
 /// Whether an operator written `name` may run a `VOLATILE` function, `custom`
@@ -182,7 +183,7 @@ impl<DB: DatabaseLike> Visitor for VolatileTerm<'_, DB> {
 /// Whether evaluating `node` may run a `VOLATILE` function, directly or
 /// through an operator or an explicit cast, a call or operator the schema
 /// does not declare included.
-pub(crate) fn runs_volatile<DB: DatabaseLike, V: Visit + ?Sized>(database: &DB, node: &V) -> bool {
+pub(crate) fn runs_volatile<DB: DatabaseLike, V: Walk + ?Sized>(database: &DB, node: &V) -> bool {
     walk(node, &mut VolatileTerm(database)).is_break()
 }
 

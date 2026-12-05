@@ -1,6 +1,7 @@
 //! The walk shared by the rules judging how date and time values meet, and
 //! the equalities and the day-valued operands they read.
 
+use sql_traits::utils::walk::Walk;
 use std::{fmt::Display, ops::ControlFlow};
 
 use sql_traits::{
@@ -14,7 +15,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     DataType, Expr, FromTable, Join, JoinConstraint, Query, Select, SetExpr, Statement,
-    TableFactor, TableWithJoins, UpdateTableFromKind, Visit, Visitor,
+    TableFactor, TableWithJoins, UpdateTableFromKind, Visitor,
 };
 
 use crate::{
@@ -231,7 +232,7 @@ impl<J: Judge, DB: DatabaseLike> Visitor for Walker<'_, '_, '_, '_, J, DB> {
 
 /// The findings `judge` records walking `node`, whose expressions `context`
 /// binds and types, each with the node it is located at.
-fn located<J: Judge, DB: DatabaseLike, V: Visit + ?Sized>(
+fn located<J: Judge, DB: DatabaseLike, V: Walk + ?Sized>(
     judge: &J,
     database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
@@ -256,7 +257,7 @@ impl<J: Judge> TypedFinder for Finder<J> {
         self.0.reads_checks()
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

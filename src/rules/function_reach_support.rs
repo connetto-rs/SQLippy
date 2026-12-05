@@ -1,6 +1,7 @@
 //! Whether a statement or an expression reaches something a rule looks for,
 //! directly or through the SQL and PL/pgSQL bodies of the functions it calls.
 
+use sql_traits::utils::walk::Walk;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -17,7 +18,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName,
-        ObjectNamePart, Statement, Value, ValueWithSpan, Visit, Visitor,
+        ObjectNamePart, Statement, Value, ValueWithSpan, Visitor,
     },
     dialect::PostgreSqlDialect,
     tokenizer::{Token, Tokenizer},
@@ -335,7 +336,7 @@ impl<'db, DB: DatabaseLike, S: Sought> Reach<'db, DB, S> {
 
     /// The occurrences in `node`, rendered, with what each one is: those it
     /// holds and the calls to functions that reach one.
-    pub(crate) fn occurrences<V: Visit + ?Sized>(&mut self, node: &V) -> Vec<(String, S::Found)> {
+    pub(crate) fn occurrences<V: Walk + ?Sized>(&mut self, node: &V) -> Vec<(String, S::Found)> {
         let mut occurrences = Occurrences {
             reach: self,
             found: Vec::new(),
@@ -426,7 +427,7 @@ impl<'db, DB: DatabaseLike, S: Sought> Reach<'db, DB, S> {
     }
 
     /// Whether a parsed body holds an occurrence.
-    fn node_reaches<V: Visit + ?Sized>(&mut self, node: &V) -> bool {
+    fn node_reaches<V: Walk + ?Sized>(&mut self, node: &V) -> bool {
         !self.occurrences(node).is_empty()
     }
 

@@ -1,9 +1,10 @@
 //! Submodule providing the `ImplicitPrecedence` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{convert::Infallible, fmt, ops::ControlFlow};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
-use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator, Visitor};
 
 use crate::{
     error::Interruption,
@@ -438,7 +439,7 @@ fn wrap_operand(expression: &mut Expr, index: usize) {
 struct Finder;
 
 impl ExpressionFinder for Finder {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         _database: &DB,
         node: &V,

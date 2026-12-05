@@ -2,6 +2,7 @@
 //! `ComputedFloatEquality` and `FloatEquality` rules, which split it by
 //! whether a compared value is computed.
 
+use sql_traits::utils::walk::Walk;
 use std::{fmt::Display, ops::ControlFlow};
 
 use sql_traits::{
@@ -17,7 +18,7 @@ use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Join, NamedWindowExpr, ObjectName,
     OrderByExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visit, Visitor, WindowSpec, WindowType,
+    UnaryOperator, Value, Visitor, WindowSpec, WindowType,
 };
 
 use crate::{
@@ -947,7 +948,7 @@ impl<DB: DatabaseLike, L> Visitor for Equalities<'_, '_, '_, DB, L> {
 
 /// The exact floating-point equalities of `node`, whose expressions
 /// `context` binds and types for `engine`, each located by `locate`.
-fn equalities<DB: DatabaseLike, V: Visit + ?Sized, L>(
+fn equalities<DB: DatabaseLike, V: Walk + ?Sized, L>(
     context: &ExpressionContext<'_, '_, DB>,
     engine: Engine,
     node: &V,
@@ -972,7 +973,7 @@ impl TypedFinder for Operands {
         true
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

@@ -1,6 +1,7 @@
 //! Whether a key a client role writes tells it if a row it cannot read
 //! exists, shared by the foreign key and unique key existence oracles.
 
+use sql_traits::utils::walk::Walk;
 use std::{
     borrow::Cow,
     cell::{Cell, OnceCell, RefCell},
@@ -26,8 +27,8 @@ use sqlparser::{
     ast::{
         BinaryOperator, Cte, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
         IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
-        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor, Visit,
-        Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
+        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor, Visitor,
+        VisitorMut, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -3614,7 +3615,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// Whether `node` reads a relation by the name of a `WITH` item in
     /// scope, which no expression read outside the query declaring it reads.
-    fn names_item<V: Visit + ?Sized>(&self, node: &V) -> bool {
+    fn names_item<V: Walk + ?Sized>(&self, node: &V) -> bool {
         let items = self.items.borrow();
         !items.is_empty() && names_relation(node, |name| items.iter().any(|item| item.name == name))
     }
@@ -3916,7 +3917,7 @@ fn body_reader<F: FunctionLike>(function: &F, reader: Reader) -> Reader {
 /// function name declared in more than one schema counts as reaching
 /// another, since overloads resolve by argument types the paths may order
 /// differently.
-pub(crate) fn resolves_alike<DB: DatabaseLike, V: Visit>(
+pub(crate) fn resolves_alike<DB: DatabaseLike, V: Walk>(
     database: &DB,
     body: &V,
     path: &[(Cow<'_, str>, bool)],
@@ -4302,7 +4303,7 @@ fn plain_items(with: &With) -> Option<Vec<Rc<Item>>> {
 
 /// Whether `node` reads a relation written as one name whose stored name
 /// `named` accepts.
-fn names_relation<V: Visit + ?Sized>(node: &V, named: impl Fn(&str) -> bool) -> bool {
+fn names_relation<V: Walk + ?Sized>(node: &V, named: impl Fn(&str) -> bool) -> bool {
     walk_relations(node, |relation| match relation.0.as_slice() {
         [part] if part.as_ident().is_some_and(|part| named(&identifier(part))) => {
             ControlFlow::Break(())

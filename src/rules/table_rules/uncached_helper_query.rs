@@ -1,5 +1,6 @@
 //! Submodule providing the `UncachedHelperQuery` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{collections::HashMap, ops::ControlFlow};
 
 use sql_traits::{
@@ -12,7 +13,7 @@ use sql_traits::{
     traits::{DataStatementLike, DatabaseLike, FunctionLike, PolicyLike, TableLike},
     utils::walk::walk,
 };
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, TableFactor, Value, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, TableFactor, Value, Visitor};
 
 use crate::{
     engine::Engine,
@@ -131,7 +132,7 @@ impl<'db, DB: DatabaseLike> Root<'_, '_, '_, 'db, DB> {
     /// arguments, its column references bound first by `local`, the context
     /// of `node` alone, and the rest by the body. A name an opaque relation of
     /// `node`, such as a function in `FROM`, may hold is bound by neither.
-    fn independent<N: Visit + ?Sized>(
+    fn independent<N: Walk + ?Sized>(
         &self,
         node: &N,
         local: Option<&ExpressionContext<'_, 'db, DB>>,
@@ -210,7 +211,7 @@ impl<'db, DB: DatabaseLike> Relations<'db, DB> {
 
     /// Whether the calls `node` makes, resolved in `context`, reach a
     /// function reading a relation.
-    fn calls<N: Visit + ?Sized>(
+    fn calls<N: Walk + ?Sized>(
         &mut self,
         context: &ExpressionContext<'_, 'db, DB>,
         node: &N,
@@ -392,7 +393,7 @@ impl<DB: DatabaseLike> Visitor for Parts<'_, '_, '_, '_, '_, DB> {
 
 /// Appends to `found` the parts [`Parts`] collects in `node`, a statement or
 /// expression of the body `root` describes.
-fn collect<'db, DB: DatabaseLike, N: Visit + ?Sized>(
+fn collect<'db, DB: DatabaseLike, N: Walk + ?Sized>(
     database: &'db DB,
     root: &Root<'_, '_, '_, 'db, DB>,
     relations: &mut Relations<'db, DB>,

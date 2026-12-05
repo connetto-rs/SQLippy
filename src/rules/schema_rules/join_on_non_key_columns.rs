@@ -1,5 +1,6 @@
 //! Submodule providing the `JoinOnNonKeyColumns` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -11,7 +12,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     Expr, Ident, JoinConstraint, ObjectName, Query, Select, SetExpr, Statement, TableAlias,
-    TableFactor, TableWithJoins, Visit, Visitor,
+    TableFactor, TableWithJoins, Visitor,
 };
 
 use crate::{
@@ -588,7 +589,7 @@ impl<DB: DatabaseLike> Visitor for Roots<'_, DB> {
 struct NonKeyJoins;
 
 impl ExpressionFinder for NonKeyJoins {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,

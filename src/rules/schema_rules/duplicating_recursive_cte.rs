@@ -1,5 +1,6 @@
 //! Submodule providing the `DuplicatingRecursiveCte` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -8,7 +9,7 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement, Visit,
+    Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind, Statement,
 };
 
 use crate::{
@@ -91,7 +92,7 @@ fn projection<'q, DB: DatabaseLike>(
 
 /// The duplicating walks of `node`, resolving walked relations on `path`, or
 /// on the database's search path when `None`.
-fn duplicating<DB: DatabaseLike, V: Visit + ?Sized>(
+fn duplicating<DB: DatabaseLike, V: Walk + ?Sized>(
     database: &DB,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
@@ -172,7 +173,7 @@ fn quoted_names<T: TableLike>(tables: &[&T]) -> String {
 }
 
 impl ExpressionFinder for DuplicatingItems {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         node: &V,
@@ -180,7 +181,7 @@ impl ExpressionFinder for DuplicatingItems {
         duplicating(database, node, None)
     }
 
-    fn find_in_body<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         function: &DB::Function,

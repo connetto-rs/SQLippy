@@ -1,9 +1,10 @@
 //! Submodule providing the `SettingCastThroughModifier` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
-use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, Statement, Visit, Visitor};
+use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, Statement, Visitor};
 
 use crate::{
     engine::Engine,
@@ -154,7 +155,7 @@ impl Visitor for ModifiedCasts {
 struct Finder;
 
 impl ExpressionFinder for Finder {
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         _database: &DB,
         node: &V,

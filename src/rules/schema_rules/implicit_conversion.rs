@@ -1,5 +1,6 @@
 //! Submodule providing the `ImplicitConversion` rule.
 
+use sql_traits::utils::walk::Walk;
 use std::{
     fmt::{self, Display},
     ops::ControlFlow,
@@ -16,7 +17,7 @@ use sql_traits::{
     traits::DatabaseLike,
     utils::walk::walk,
 };
-use sqlparser::ast::{self, Expr, Query, SetExpr, Statement, UnaryOperator, Visit, Visitor};
+use sqlparser::ast::{self, Expr, Query, SetExpr, Statement, UnaryOperator, Visitor};
 use sqlparser_expr_eval::{CoercionStep, Type};
 
 use crate::{
@@ -878,7 +879,7 @@ impl<DB: DatabaseLike, L> Visitor for Conversions<'_, '_, '_, DB, L> {
 
 /// The implicit conversions of `node`, whose expressions `context` binds
 /// and types, each located by `locate`.
-fn conversions<DB: DatabaseLike, V: Visit + ?Sized, L>(
+fn conversions<DB: DatabaseLike, V: Walk + ?Sized, L>(
     database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
@@ -903,7 +904,7 @@ impl TypedFinder for Finder {
         true
     }
 
-    fn find<DB: DatabaseLike, V: Visit + ?Sized>(
+    fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         database: &DB,
         context: &ExpressionContext<'_, '_, DB>,

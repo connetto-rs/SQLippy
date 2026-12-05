@@ -2,6 +2,7 @@
 //! values another call of it yields, read from how its body compares an
 //! input parameter of an enum type.
 
+use sql_traits::utils::walk::Walk;
 use std::{cell::RefCell, iter, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -18,7 +19,7 @@ use sqlparser::ast::{
     ArgMode, BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionBehavior, GroupByExpr, InTarget, JoinConstraint, JoinOperator,
     Query, Select, SelectFlavor, SelectItem, SetExpr, SetOperator, Statement, TableFactor,
-    TableFunctionArgs, TableWithJoins, Visit, Visitor,
+    TableFunctionArgs, TableWithJoins, Visitor,
 };
 
 use crate::rules::{
@@ -213,7 +214,7 @@ struct Descent<'l, 'c, 'q, 'a, DB: DatabaseLike> {
 
 impl<'a, DB: DatabaseLike> Descent<'_, '_, '_, 'a, DB> {
     /// Whether `node` reads the parameter or a `WITH` item reading it.
-    fn touches<N: Visit + ?Sized>(&self, node: &N) -> bool {
+    fn touches<N: Walk + ?Sized>(&self, node: &N) -> bool {
         walk(node, &mut Touch(self)).is_break()
     }
 
