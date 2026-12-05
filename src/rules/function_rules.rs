@@ -26,6 +26,7 @@ mod snapshot_before_lock;
 pub use snapshot_before_lock::SnapshotBeforeLock;
 mod plpgsql_ambiguous_name;
 pub use plpgsql_ambiguous_name::PlpgsqlAmbiguousName;
+pub(crate) use plpgsql_ambiguous_name::collision;
 mod dead_branch;
 pub use dead_branch::DeadBranch;
 mod decided_branch;

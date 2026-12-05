@@ -152,7 +152,10 @@ use crate::{
 /// condition when, running with its caller's rights, it raises or returns
 /// `NULL` unless `NEW`'s key columns meet it, and its `WHEN` skips only rows
 /// holding a `NULL` key column or, on `UPDATE`, an unchanged key, neither of
-/// which PostgreSQL checks. An `UPDATE` keeps a key column the role may not
+/// which PostgreSQL checks. The condition may test the key against a
+/// subquery reading the referenced table, as `NEW.key IN (SELECT id FROM
+/// parent)`, when every name in the subquery binds as it would in a check.
+/// An `UPDATE` keeps a key column the role may not
 /// update, unless another foreign key of the table cascades or sets a
 /// default into it when a client role updates or deletes the row it
 /// references. A `WHEN` tests the remaining key columns unchanged by
