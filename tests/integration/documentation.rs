@@ -386,7 +386,10 @@ fn undocumented_indexes_are_reported_and_constraint_indexes_and_partition_copies
                  CREATE UNIQUE INDEX notes_lower_slug ON notes (lower(slug));
                  COMMENT ON INDEX notes_lower_slug IS 'Keeps slugs unique regardless of case.';
                  CREATE MATERIALIZED VIEW authors AS SELECT DISTINCT author FROM notes;
-                 CREATE INDEX authors_author ON authors (author);"
+                 CREATE INDEX authors_author ON authors (author);
+                 CREATE MATERIALIZED VIEW slugs AS SELECT slug FROM notes;
+                 -- Looks a note up by its slug.
+                 CREATE INDEX slugs_slug ON slugs (slug);"
             )
         ),
         [
