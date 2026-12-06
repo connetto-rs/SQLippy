@@ -150,8 +150,10 @@ use super::plpgsql_ambiguous_name::collision;
 /// with [`Deployment::with_set_within`], read off a ladder of the schema, or
 /// selected by an arm of the body of a helper the policy's set calls, one
 /// the body joins by `UNION` or one seeding the `WITH RECURSIVE` walk the
-/// body returns, read with the literals the call passes for the helper's
-/// parameters.
+/// body returns, read with the call's arguments in place of the helper's
+/// parameters when each is a literal other than `NULL` or reads no column,
+/// parameter or subquery, calls no volatile function and yields inside a
+/// definer what it yields outside one.
 /// A non-negated `EXISTS` or `IN` over stored tables, such as one over a
 /// membership table, implies the policy's when its names resolve to the same
 /// tables and columns and it finds a row only where the policy's does,

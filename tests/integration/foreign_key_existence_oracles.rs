@@ -3734,3 +3734,102 @@ fn a_restrictive_read_a_caller_kind_wrapper_leaves_open_is_reported_on_the_refer
         );
     }
 }
+
+const INVITED_MEMBERSHIPS: &str = "CREATE SCHEMA authz; CREATE SCHEMA authz_private;
+    CREATE TABLE organizations (namespace_id INT, id INT, PRIMARY KEY (namespace_id, id));
+    CREATE TABLE invitations (namespace_id INT, id INT,
+        organization_namespace_id INT NOT NULL, organization_id INT NOT NULL, email TEXT NOT NULL,
+        PRIMARY KEY (namespace_id, id),
+        FOREIGN KEY (organization_namespace_id, organization_id) REFERENCES organizations (namespace_id, id));
+    CREATE TABLE memberships (id INT PRIMARY KEY,
+        organization_namespace_id INT NOT NULL, organization_id INT NOT NULL,
+        invitation_namespace_id INT NOT NULL, invitation_id INT NOT NULL,
+        CONSTRAINT memberships_organization FOREIGN KEY (organization_namespace_id, organization_id)
+          REFERENCES organizations (namespace_id, id),
+        CONSTRAINT memberships_invitation FOREIGN KEY (invitation_namespace_id, invitation_id)
+          REFERENCES invitations (namespace_id, id));
+    ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION authz.caller_kind() RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT current_setting('role') $$;
+    CREATE FUNCTION authz_private.pending_invitations(caller_kind TEXT)
+      RETURNS TABLE (organization_namespace_id INT, organization_id INT, namespace_id INT, id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT invitation.organization_namespace_id, invitation.organization_id, invitation.namespace_id, invitation.id
+      FROM public.invitations invitation WHERE invitation.email = current_setting('app.email') $$;
+    CREATE FUNCTION authz.pending_invitations()
+      RETURNS TABLE (organization_namespace_id INT, organization_id INT, namespace_id INT, id INT)
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT * FROM authz_private.pending_invitations(authz.caller_kind()) $$;
+    CREATE POLICY memberships_insert ON memberships FOR INSERT TO app
+      WITH CHECK ((organization_namespace_id, organization_id, invitation_namespace_id, invitation_id)
+        IN (SELECT * FROM authz.pending_invitations()));
+    GRANT INSERT ON memberships TO app;";
+
+#[test]
+fn a_read_through_a_projection_of_the_check_call_admits_the_key() {
+    let public_projection = "CREATE FUNCTION authz.invited_organizations()
+          RETURNS TABLE (namespace_id INT, id INT) LANGUAGE sql STABLE SECURITY DEFINER AS $$
+          SELECT invitation.organization_namespace_id, invitation.organization_id
+          FROM authz.pending_invitations() invitation $$;";
+    let private_projection = "CREATE FUNCTION authz_private.invited_organizations(caller_kind TEXT)
+          RETURNS TABLE (namespace_id INT, id INT) LANGUAGE sql STABLE SECURITY DEFINER AS $$
+          SELECT invitation.organization_namespace_id, invitation.organization_id
+          FROM authz_private.pending_invitations(caller_kind) invitation $$;
+        CREATE FUNCTION authz.invited_organizations()
+          RETURNS TABLE (namespace_id INT, id INT) LANGUAGE sql STABLE SECURITY DEFINER AS $$
+          SELECT * FROM authz_private.invited_organizations(authz.caller_kind()) $$;";
+    let through_helper = "CREATE POLICY organizations_select ON organizations FOR SELECT TO app
+          USING ((namespace_id, id) IN (SELECT * FROM authz.invited_organizations()));";
+    let variants = [
+        (
+            "inline projection",
+            String::from(
+                "CREATE POLICY organizations_select ON organizations FOR SELECT TO app
+                  USING ((namespace_id, id) IN (SELECT invitation.organization_namespace_id,
+                    invitation.organization_id FROM authz.pending_invitations() invitation));",
+            ),
+        ),
+        ("public projection helper", format!("{public_projection} {through_helper}")),
+        ("caller-kind wrapper over a private projection", format!("{private_projection} {through_helper}")),
+        (
+            "public helper projecting the private call",
+            format!(
+                "CREATE FUNCTION authz.invited_organizations()
+                  RETURNS TABLE (namespace_id INT, id INT) LANGUAGE sql STABLE SECURITY DEFINER AS $$
+                  SELECT invitation.organization_namespace_id, invitation.organization_id
+                  FROM authz_private.pending_invitations(authz.caller_kind()) invitation $$; {through_helper}"
+            ),
+        ),
+        (
+            "private projection called with a literal",
+            format!(
+                "{private_projection} CREATE POLICY organizations_select ON organizations FOR SELECT TO app
+                  USING ((namespace_id, id) IN (SELECT * FROM authz_private.invited_organizations('app')));"
+            ),
+        ),
+        (
+            "control hiding every row",
+            String::from("CREATE POLICY organizations_select ON organizations FOR SELECT TO app USING (false);"),
+        ),
+    ];
+    let outcomes: Vec<(&str, bool)> = variants
+        .iter()
+        .map(|(name, policy)| {
+            let reported = reported(&format!("{INVITED_MEMBERSHIPS} {policy}"))
+                .into_iter()
+                .any(|(object, _)| object == "memberships.memberships_organization");
+            (*name, reported)
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("inline projection", false),
+            ("public projection helper", false),
+            ("caller-kind wrapper over a private projection", false),
+            ("public helper projecting the private call", false),
+            ("private projection called with a literal", true),
+            ("control hiding every row", true),
+        ]
+    );
+}
