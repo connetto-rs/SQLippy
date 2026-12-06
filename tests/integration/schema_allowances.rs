@@ -1,5 +1,5 @@
-//! Allowances naming a table, a foreign key, a referential action, a unique
-//! index, a view or a materialized view, observed through the public
+//! Allowances naming a table, a column, a foreign key, a referential action,
+//! a unique index, a view or a materialized view, observed through the public
 //! constrainer API.
 
 use sqlippy::prelude::*;
@@ -307,6 +307,104 @@ fn an_index_allowance_for_an_index_the_rule_skips_is_reported_unused() {
         [
             "the allowance for unscoped_unique_constraint_on_row_level_security_table on index 'users_pkey' of table 'users' excuses no violation"
         ]
+    );
+}
+
+const COLUMN_SCHEMA: &str = "
+    CREATE TABLE epoch (singleton BOOLEAN PRIMARY KEY, \"Label\" TEXT, \"Note\" TEXT);
+    CREATE TABLE commits (major INT PRIMARY KEY, \"Label\" TEXT);";
+
+const NOT_ID: &str = "primary_key_not_named_id";
+const MIXED_CASE_COLUMN: &str = "mixed_case_column_name";
+
+fn column_constrainer() -> GenericConstrainer<ParserDB> {
+    let mut constrainer: GenericConstrainer<ParserDB> = PrimaryKeyNotNamedId::default().into();
+    constrainer.register_column_rule(Box::new(MixedCaseColumnName::default()));
+    constrainer
+}
+
+/// Every violation `COLUMN_SCHEMA` raises with no allowance, sorted.
+fn column_findings() -> Vec<(&'static str, String)> {
+    let mut findings = vec![
+        (NOT_ID, "epoch.singleton".to_owned()),
+        (NOT_ID, "commits.major".to_owned()),
+        (MIXED_CASE_COLUMN, "epoch.Label".to_owned()),
+        (MIXED_CASE_COLUMN, "epoch.Note".to_owned()),
+        (MIXED_CASE_COLUMN, "commits.Label".to_owned()),
+    ];
+    findings.sort();
+    findings
+}
+
+/// `outcome` on `COLUMN_SCHEMA` with its violations sorted.
+fn column_outcome(
+    constrainer: &GenericConstrainer<ParserDB>,
+) -> (Vec<(&'static str, String)>, Vec<String>) {
+    let (mut violations, unused) = outcome(constrainer, COLUMN_SCHEMA);
+    violations.sort();
+    (violations, unused)
+}
+
+#[test]
+fn a_column_allowance_excuses_its_rule_on_that_column_alone() {
+    assert_eq!(
+        column_outcome(&column_constrainer()),
+        (column_findings(), vec![])
+    );
+    for (rule, host, column, excused) in [
+        (NOT_ID, "epoch", "singleton", "epoch.singleton"),
+        (NOT_ID, "commits", "major", "commits.major"),
+        (MIXED_CASE_COLUMN, "epoch", "Label", "epoch.Label"),
+        (MIXED_CASE_COLUMN, "epoch", "label", "epoch.Label"),
+        (MIXED_CASE_COLUMN, "commits", "Label", "commits.Label"),
+    ] {
+        let mut constrainer = column_constrainer();
+        constrainer.allow_column(rule, table(host), column);
+        let mut expected = column_findings();
+        expected.retain(|finding| *finding != (rule, excused.to_owned()));
+        assert_eq!(
+            column_outcome(&constrainer),
+            (expected, vec![]),
+            "{rule} {host} {column}"
+        );
+    }
+}
+
+#[test]
+fn a_column_allowance_that_excuses_nothing_is_reported_unused() {
+    for (rule, host, column) in [
+        (NOT_ID, "epoch", "Label"),
+        (NOT_ID, "commits", "singleton"),
+        (NOT_ID, "missing", "singleton"),
+        (MIXED_CASE_COLUMN, "epoch", "singleton"),
+    ] {
+        let mut constrainer = column_constrainer();
+        constrainer.allow_column(rule, table(host), column);
+        assert_eq!(
+            column_outcome(&constrainer),
+            (
+                column_findings(),
+                vec![format!(
+                    "the allowance for {rule} on column '{column}' of table '{host}' excuses no violation"
+                )]
+            ),
+            "{rule} {host} {column}"
+        );
+    }
+}
+
+#[test]
+fn a_table_allowance_does_not_excuse_a_finding_on_its_columns() {
+    let mut constrainer = column_constrainer();
+    constrainer.allow_table(NOT_ID, table("epoch"));
+    assert_eq!(
+        column_outcome(&constrainer),
+        (
+            column_findings(),
+            vec![format!(
+                "the allowance for {NOT_ID} on table 'epoch' excuses no violation"
+            )]
+        )
     );
 }
 

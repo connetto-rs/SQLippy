@@ -190,6 +190,8 @@ pub enum AllowedObject {
     Index(String),
     /// A policy on the table, by its name.
     Policy(String),
+    /// A column of the table, by its name.
+    Column(String),
 }
 
 impl Display for AllowedObject {
@@ -207,6 +209,7 @@ impl Display for AllowedObject {
             }
             Self::Index(name) => write!(formatter, "index '{name}'"),
             Self::Policy(name) => write!(formatter, "policy '{name}'"),
+            Self::Column(name) => write!(formatter, "column '{name}'"),
         }
     }
 }
@@ -251,7 +254,8 @@ impl Display for SchemaAllowance {
             AllowedObject::ForeignKey(_)
             | AllowedObject::ReferentialAction { .. }
             | AllowedObject::Index(_)
-            | AllowedObject::Policy(_) => {
+            | AllowedObject::Policy(_)
+            | AllowedObject::Column(_) => {
                 write!(formatter, " of table '{relation}'")?;
             }
         }
