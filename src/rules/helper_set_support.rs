@@ -210,9 +210,9 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     /// The helper the call `set` reaches, with the query its body runs for
     /// the call, when it is a set-returning `LANGUAGE sql` function that sets
     /// no parameter besides the search path, whose body names reach on that
-    /// path what they reach on the schema's own, and the call passes a
-    /// literal other than `NULL` for each input parameter, which the query
-    /// reads in place of every reference to the parameter.
+    /// path what they reach on the schema's own, and the call passes an
+    /// argument [`Self::is_invariant`] admits for each input parameter, which
+    /// the query reads in place of every reference to the parameter.
     fn helper_body(&self, set: &Expr) -> Result<Option<HelperBody<'a, DB>>, LookupError> {
         let Expr::Function(call) = set else {
             return Ok(None);
@@ -220,13 +220,14 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
         let Some(function) = called(self.database, call)? else {
             return Ok(None);
         };
-        let Some(arguments) = positional_arguments(call, function).filter(|arguments| {
-            arguments
-                .iter()
-                .all(|argument| literal(argument).is_some_and(|value| *value != Value::Null))
-        }) else {
+        let Some(arguments) = positional_arguments(call, function) else {
             return Ok(None);
         };
+        for argument in &arguments {
+            if !self.is_invariant(argument)? {
+                return Ok(None);
+            }
+        }
         if !sets_only_search_path(function) {
             return Ok(None);
         }
