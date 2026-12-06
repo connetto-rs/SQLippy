@@ -54,7 +54,8 @@ impl<'db, DB: DatabaseLike> ResolvedAllowance<'db, DB> {
             | AllowedObject::ForeignKey(_)
             | AllowedObject::ReferentialAction { .. }
             | AllowedObject::Index(_)
-            | AllowedObject::Policy(_) => database
+            | AllowedObject::Policy(_)
+            | AllowedObject::Column(_) => database
                 .table_by_target(target, case)
                 .ok()
                 .flatten()
@@ -246,7 +247,8 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         )
     }
 
-    /// Reports a violation on a column.
+    /// Reports a violation on a column, unless an allowance for this rule
+    /// names the column.
     ///
     /// # Errors
     ///
@@ -258,11 +260,19 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         message: String,
         resolution: String,
     ) -> Result<(), Interruption> {
-        let object = format!(
-            "{}.{}",
-            column.table(self.database).table_name(),
-            column.column_name()
-        );
+        let table = column.table(self.database);
+        if self.excused(|allowance| {
+            allowance.names_table(table)
+                && matches!(allowance.object, AllowedObject::Column(allowed) if IdentifierCase::Folded.identifiers_match(
+                    allowed,
+                    false,
+                    column.column_name(),
+                    column.column_name_is_quoted(),
+                ))
+        }) {
+            return Ok(());
+        }
+        let object = format!("{}.{}", table.table_name(), column.column_name());
         self.emit(
             Location::Column(Box::new(column.clone())),
             object,

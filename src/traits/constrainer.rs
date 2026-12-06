@@ -266,6 +266,35 @@ pub trait Constrainer: Default {
             .allow(rule, table, AllowedObject::Policy(policy.to_owned()));
     }
 
+    /// Excuses the violations of a rule reported on one column of a table.
+    /// The column name matches as the table's does, with case folded.
+    ///
+    /// An allowance that excuses nothing is reported as
+    /// [`Error::UnusedAllowance`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use sqlippy::prelude::*;
+    /// use sqlparser::dialect::PostgreSqlDialect;
+    ///
+    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    ///     "CREATE TABLE epoch (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton));",
+    /// )
+    /// .unwrap();
+    /// let mut constrainer: GenericConstrainer<ParserDB> = PrimaryKeyNotNamedId::default().into();
+    /// constrainer.allow_column(
+    ///     "primary_key_not_named_id",
+    ///     TargetName::new("epoch", false),
+    ///     "singleton",
+    /// );
+    /// assert!(constrainer.validate_schema(&database).is_ok());
+    /// ```
+    fn allow_column(&mut self, rule: &str, table: TargetName<'_>, column: &str) {
+        self.constrainer_mut()
+            .allow(rule, table, AllowedObject::Column(column.to_owned()));
+    }
+
     /// Excuses a rule's function findings for the given schema and name, including all overloads.
     ///
     /// An allowance that excuses nothing is reported as [`Error::UnusedAllowance`].
