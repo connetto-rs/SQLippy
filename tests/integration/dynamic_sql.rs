@@ -315,6 +315,50 @@ fn a_variable_holding_constant_or_quoted_text_is_not_reported() {
     }
 }
 
+/// A `CASE`, `COALESCE`, `GREATEST`, `LEAST` or `NULLIF` splices in the
+/// value it returns, never its conditions or a value `NULLIF` compares.
+#[test]
+fn a_chosen_value_splices_in_only_what_it_may_return() {
+    let count = |value: &str| {
+        reported(&function(
+            "p TEXT, k BOOLEAN",
+            &format!(
+                "DECLARE r BIGINT; BEGIN EXECUTE format('SELECT count(%s) FROM items', {value}) INTO r; RETURN r; END"
+            ),
+        ))
+    };
+    for value in [
+        "format('%I', p)",
+        "CASE WHEN k THEN format('%I', p) ELSE 'NULL' END",
+        "CASE WHEN k THEN format('%I', p) END",
+        "CASE WHEN p = 'name' THEN quote_ident(p) ELSE 'NULL' END",
+        "CASE p WHEN 'name' THEN 'name' ELSE '*' END",
+        "coalesce(quote_ident(p), 'NULL')",
+        "greatest(quote_ident(p), 'n')",
+        "least(quote_ident(p), 'n')",
+        "nullif(quote_ident(p), p)",
+    ] {
+        assert_eq!(count(value), Vec::<String>::new(), "{value}");
+    }
+    assert_eq!(
+        reported(&function(
+            "p TEXT, k BOOLEAN",
+            "DECLARE r BIGINT; BEGIN EXECUTE 'SELECT count(' || CASE WHEN k THEN quote_ident(p) ELSE 'NULL' END || ') FROM items' INTO r; RETURN r; END",
+        )),
+        Vec::<String>::new()
+    );
+    for value in [
+        "CASE WHEN k THEN p ELSE 'NULL' END",
+        "CASE WHEN k THEN 'NULL' ELSE p END",
+        "coalesce(p, 'NULL')",
+        "greatest('n', p)",
+        "least('n', p)",
+        "nullif(p, 'n')",
+    ] {
+        assert_eq!(count(value), ["f(TEXT, BOOLEAN)"], "{value}");
+    }
+}
+
 /// A procedure `CALL` runs outside a transaction block goes on after `COMMIT`
 /// and `ROLLBACK`, except inside a block with handlers, where they raise.
 #[test]

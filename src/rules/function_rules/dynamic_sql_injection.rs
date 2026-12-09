@@ -15,7 +15,10 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{function_rules::unreadable_body, policy_support::unnested},
+    rules::{
+        function_reach_support::keyword_arguments, function_rules::unreadable_body,
+        policy_support::unnested,
+    },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -34,10 +37,12 @@ const QUOTING: [&str; 3] = ["quote_ident", "quote_literal", "quote_nullable"];
 /// the literal or identifier it was meant to fill and run their own SQL.
 /// Values passed with `USING`, wrapped in `pg_catalog`'s `quote_ident`,
 /// `quote_literal` or `quote_nullable`, or filled into a `format` `%I` or
-/// `%L` placeholder are escaped. Values of a non-string type, or cast to
-/// one, cannot carry a quote and are not reported, and nor are values whose
-/// type is unknown. A field of `NEW` or `OLD` in a trigger function is a
-/// string when any table whose trigger runs the function gives that column
+/// `%L` placeholder are escaped. A `CASE`, `COALESCE`, `GREATEST`, `LEAST`
+/// or `NULLIF` splices in only the values it may return, so a choice between
+/// quoted and constant text is not reported. Values of a non-string type, or
+/// cast to one, cannot carry a quote and are not reported, and nor are values
+/// whose type is unknown. A field of `NEW` or `OLD` in a trigger function is
+/// a string when any table whose trigger runs the function gives that column
 /// a string type.
 ///
 /// A string variable of a PL/pgSQL body stands for every value that may
@@ -245,6 +250,36 @@ impl<'db, DB: DatabaseLike> Splices<'db, DB> {
                 } else {
                     Ok(())
                 };
+            }
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                for result in conditions
+                    .iter()
+                    .map(|condition| &condition.result)
+                    .chain(else_result.as_deref())
+                {
+                    self.visit(result, frame)?;
+                }
+                return Ok(());
+            }
+            Expr::Function(call) => {
+                if let Some(arguments) = ["coalesce", "greatest", "least"]
+                    .into_iter()
+                    .find_map(|keyword| keyword_arguments(call, keyword))
+                {
+                    for argument in arguments {
+                        self.visit(argument, frame)?;
+                    }
+                    return Ok(());
+                }
+                if let Some(mut arguments) = keyword_arguments(call, "nullif") {
+                    return arguments
+                        .next()
+                        .map_or(Ok(()), |first| self.visit(first, frame));
+                }
             }
             _ => {}
         }
