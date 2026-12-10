@@ -239,6 +239,7 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
                 operator,
                 left,
                 right,
+                ..
             } => {
                 let left = Self::definition(&left.definition())?;
                 match operator {
