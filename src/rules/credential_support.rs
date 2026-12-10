@@ -430,6 +430,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 operator,
                 left,
                 right,
+                ..
             } => match operator {
                 SetOperator::Union => {
                     self.column_is_null(&left.definition(), scope)?
