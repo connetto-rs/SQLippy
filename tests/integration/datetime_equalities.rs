@@ -137,6 +137,59 @@ fn timestamps_compared_for_equality_with_dates_are_reported() {
 }
 
 #[test]
+fn explicit_midnight_timestamp_literals_are_reported() {
+    check_query_rule(
+        EVENTS,
+        TimestampDateEquality::default(),
+        &[(
+            "SELECT id FROM events WHERE local_at = '2026-01-01 00:00'",
+            &["local_at = '2026-01-01 00:00'"],
+        )],
+    );
+}
+
+#[test]
+fn named_month_midnight_literals_are_reported() {
+    check_query_rule(
+        EVENTS,
+        TimestampDateEquality::default(),
+        &[(
+            "SELECT id FROM events WHERE local_at = 'January 1, 2026'",
+            &["local_at = 'January 1, 2026'"],
+        )],
+    );
+}
+
+#[test]
+fn non_midnight_and_infinite_timestamp_literals_are_not_reported() {
+    check_query_rule(
+        EVENTS,
+        TimestampDateEquality::default(),
+        &[
+            ("SELECT id FROM events WHERE local_at = 'infinity'", &[]),
+            ("SELECT id FROM events WHERE local_at = '-infinity'", &[]),
+            (
+                "SELECT id FROM events WHERE local_at = '2026-01-01 10:00'",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn sqlite_literals_keep_their_written_date_shape() {
+    for sql in [
+        "SELECT id FROM events WHERE at = 'January 1, 2026'",
+        "SELECT id FROM events WHERE at = '2026-01-01 00:00'",
+    ] {
+        assert!(
+            sqlite_objects(TimestampDateEquality::default(), SQLITE_EVENTS, sql).is_empty(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn same_day_tests_and_ordering_are_not_reported() {
     check_query_rule(
         EVENTS,
