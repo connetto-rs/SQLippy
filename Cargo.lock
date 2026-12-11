@@ -2322,8 +2322,8 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.8.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#b858b06d914f15d3c2e4ac4d8cce4570186d36b1"
+version = "0.9.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#ade15f6ad5b608f44ce311ba1d8597efaa03b958"
 dependencies = [
  "jiff 0.2.46",
  "thiserror",
@@ -2349,7 +2349,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
 dependencies = [
  "log",
  "recursive",
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#cc24d815ad5b881f447453369175210e512f23ca"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#e549540068e8767604084ebb0f897460cfc50fd5"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -2407,7 +2407,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#d4e04790587ecee76141c9ac8ee8d5e1da99a128"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
 dependencies = [
  "proc-macro2",
  "quote",
