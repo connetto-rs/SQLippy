@@ -13,6 +13,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike},
     utils::walk::walk,
 };
+use sql_values::postgres::{InputContext, PgTime, PgTimestamp};
 use sqlparser::ast::{
     DataType, Expr, FromTable, Join, JoinConstraint, Query, Select, SetExpr, Statement,
     TableFactor, TableWithJoins, UpdateTableFromKind, Visitor,
@@ -474,8 +475,8 @@ pub(crate) fn compared_columns(body: &SetExpr) -> Vec<(&SetExpr, &Expr, &Expr)> 
     found
 }
 
-/// Whether `text` writes a date alone, as `2026-01-01`.
-fn is_date_only(text: &str) -> bool {
+/// Whether `text` has SQLite's date-only shape.
+fn is_sqlite_date_text(text: &str) -> bool {
     let text = text.trim();
     text.len() == 10
         && text
@@ -487,11 +488,13 @@ fn is_date_only(text: &str) -> bool {
             })
 }
 
-/// Whether `expression`, a PostgreSQL timestamp, stands for a midnight that
-/// starts a day or a coarser period, as a date the comparison converts or a
-/// date-only literal cast to a timestamp, a value `date_trunc` truncates to
-/// a day or coarser, or the current day. Arithmetic on such a value moves it
-/// off midnight.
+/// Whether PostgreSQL reads `text` as a finite timestamp at midnight.
+fn is_midnight_literal(text: &str) -> bool {
+    PgTimestamp::parse(text, InputContext::new())
+        .is_ok_and(|timestamp| timestamp.time() == Some(PgTime::MIDNIGHT))
+}
+
+/// Whether `expression` stands for the start of a day or a coarser period.
 pub(crate) fn is_midnight<DB: DatabaseLike>(
     context: &ExpressionContext<'_, '_, DB>,
     expression: &Expr,
@@ -506,7 +509,9 @@ pub(crate) fn is_midnight<DB: DatabaseLike>(
             data_type: DataType::Timestamp(..) | DataType::Date,
             ..
         } => is_midnight(context, expr)?,
-        Expr::Value(_) | Expr::TypedString(_) => text_literal(expression).is_some_and(is_date_only),
+        Expr::Value(_) | Expr::TypedString(_) => {
+            text_literal(expression).is_some_and(is_midnight_literal)
+        }
         Expr::Function(call)
             if calls_catalog(call, "date_trunc")
                 && listed_arguments(call)
@@ -540,7 +545,7 @@ pub(crate) fn sqlite_date<DB: DatabaseLike>(
             (text, _) => text,
         },
         Expr::Value(_) => text_literal(expression)
-            .is_some_and(is_date_only)
+            .is_some_and(is_sqlite_date_text)
             .then_some(SqliteText::Date),
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => match context.reference(expression)? {
             Some((definition, _)) => sqlite_column(&definition)?,

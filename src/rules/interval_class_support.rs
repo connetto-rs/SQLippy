@@ -16,6 +16,9 @@ use sql_traits::{
     },
     utils::{identifier_resolution::stored_ident_name, scalar_family::ScalarFamily},
 };
+use sql_values::postgres::{
+    IntervalFields as StoredFields, IntervalTypmod, PgInterval, parse_interval_typmod,
+};
 use sqlparser::ast::{
     self, ArrayElemTypeDef, BinaryOperator, CharacterLength, DataType, DateTimeField, Expr,
     FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
@@ -39,6 +42,15 @@ pub(crate) struct Classes {
 }
 
 impl Classes {
+    /// Reads the nonzero fields without equating months with days or days with time.
+    fn stored(interval: PgInterval) -> Self {
+        Self {
+            months: interval.months != 0,
+            days: interval.days != 0,
+            clock: interval.microseconds != 0,
+        }
+    }
+
     pub(crate) const ALL: Self = Self {
         months: true,
         days: true,
@@ -282,9 +294,24 @@ impl Qualifier {
         Some(Self { leading, last })
     }
 
-    /// Whether the qualifier is `MINUTE TO SECOND`.
-    fn is_minute_to_second(self) -> bool {
-        self.leading == Unit::Minute && self.last == Unit::Second
+    /// Converts the qualifier to the input parser's field range.
+    fn stored(self) -> Option<StoredFields> {
+        Some(match (self.leading, self.last) {
+            (Unit::Year, Unit::Year) => StoredFields::Year,
+            (Unit::Month, Unit::Month) => StoredFields::Month,
+            (Unit::Day, Unit::Day) => StoredFields::Day,
+            (Unit::Hour, Unit::Hour) => StoredFields::Hour,
+            (Unit::Minute, Unit::Minute) => StoredFields::Minute,
+            (Unit::Second, Unit::Second) => StoredFields::Second,
+            (Unit::Year, Unit::Month) => StoredFields::YearToMonth,
+            (Unit::Day, Unit::Hour) => StoredFields::DayToHour,
+            (Unit::Day, Unit::Minute) => StoredFields::DayToMinute,
+            (Unit::Day, Unit::Second) => StoredFields::DayToSecond,
+            (Unit::Hour, Unit::Minute) => StoredFields::HourToMinute,
+            (Unit::Hour, Unit::Second) => StoredFields::HourToSecond,
+            (Unit::Minute, Unit::Second) => StoredFields::MinuteToSecond,
+            _ => return None,
+        })
     }
 
     /// The classes a value of `classes` keeps under the qualifier, which
@@ -337,502 +364,30 @@ impl Typmod {
         })
     }
 
-    /// Applies the type modifier to `amounts` as PostgreSQL's
-    /// `AdjustIntervalForTypmod` does, dropping the fields below the
-    /// qualifier's last and rounding the time half away from zero to the
-    /// precision.
-    fn adjust(self, amounts: &mut Amounts) {
-        const SCALES: [i64; 6] = [1_000_000, 100_000, 10_000, 1_000, 100, 10];
-        if let Some(qualifier) = self.qualifier {
-            amounts.truncate(qualifier.last);
-        }
-        if let Some(&scale) = self
+    /// Converts the modifier to the input parser's field range and precision.
+    fn stored(self) -> Option<IntervalTypmod> {
+        let fields = match self.qualifier {
+            Some(qualifier) => Some(qualifier.stored()?),
+            None => None,
+        };
+        let precision = self
             .precision
-            .and_then(|digits| usize::try_from(digits).ok())
-            .and_then(|digits| SCALES.get(digits))
-        {
-            let rounded = amounts
-                .microseconds
-                .saturating_abs()
-                .saturating_add(scale / 2);
-            amounts.microseconds = amounts.microseconds.signum() * (rounded - rounded % scale);
-        }
+            .map(|precision| u8::try_from(precision).unwrap_or(6));
+        IntervalTypmod::new(fields, precision)
     }
 }
 
-/// The amounts an interval stores in its three fields.
-#[derive(Default)]
-struct Amounts {
-    months: i64,
-    days: i64,
-    microseconds: i64,
-}
-
-const MICROSECONDS_PER_DAY: f64 = 86_400_000_000.0;
-
-/// The integer part of `value`, as C keeps it converting a `double` to an
-/// integer.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "PostgreSQL's interval input truncates each double it converts to an integer"
-)]
-const fn truncated(value: f64) -> i64 {
-    value as i64
-}
-
-impl Amounts {
-    /// Adds `number` counted in `unit` as PostgreSQL's interval input adds
-    /// a field, rounding a fraction of a year to months and carrying a
-    /// fraction of a month or a week to days and time. `None` past the
-    /// range of an `i64` or for a quarter, which interval input refuses.
-    fn add(&mut self, number: Number, unit: Unit) -> Option<()> {
-        let Number { whole, fraction } = number;
-        let microseconds_per: u32 = match unit {
-            Unit::Millennium => return self.add_years(number, 1_000),
-            Unit::Century => return self.add_years(number, 100),
-            Unit::Decade => return self.add_years(number, 10),
-            Unit::Year => return self.add_years(number, 1),
-            Unit::Quarter => return None,
-            Unit::Month => {
-                self.months = self.months.checked_add(whole)?;
-                return self.add_fraction_of_days(fraction * 30.0);
-            }
-            Unit::Week => {
-                self.days = self.days.checked_add(whole.checked_mul(7)?)?;
-                return self.add_fraction_of_days(fraction * 7.0);
-            }
-            Unit::Day => {
-                self.days = self.days.checked_add(whole)?;
-                return self.add_fraction_of_microseconds(fraction * MICROSECONDS_PER_DAY);
-            }
-            Unit::Hour => 3_600_000_000,
-            Unit::Minute => 60_000_000,
-            Unit::Second => 1_000_000,
-            Unit::Millisecond => 1_000,
-            Unit::Microsecond => 1,
-        };
-        self.add_microseconds(whole.checked_mul(i64::from(microseconds_per))?)?;
-        self.add_fraction_of_microseconds(fraction * f64::from(microseconds_per))
-    }
-
-    /// Adds `number` years counted `scale` at a time, as PostgreSQL's
-    /// `AdjustFractYears` rounds a fraction of them to months.
-    fn add_years(&mut self, number: Number, scale: i32) -> Option<()> {
-        let months = number.whole.checked_mul(i64::from(scale) * 12)?;
-        let fraction = truncated((number.fraction * f64::from(scale) * 12.0).round_ties_even());
-        self.months = self.months.checked_add(months)?.checked_add(fraction)?;
-        Some(())
-    }
-
-    /// Adds `days`, a fraction carried from a larger unit, as whole days
-    /// and the rest as time, as PostgreSQL's `AdjustFractDays` does.
-    fn add_fraction_of_days(&mut self, days: f64) -> Option<()> {
-        self.days = self.days.checked_add(truncated(days))?;
-        self.add_fraction_of_microseconds((days - days.trunc()) * MICROSECONDS_PER_DAY)
-    }
-
-    /// Adds `microseconds`, rounding a fraction of a microsecond away only
-    /// past one half, as PostgreSQL's `AdjustFractMicroseconds` does.
-    fn add_fraction_of_microseconds(&mut self, microseconds: f64) -> Option<()> {
-        let rest = microseconds - microseconds.trunc();
-        let rounding = if rest > 0.5 {
-            1
-        } else if rest < -0.5 {
-            -1
-        } else {
-            0
-        };
-        self.add_microseconds(truncated(microseconds).checked_add(rounding)?)
-    }
-
-    /// Adds `microseconds` to the time.
-    fn add_microseconds(&mut self, microseconds: i64) -> Option<()> {
-        self.microseconds = self.microseconds.checked_add(microseconds)?;
-        Some(())
-    }
-
-    /// The amounts a qualifier ending at `last` keeps.
-    const fn truncate(&mut self, last: Unit) {
-        match last {
-            Unit::Millennium | Unit::Century | Unit::Decade | Unit::Year => {
-                self.months -= self.months % 12;
-                self.days = 0;
-                self.microseconds = 0;
-            }
-            Unit::Quarter | Unit::Month => {
-                self.days = 0;
-                self.microseconds = 0;
-            }
-            Unit::Week | Unit::Day => self.microseconds = 0,
-            Unit::Hour => self.microseconds -= self.microseconds % 3_600_000_000,
-            Unit::Minute => self.microseconds -= self.microseconds % 60_000_000,
-            Unit::Second | Unit::Millisecond | Unit::Microsecond => {}
-        }
-    }
-
-    /// The classes holding a non-zero amount.
-    const fn classes(&self) -> Classes {
-        Classes {
-            months: self.months != 0,
-            days: self.days != 0,
-            clock: self.microseconds != 0,
-        }
-    }
-}
-
-/// A number PostgreSQL's interval input reads, its integer part and the
-/// fraction beyond it, both of the number's sign.
-#[derive(Clone, Copy)]
-struct Number {
-    whole: i64,
-    fraction: f64,
-}
-
-/// The integer `text` writes in decimal digits alone.
-fn digits(text: &str) -> Option<i64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// The fraction `.ddd` writes, as PostgreSQL's `ParseFraction` reads the
-/// digits after an integer, `.` alone writing zero.
-fn fraction(text: &str) -> Option<f64> {
-    let digits = text.strip_prefix('.')?;
-    if digits.is_empty() {
-        return Some(0.0);
-    }
-    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-impl Number {
-    /// The number a field of the interval input writes, as PostgreSQL's
-    /// `DecodeInterval` reads it, the integer and the digits after its `.`
-    /// apart.
-    fn field(token: &str) -> Option<Self> {
-        let unsigned = token.strip_prefix(['-', '+']).unwrap_or(token);
-        let (whole, rest) = unsigned.split_at(unsigned.find('.').unwrap_or(unsigned.len()));
-        if whole.is_empty() && (rest.is_empty() || unsigned.len() < token.len()) {
-            return None;
-        }
-        let whole = if whole.is_empty() { 0 } else { digits(whole)? };
-        let fraction = if rest.is_empty() {
-            0.0
-        } else {
-            fraction(rest)?
-        };
-        Some(if token.starts_with('-') {
-            Self {
-                whole: -whole,
-                fraction: -fraction,
-            }
-        } else {
-            Self { whole, fraction }
-        })
-    }
-
-    /// The number at the start of `text` an ISO 8601 interval writes and
-    /// the text after it, as PostgreSQL's `ParseISO8601Number` reads one
-    /// double and parts it.
-    fn iso(text: &str) -> Option<(Self, &str)> {
-        let bytes = text.as_bytes();
-        let digits_from = |start: usize| {
-            start
-                + bytes[start..]
-                    .iter()
-                    .take_while(|byte| byte.is_ascii_digit())
-                    .count()
-        };
-        let sign = usize::from(bytes.first() == Some(&b'-'));
-        let mut end = digits_from(sign);
-        let mut read = end > sign;
-        if bytes.get(end) == Some(&b'.') {
-            let after = digits_from(end + 1);
-            read |= after > end + 1;
-            end = after;
-        }
-        if !read {
-            return None;
-        }
-        if bytes.get(end) == Some(&b'e') {
-            let exponent = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
-            let after = digits_from(exponent);
-            if after > exponent {
-                end = after;
-            }
-        }
-        let value: f64 = text[..end].parse().ok()?;
-        if !(-1.0e15..=1.0e15).contains(&value) {
-            return None;
-        }
-        Some((
-            Self {
-                whole: truncated(value),
-                fraction: value - value.trunc(),
-            },
-            &text[end..],
-        ))
-    }
-
-    /// An integer with no fraction.
-    const fn whole(whole: i64) -> Self {
-        Self {
-            whole,
-            fraction: 0.0,
-        }
-    }
-}
-
-/// The microseconds a `[-]h:m[:s]` token writes, two parts read as `m:s`
-/// when the second has a fraction or the qualifier is `MINUTE TO SECOND`,
-/// as PostgreSQL's `DecodeTimeCommon` reads them.
-fn clock_token(token: &str, qualifier: Option<Qualifier>) -> Option<i64> {
-    let unsigned = token.strip_prefix(['-', '+']).unwrap_or(token);
-    let mut parts = unsigned.split(':');
-    let (first, second, third) = (parts.next()?, parts.next()?, parts.next());
-    if parts.next().is_some() {
-        return None;
-    }
-    let (hours, minutes, seconds) = match third {
-        Some(third) => (Some(first), second, Some(third)),
-        None if second.contains('.') || qualifier.is_some_and(Qualifier::is_minute_to_second) => {
-            (None, first, Some(second))
-        }
-        None => (Some(first), second, None),
-    };
-    let hours = hours.map_or(Some(0), digits)?;
-    let minutes = digits(minutes)?;
-    let (seconds, fraction) = match seconds {
-        Some(seconds) => {
-            let (whole, rest) = seconds.split_at(seconds.find('.').unwrap_or(seconds.len()));
-            let fraction = if rest.is_empty() {
-                0.0
-            } else {
-                fraction(rest)?
-            };
-            (
-                digits(whole)?,
-                truncated((fraction * 1_000_000.0).round_ties_even()),
-            )
-        }
-        None => (0, 0),
-    };
-    if minutes > 59 || seconds > 60 {
-        return None;
-    }
-    let microseconds = hours
-        .checked_mul(3_600_000_000)?
-        .checked_add(minutes * 60_000_000 + seconds * 1_000_000 + fraction)?;
-    Some(if token.starts_with('-') {
-        -microseconds
-    } else {
-        microseconds
-    })
-}
-
-/// The months a `[-]y-m` year-month token writes, its months below 12.
-fn year_month_token(token: &str) -> Option<i64> {
-    let unsigned = token.strip_prefix(['-', '+']).unwrap_or(token);
-    let (years, months) = unsigned.split_once('-')?;
-    let months = digits(months).filter(|&months| months < 12)?;
-    let total = digits(years)?.checked_mul(12)?.checked_add(months)?;
-    Some(if token.starts_with('-') {
-        -total
-    } else {
-        total
-    })
-}
-
-/// The tokens of PostgreSQL's interval input, each number split from a
-/// unit written against it, as `1day`.
-fn tokens(text: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    for word in text.split_whitespace() {
-        let split = word
-            .char_indices()
-            .skip(1)
-            .find(|&(_, character)| character.is_ascii_alphabetic())
-            .map(|(index, _)| index)
-            .filter(|&index| Number::field(&word[..index]).is_some());
-        match split {
-            Some(index) => tokens.extend([&word[..index], &word[index..]]),
-            None => tokens.push(word),
-        }
-    }
-    tokens
-}
-
-/// The width of the integer at the start of an ISO 8601 field, after its
-/// sign, as PostgreSQL's `ISO8601IntegerWidth` counts it.
-fn iso_integer_width(field: &str) -> usize {
-    field
-        .strip_prefix('-')
-        .unwrap_or(field)
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .count()
-}
-
-/// Reads the date of the ISO 8601 alternative format starting with
-/// `years`, `0001-02-03` or `00010203` as `width` tells apart, and returns
-/// the text after it, empty or at its `t`.
-fn iso_alternative_date<'t>(
-    amounts: &mut Amounts,
-    years: Number,
-    width: usize,
-    rest: &'t str,
-) -> Option<&'t str> {
-    if width == 8 && matches!(rest.bytes().next(), None | Some(b't')) {
-        let Number { whole, fraction } = years;
-        amounts.add(Number::whole(whole / 10_000), Unit::Year)?;
-        amounts.add(Number::whole(whole / 100 % 100), Unit::Month)?;
-        amounts.add(
-            Number {
-                whole: whole % 100,
-                fraction,
-            },
-            Unit::Day,
-        )?;
-        return Some(rest);
-    }
-    amounts.add(years, Unit::Year)?;
-    let mut text = rest;
-    for unit in [Unit::Month, Unit::Day] {
-        let Some(field) = text.strip_prefix('-') else {
-            break;
-        };
-        let (number, after) = Number::iso(field)?;
-        amounts.add(number, unit)?;
-        text = after;
-    }
-    (text.is_empty() || text.starts_with('t')).then_some(text)
-}
-
-/// Reads the time of the ISO 8601 alternative format starting with
-/// `hours`, `04:05:06` or `040506` as `width` tells apart, through the end
-/// of the text.
-fn iso_alternative_time(
-    amounts: &mut Amounts,
-    hours: Number,
-    width: usize,
-    rest: &str,
-) -> Option<()> {
-    if width == 6 && rest.is_empty() {
-        let Number { whole, fraction } = hours;
-        amounts.add(Number::whole(whole / 10_000), Unit::Hour)?;
-        amounts.add(Number::whole(whole / 100 % 100), Unit::Minute)?;
-        amounts.add(Number::whole(whole % 100), Unit::Second)?;
-        return amounts.add(Number { whole: 0, fraction }, Unit::Microsecond);
-    }
-    amounts.add(hours, Unit::Hour)?;
-    let mut text = rest;
-    for unit in [Unit::Minute, Unit::Second] {
-        let Some(field) = text.strip_prefix(':') else {
-            break;
-        };
-        let (number, after) = Number::iso(field)?;
-        amounts.add(number, unit)?;
-        text = after;
-    }
-    text.is_empty().then_some(())
-}
-
-/// The amounts of an ISO 8601 interval after its `p`, in the format with
-/// designators such as `1y2m3dt4h` or the alternative format such as
-/// `0001-02-03t04:05:06`, as PostgreSQL's `DecodeISO8601Interval` reads
-/// them.
-fn iso_amounts(mut text: &str) -> Option<Amounts> {
-    let mut amounts = Amounts::default();
-    let mut in_date = true;
-    let mut has_field = false;
-    while !text.is_empty() {
-        if let Some(rest) = text.strip_prefix('t') {
-            in_date = false;
-            has_field = false;
-            text = rest;
-            continue;
-        }
-        let width = iso_integer_width(text);
-        let (number, rest) = Number::iso(text)?;
-        match (in_date, rest.bytes().next()) {
-            (true, Some(b'y')) => amounts.add(number, Unit::Year)?,
-            (true, Some(b'm')) => amounts.add(number, Unit::Month)?,
-            (true, Some(b'w')) => amounts.add(number, Unit::Week)?,
-            (true, Some(b'd')) => amounts.add(number, Unit::Day)?,
-            (true, None | Some(b't' | b'-')) if !has_field => {
-                text = iso_alternative_date(&mut amounts, number, width, rest)?;
-                continue;
-            }
-            (false, Some(b'h')) => amounts.add(number, Unit::Hour)?,
-            (false, Some(b'm')) => amounts.add(number, Unit::Minute)?,
-            (false, Some(b's')) => amounts.add(number, Unit::Second)?,
-            (false, None | Some(b':')) if !has_field => {
-                iso_alternative_time(&mut amounts, number, width, rest)?;
-                return Some(amounts);
-            }
-            _ => return None,
-        }
-        text = &rest[1..];
-        has_field = true;
-    }
-    Some(amounts)
-}
-
-/// The amounts PostgreSQL's interval input reads from `text`, lowercase and
-/// in no ISO 8601 format, under `qualifier`.
-///
-/// The fields are read right to left, as PostgreSQL's `DecodeInterval`
-/// reads them. A unit names the number before it, and a bare number takes
-/// the unit the field after it left, days after hours or a clock time, and
-/// otherwise the qualifier's last field or seconds.
-fn fields(text: &str, qualifier: Option<Qualifier>) -> Option<Amounts> {
-    let text = text.strip_prefix('@').unwrap_or(text);
-    let mut amounts = Amounts::default();
-    let mut unit = None;
-    for token in tokens(text).into_iter().rev() {
-        if token == "ago" {
-            continue;
-        }
-        if let Some(named) = Unit::named(token) {
-            unit = Some(named);
-        } else if token.contains(':') {
-            amounts.add_microseconds(clock_token(token, qualifier)?)?;
-            unit = Some(Unit::Day);
-        } else if let Some(months) = year_month_token(token) {
-            amounts.months = amounts.months.checked_add(months)?;
-            unit = Some(Unit::Month);
-        } else {
-            let read = unit
-                .or(qualifier.map(|qualifier| qualifier.last))
-                .unwrap_or(Unit::Second);
-            amounts.add(Number::field(token)?, read)?;
-            unit = Some(if read == Unit::Hour { Unit::Day } else { read });
-        }
-    }
-    Some(amounts)
-}
-
-/// The amounts PostgreSQL's interval input stores for `text` under
-/// `typmod`, or `None` for an infinite interval or a spelling this does not
-/// read.
-fn amounts(text: &str, typmod: Typmod) -> Option<Amounts> {
-    let text = text.trim().to_ascii_lowercase();
-    let mut amounts = match text.strip_prefix('p') {
-        Some(iso) => iso_amounts(iso)?,
-        None => fields(&text, typmod.qualifier)?,
-    };
-    typmod.adjust(&mut amounts);
-    Some(amounts)
+/// Reads finite intervals without equating their stored fields.
+fn amounts(text: &str, typmod: Typmod) -> Option<PgInterval> {
+    parse_interval_typmod(text, typmod.stored()?)
+        .ok()
+        .filter(PgInterval::is_finite)
 }
 
 /// An interval literal as PostgreSQL's interval input reads it.
 enum Literal {
     /// The amounts the literal stores.
-    Stored(Amounts),
+    Stored(PgInterval),
     /// An infinite interval or a spelling this does not read.
     Unread,
 }
@@ -844,9 +399,9 @@ impl Literal {
     }
 
     /// The classes the literal holds, `None` when it is not read.
-    const fn classes(&self) -> Option<Classes> {
+    fn classes(&self) -> Option<Classes> {
         match self {
-            Self::Stored(amounts) => Some(amounts.classes()),
+            Self::Stored(amounts) => Some(Classes::stored(*amounts)),
             Self::Unread => None,
         }
     }
@@ -882,8 +437,12 @@ fn interval_literal(expression: &Expr, untyped: bool) -> Option<Literal> {
                 Some(text) => Literal::read(text, Typmod::default()),
                 None => interval_literal(through_text(inner), false)?,
             };
-            if let Literal::Stored(stored) = &mut literal {
-                typmod.adjust(stored);
+            if let Literal::Stored(stored) = literal {
+                literal = typmod
+                    .stored()
+                    .and_then(|typmod| stored.adjust_for_typmod(typmod).ok())
+                    .filter(PgInterval::is_finite)
+                    .map_or(Literal::Unread, Literal::Stored);
             }
             Some(literal)
         }
@@ -1526,7 +1085,7 @@ mod tests {
     /// The classes PostgreSQL stores for `text` read as an unqualified
     /// interval.
     fn classes(text: &str) -> Option<Classes> {
-        amounts(text, Typmod::default()).map(|amounts| amounts.classes())
+        amounts(text, Typmod::default()).map(Classes::stored)
     }
 
     /// The classes PostgreSQL stores for `text` read under the qualifier
@@ -1536,7 +1095,7 @@ mod tests {
             qualifier: Some(Qualifier::declared(fields)),
             precision: None,
         };
-        amounts(text, typmod).map(|amounts| amounts.classes())
+        amounts(text, typmod).map(Classes::stored)
     }
 
     /// The classes the interval literal the SQL expression `sql` writes holds.
@@ -1546,6 +1105,11 @@ mod tests {
             .and_then(|mut parser| parser.parse_expr())
             .expect("valid interval expression");
         interval_literal(&expression, true).and_then(|literal| literal.classes())
+    }
+
+    #[test]
+    fn empty_interval_input_has_no_classes() {
+        assert_eq!(literal("INTERVAL ''"), None);
     }
 
     #[test]

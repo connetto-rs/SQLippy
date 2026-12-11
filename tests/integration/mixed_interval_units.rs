@@ -72,6 +72,53 @@ fn schema_objects(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn refused_interval_inputs_do_not_prove_mixed_classes() {
+    for text in ["1 day 1 day", "p1d", "2147483648 days"] {
+        let sql = format!("SELECT INTERVAL '{text}' = INTERVAL '1 month'");
+        assert!(objects(&sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn omitted_clock_minutes_still_prove_mixed_classes() {
+    assert_eq!(
+        objects("SELECT INTERVAL '1:' = INTERVAL '1 day'"),
+        ["INTERVAL '1:' = INTERVAL '1 day'"]
+    );
+}
+
+#[test]
+fn interval_precision_overflow_does_not_prove_mixed_classes() {
+    for expression in [
+        "INTERVAL '9223372036854775807 usecs' SECOND(0)",
+        "(INTERVAL '9223372036854775807 usecs')::INTERVAL(0)",
+    ] {
+        let sql = format!("SELECT {expression} = INTERVAL '1 day'");
+        assert!(objects(&sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn infinite_interval_fields_do_not_prove_mixed_classes() {
+    for text in [
+        "infinity",
+        "-infinity",
+        "2147483647 mons 2147483647 days 9223372036854775807 microseconds",
+    ] {
+        let sql = format!("SELECT INTERVAL '{text}' = INTERVAL '1 day'");
+        assert!(objects(&sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn qualifiers_without_postgres_grammar_do_not_prove_mixed_classes() {
+    for qualifier in ["MONTH TO DAY", "YEAR TO SECOND", "DAY TO MONTH"] {
+        let sql = format!("SELECT INTERVAL '1 month 1 day' {qualifier} = INTERVAL '1 day'");
+        assert!(objects(&sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
 fn comparisons_mixing_classes_are_reported() {
     for (sql, object) in [
         (

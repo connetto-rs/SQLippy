@@ -3043,7 +3043,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#53e8a8dd477b187d8dee536e0016940228386f97"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c5d097f3a985e3b23f3adea69a9d581d384f11ed"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3078,6 +3078,7 @@ dependencies = [
  "heck",
  "inflection-rs",
  "sql-traits",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
@@ -3115,7 +3116,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#7a97a5a642f3ad493cf4840fc131ad8c4421c15a"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#63e166e9c5a7c674c4fe02cc2140a9049d038956"
 dependencies = [
  "recursive",
  "seahash",
