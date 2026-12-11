@@ -2,6 +2,7 @@
 //! subqueries and `EXISTS` checks, and the standard form
 //! `row IN (SELECT * FROM call)` they read as.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, sync::LazyLock};
 
 use sql_traits::{
@@ -174,7 +175,7 @@ impl<'query> SetCall<'query> {
     /// The position among the returned columns of the column `expression`
     /// references, read inside the subquery.
     pub(crate) fn column(&self, expression: &Expr) -> Option<usize> {
-        let name = match unnested(expression) {
+        let name = match unnest(expression) {
             Expr::Identifier(name) => name,
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [qualifier, name] if self.is_exposed(qualifier) => name,
@@ -191,7 +192,7 @@ impl<'query> SetCall<'query> {
     /// call, a reference to a column of an enclosing query or a non-`NULL`
     /// literal, under casts and parentheses.
     pub(crate) fn reads_outside(&self, expression: &Expr) -> bool {
-        match unnested(expression) {
+        match unnest(expression) {
             Expr::Cast { expr, .. } => self.reads_outside(expr),
             Expr::Value(literal) => !matches!(literal.value, Value::Null),
             Expr::Identifier(name) => self.column(expression).is_none() && !self.is_exposed(name),
@@ -256,14 +257,6 @@ pub(crate) fn item_expression(item: &SelectItem) -> Option<&Expr> {
         } => Some(expression),
         _ => None,
     }
-}
-
-/// `expression` without the parentheses around it.
-pub(crate) fn unnested(mut expression: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
-    expression
 }
 
 /// Whether `ident` is the name `value`, quoted as `quoted` says.

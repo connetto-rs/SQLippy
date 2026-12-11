@@ -1,6 +1,7 @@
 //! Facts about row-level security policies shared by the policy rules.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, collections::BTreeSet, mem, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -547,14 +548,6 @@ where
     Ok(!known)
 }
 
-/// Strips the parentheses around an expression.
-pub(crate) fn unnested(mut expression: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
-    expression
-}
-
 /// The operands of the `AND` chain of an expression.
 pub(crate) fn conjuncts(expression: &Expr) -> Vec<&Expr> {
     chain(expression, &BinaryOperator::And)
@@ -582,7 +575,7 @@ fn push_equated<'e>(conjunct: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) -
         left,
         op: BinaryOperator::Eq,
         right,
-    } = unnested(conjunct)
+    } = unnest(conjunct)
     else {
         return false;
     };
@@ -593,7 +586,7 @@ fn push_equated<'e>(conjunct: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) -
 /// Appends the pairs of fields comparing `left` with `right` compares,
 /// through rows of rows.
 fn fields<'e>(left: &'e Expr, right: &'e Expr, pairs: &mut Vec<(&'e Expr, &'e Expr)>) {
-    match (unnested(left), unnested(right)) {
+    match (unnest(left), unnest(right)) {
         (Expr::Tuple(lefts), Expr::Tuple(rights)) if lefts.len() == rights.len() => {
             for (left, right) in lefts.iter().zip(rights) {
                 fields(left, right, pairs);

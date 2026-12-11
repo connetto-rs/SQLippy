@@ -1,5 +1,6 @@
 //! Submodule providing the `LinearArrayMembership` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -24,7 +25,7 @@ use crate::{
         index_support::{Side, comparison_sides, expression_indexed, indexed},
         policy_support::{
             Command, conjuncts, disjuncts, is_column_reference, policy_callers, reaches, reads_row,
-            unnested, walked_clauses,
+            walked_clauses,
         },
         set_call_support::{SetCall, bare_select, item_expression},
         statement_support::{OwnLevel, check_query_selects, check_scoped_selects},
@@ -230,7 +231,7 @@ fn self_contained<DB: DatabaseLike>(database: &DB, subquery: &Query) -> Result<b
 /// key leads with `side`: a column of `rows`, or an expression over the
 /// columns of one table of `rows` that an expression index leads with.
 fn indexed_side<DB: DatabaseLike>(rows: &dyn Rows<DB>, side: &Expr) -> Result<bool, LookupError> {
-    let side = unnested(side);
+    let side = unnest(side);
     if is_column_reference(side) {
         return match rows.column(side)? {
             Some((table, column)) => indexed(rows.database(), table, column),
@@ -264,7 +265,7 @@ fn indexed_side<DB: DatabaseLike>(rows: &dyn Rows<DB>, side: &Expr) -> Result<bo
 /// when an arm holds any other condition. A subquery tested with `IN` is no
 /// such comparison, being a subplan.
 fn servable<DB: DatabaseLike>(rows: &dyn Rows<DB>, condition: &Expr) -> Result<bool, LookupError> {
-    Ok(match unnested(condition) {
+    Ok(match unnest(condition) {
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And | BinaryOperator::Or,
@@ -328,7 +329,7 @@ fn rewrite<DB: DatabaseLike>(
         && select.from.is_empty()
         && select.selection.is_none()
         && let [item] = select.projection.as_slice()
-        && let Some(Expr::Function(call)) = item_expression(item).map(unnested)
+        && let Some(Expr::Function(call)) = item_expression(item).map(unnest)
         && let Some(call) = SetCall::of_value(database, call)?
         && call.width() == 1
     {
@@ -364,7 +365,7 @@ impl<DB: DatabaseLike> Tests<'_, DB> {
         else {
             return Ok(None);
         };
-        let Expr::Function(array) = unnested(right) else {
+        let Expr::Function(array) = unnest(right) else {
             return Ok(None);
         };
         let FunctionArguments::Subquery(subquery) = &array.args else {
@@ -397,7 +398,7 @@ impl<DB: DatabaseLike> Tests<'_, DB> {
         let database = self.rows.database();
         Ok(self
             .rows
-            .column(unnested(member))?
+            .column(unnest(member))?
             .is_some_and(|(_, column)| {
                 let name = column.data_type(database).normalized_name(database);
                 UNHASHABLE.contains(&name.to_ascii_lowercase().as_str())
@@ -443,7 +444,7 @@ fn tests<DB: DatabaseLike>(
     indexable: bool,
     found: &mut Vec<Tested>,
 ) -> Result<(), LookupError> {
-    match unnested(filter) {
+    match unnest(filter) {
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And,
@@ -481,7 +482,7 @@ fn tests<DB: DatabaseLike>(
 
 /// Whether two conditions are the same expression, parentheses aside.
 fn same(left: &Expr, right: &Expr) -> bool {
-    unnested(left) == unnested(right)
+    unnest(left) == unnest(right)
 }
 
 /// One operand of an `OR`, split into its `AND` chain.

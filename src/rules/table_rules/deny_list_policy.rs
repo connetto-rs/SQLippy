@@ -5,19 +5,20 @@ use sql_traits::{
     traits::{DatabaseLike, PolicyLike, TableLike},
 };
 use sqlparser::ast::{CreatePolicyType, Expr, InTarget, UnaryOperator};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{Command, applied, is_tautology, policy_callers, reaches, unnested},
+    rules::policy_support::{Command, applied, is_tautology, policy_callers, reaches},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
 /// Whether the expression is a negated existence test: `NOT EXISTS` or
 /// `NOT IN` over a subquery.
 fn is_deny_list(expression: &Expr) -> bool {
-    match unnested(expression) {
+    match unnest(expression) {
         Expr::Exists { negated, .. }
         | Expr::In {
             target: InTarget::Subquery(_),
@@ -28,7 +29,7 @@ fn is_deny_list(expression: &Expr) -> bool {
             op: UnaryOperator::Not,
             expr,
         } => matches!(
-            unnested(expr),
+            unnest(expr),
             Expr::Exists { negated: false, .. }
                 | Expr::In {
                     target: InTarget::Subquery(_),

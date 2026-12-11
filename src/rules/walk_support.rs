@@ -1,5 +1,6 @@
 //! Helpers for walks of the syntax tree.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
@@ -8,7 +9,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{Expr, Query, Visitor};
 
-use crate::rules::{policy_support::unnested, trigger_support::stored};
+use crate::rules::trigger_support::stored;
 
 /// Whether an expression holds a sublink.
 pub(crate) fn holds_subquery(expression: &Expr) -> bool {
@@ -26,7 +27,7 @@ pub(crate) fn holds_subquery(expression: &Expr) -> bool {
 /// and without enclosing parentheses, so two spellings of one value compare
 /// equal.
 pub(crate) fn canonical(expression: &Expr) -> String {
-    let mut expression = unnested(expression).clone();
+    let mut expression = unnest(expression).clone();
     let ControlFlow::Continue(()) = walk_expressions_mut(&mut expression, |node| {
         let idents = match node {
             Expr::Identifier(ident) => std::slice::from_mut(ident),

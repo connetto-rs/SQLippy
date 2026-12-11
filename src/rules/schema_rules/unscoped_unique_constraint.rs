@@ -1,6 +1,7 @@
 //! Submodule providing the `UnscopedUniqueConstraintOnRowLevelSecurityTable`
 //! rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -21,7 +22,7 @@ use crate::{
         existence_oracle_support::{Confinement, principal_columns, row_security, writes_free_key},
         guarded_parent_support::before_triggers_leave,
         index_support::read_columns,
-        policy_support::{acting, unnested},
+        policy_support::acting,
         trigger_support::{fires_on_insert, fires_on_update, stored, stored_parts},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::index_name},
@@ -43,7 +44,7 @@ fn scoped<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 /// through `gen_random_uuid()`, `uuidv4()` or `uuidv7()`, so two rows taking
 /// it share a value only by chance.
 fn draws_random_value(default: &Expr) -> bool {
-    let Expr::Function(function) = unnested(default) else {
+    let Expr::Function(function) = unnest(default) else {
         return false;
     };
     let parts = stored_parts(&function.name);
@@ -69,7 +70,7 @@ fn fresh_columns<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 ) -> Result<Vec<&'db DB::Column>, LookupError> {
     let keys: Vec<Cow<'_, str>> = index
         .keys(database)?
-        .filter_map(|key| match unnested(key.expression()) {
+        .filter_map(|key| match unnest(key.expression()) {
             Expr::Identifier(ident) => Some(stored(ident)),
             _ => None,
         })

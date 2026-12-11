@@ -1,6 +1,7 @@
 //! Submodule providing the `SetCallSpelling` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
@@ -12,7 +13,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        set_call_support::{SetCall, bare_select, item_expression, unnested},
+        set_call_support::{SetCall, bare_select, item_expression},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -116,7 +117,7 @@ impl<DB: DatabaseLike> Spellings<'_, DB> {
         let Some(select) = bare_select(subquery).filter(|select| select.selection.is_none()) else {
             return Ok(None);
         };
-        let row_items = match unnested(row) {
+        let row_items = match unnest(row) {
             Expr::Tuple(items) => items.iter().collect(),
             _ => vec![row],
         };

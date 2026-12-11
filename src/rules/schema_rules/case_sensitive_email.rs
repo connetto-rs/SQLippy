@@ -1,6 +1,7 @@
 //! Submodule providing the `CaseSensitiveEmail` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -32,7 +33,7 @@ use crate::{
         },
         literal_support::text_literal,
         name_support::names_email,
-        policy_support::{compared_fields, conjuncts, equated, unnested},
+        policy_support::{compared_fields, conjuncts, equated},
         type_support::underlying_type,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },
@@ -287,7 +288,7 @@ fn is_citext(type_name: &str) -> bool {
 /// stored name is `stored` holds it in on `engine`.
 fn held_case(conjunct: &Expr, stored: &str, engine: Engine) -> Option<Case> {
     let folded = |bare: &Expr, call: &Expr| {
-        let Expr::Function(function) = unnested(call) else {
+        let Expr::Function(function) = unnest(call) else {
             return None;
         };
         let (case, argument) = folding(function, engine)?;

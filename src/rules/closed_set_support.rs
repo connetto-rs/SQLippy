@@ -1,6 +1,7 @@
 //! Columns a check constraint restricts to literals, shared by the rules that
 //! read such a column as a closed set or as pinned to one value.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -23,10 +24,8 @@ use crate::rules::{
 
 /// The stored name of the column `expression` names under parentheses, bare
 /// or qualified.
-pub(crate) fn stored_name(mut expression: &Expr) -> Option<Cow<'_, str>> {
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
+pub(crate) fn stored_name(expression: &Expr) -> Option<Cow<'_, str>> {
+    let expression = unnest(expression);
     let name = match expression {
         Expr::Identifier(name) => name,
         Expr::CompoundIdentifier(parts) => parts.last()?,

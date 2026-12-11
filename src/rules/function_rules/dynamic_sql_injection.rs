@@ -10,15 +10,13 @@ use sql_traits::{
     traits::{DatabaseLike, FunctionLike},
 };
 use sqlparser::ast::{BinaryOperator, Expr, Value};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        function_reach_support::keyword_arguments, function_rules::unreadable_body,
-        policy_support::unnested,
-    },
+    rules::{function_reach_support::keyword_arguments, function_rules::unreadable_body},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -125,7 +123,7 @@ CREATE FUNCTION named(p TEXT) RETURNS BIGINT LANGUAGE plpgsql AS $$ DECLARE r BI
 
 /// The text of a string constant.
 fn string_constant(expression: &Expr) -> Option<&str> {
-    let Expr::Value(value) = unnested(expression) else {
+    let Expr::Value(value) = unnest(expression) else {
         return None;
     };
     match &value.value {
@@ -229,7 +227,7 @@ impl<'db, DB: DatabaseLike> Splices<'db, DB> {
         expression: &Expr,
         frame: &Frame<'_, '_, '_, 'db, DB>,
     ) -> Result<(), LookupError> {
-        let expression = unnested(expression);
+        let expression = unnest(expression);
         match expression {
             Expr::BinaryOp {
                 left,

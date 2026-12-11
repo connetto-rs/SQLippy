@@ -1,5 +1,6 @@
 //! Submodule providing the `AuthorizationInTrigger` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -35,7 +36,7 @@ use crate::{
         function_reach_support::reachable_functions,
         literal_support::text_literal,
         plpgsql_flow_support::plpgsql_block,
-        policy_support::{Command, applied, sql_query_body, unnested},
+        policy_support::{Command, applied, sql_query_body},
         trigger_support::{evaluated, row, stored, trigger_block, triggers_with_functions},
         walk_support::{holds_subquery, stopped},
     },
@@ -613,7 +614,7 @@ impl Visitor for Reader<'_> {
 
 /// The boolean terms `condition` combines with `AND`, `OR` and `NOT`.
 fn terms(condition: &Expr) -> Vec<&Expr> {
-    match unnested(condition) {
+    match unnest(condition) {
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,

@@ -2,6 +2,7 @@
 //! compared as written once the columns each tests go by one name.
 
 use sql_traits::utils::walk::{Walk, WalkMut};
+use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, convert::Infallible, iter, mem, ops::ControlFlow, ptr, slice};
 
 use sql_traits::{
@@ -21,7 +22,7 @@ use crate::rules::{
     closed_set_support::stored_name,
     ladder_support::{listed_arguments, plain},
     literal_support::{literal, string_value},
-    policy_support::{conjuncts, disjuncts, equated, is_column_reference, unnested, unwrapped},
+    policy_support::{conjuncts, disjuncts, equated, is_column_reference, unwrapped},
 };
 
 /// What a name a filter writes like a column's stands for.
@@ -169,7 +170,7 @@ impl<'e, T> Condition<'e, T> {
     /// `condition` as a filter naming columns as `columns` does would state
     /// it, split into its conjuncts and arms.
     pub(crate) fn new<C: Columns<Tested = T>>(columns: &C, condition: &'e Expr) -> Self {
-        let condition = unnested(condition);
+        let condition = unnest(condition);
         let split = |operands: Vec<&'e Expr>| {
             if operands.len() > 1 {
                 operands
@@ -245,7 +246,7 @@ pub(crate) fn clause_implies<C: Columns>(
     condition: &Condition<'_, C::Tested>,
     context: &[&Expr],
 ) -> Result<bool, LookupError> {
-    let clause = unnested(clause);
+    let clause = unnest(clause);
     if columns.settles(clause)? {
         return Ok(true);
     }
@@ -359,7 +360,7 @@ fn row_conditions<C: Columns>(columns: &C, clause: &Expr, context: &[&Expr]) -> 
 /// `OR` or `x = v` for each value of a list `condition` tests `x` against,
 /// when it is either.
 pub(crate) fn alternatives(condition: &Expr) -> Option<Vec<Expr>> {
-    let condition = unnested(condition);
+    let condition = unnest(condition);
     let arms = disjuncts(condition);
     if arms.len() > 1 {
         return Some(arms.into_iter().cloned().collect());
@@ -379,7 +380,7 @@ pub(crate) fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> E
             data_type,
             format: None,
             ..
-        } = unnested(operand)
+        } = unnest(operand)
             && let Expr::Value(value) = expr.as_ref()
             && string_value(&value.value).is_some()
             && columns.is_enum(data_type)
@@ -400,10 +401,10 @@ pub(crate) fn untyped_labels<C: Columns>(mut expression: Expr, columns: &C) -> E
                     | BinaryOperator::GtEq,
                 right,
             } => {
-                if is_column_reference(unnested(left)) {
+                if is_column_reference(unnest(left)) {
                     untyped(right);
                 }
-                if is_column_reference(unnested(right)) {
+                if is_column_reference(unnest(right)) {
                     untyped(left);
                 }
             }
@@ -441,7 +442,7 @@ fn listed(expression: &Expr) -> Option<(&Expr, &[Expr])> {
             compare_op: BinaryOperator::Eq,
             right,
             ..
-        } => match unnested(right) {
+        } => match unnest(right) {
             Expr::Array(array) => Some((left, &array.elem)),
             _ => None,
         },
@@ -541,12 +542,12 @@ pub(crate) fn left_to_prove(condition: &Expr, written: &[(&Expr, bool)]) -> Opti
         written.iter().any(|(held, refused)| {
             *held == value
                 && (*refused
-                    || matches!(unnested(value), Expr::Value(literal) if literal.value != Value::Null)
-                    || erroring_setting(unnested(value)).is_some())
+                    || matches!(unnest(value), Expr::Value(literal) if literal.value != Value::Null)
+                    || erroring_setting(unnest(value)).is_some())
         })
     };
     let read_alike = |expression: &Expr| {
-        let expression = unnested(expression);
+        let expression = unnest(expression);
         missing_ok(expression).unwrap_or_else(|| expression.clone())
     };
     let compared_with_itself = |conjunct: &Expr| {
@@ -554,7 +555,7 @@ pub(crate) fn left_to_prove(condition: &Expr, written: &[(&Expr, bool)]) -> Opti
             left,
             op: BinaryOperator::Eq,
             right,
-        } = unnested(conjunct)
+        } = unnest(conjunct)
         else {
             return false;
         };
@@ -595,7 +596,7 @@ fn rejected(condition: &Expr, setting: &Expr) -> bool {
         |operand: &Expr| setting_read(unwrapped(operand)).is_some_and(|(read, _)| read == setting);
     conjuncts(condition)
         .into_iter()
-        .any(|conjunct| match unnested(conjunct) {
+        .any(|conjunct| match unnest(conjunct) {
             equality @ Expr::BinaryOp {
                 op: BinaryOperator::Eq,
                 ..
@@ -1332,7 +1333,7 @@ struct Sought {
 /// nothing. A `NULL` and a false `IN` both reject a row, so the two agree
 /// on every row admitted.
 fn sought(condition: &Expr) -> Option<Sought> {
-    let (query, tested) = match unnested(condition) {
+    let (query, tested) = match unnest(condition) {
         Expr::Exists {
             subquery,
             negated: false,
@@ -1419,7 +1420,7 @@ pub(crate) fn keeps_existence(query: &Query) -> bool {
     query.limit_clause.as_ref().is_none_or(|clause| {
         matches!(clause, LimitClause::LimitOffset { limit: Some(limit), offset: None, limit_by }
             if limit_by.is_empty()
-                && matches!(unnested(limit), Expr::Value(value)
+                && matches!(unnest(limit), Expr::Value(value)
                     if matches!(&value.value, Value::Number(number, _)
                         if number.parse::<u64>().is_ok_and(|number| number > 0))))
     })

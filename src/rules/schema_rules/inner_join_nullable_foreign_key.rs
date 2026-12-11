@@ -1,6 +1,7 @@
 //! Submodule providing the `InnerJoinNullableForeignKey` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{cell::Cell, collections::BTreeSet, ops::ControlFlow, ptr, rc::Rc};
 
 use sql_traits::{
@@ -27,7 +28,7 @@ use crate::{
         key_support::key_pairs,
         not_in_support::{extends_left, factors, null_extended},
         null_support::{may_hold_null, may_hold_null_where},
-        policy_support::{conjuncts, equated, is_column_reference, unnested},
+        policy_support::{conjuncts, equated, is_column_reference},
         statement_support::{OwnLevel, root_query},
         trigger_support::stored,
     },
@@ -823,7 +824,7 @@ struct Joins<'r, 'c, 'q, 'db, DB: DatabaseLike> {
 impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
     /// The column `expression` reads and the stored column it reaches.
     fn side(&self, expression: &Expr) -> Result<Option<Side<'c, DB>>, LookupError> {
-        let expression = unnested(expression);
+        let expression = unnest(expression);
         if !is_column_reference(expression) {
             return Ok(None);
         }

@@ -1,6 +1,7 @@
 //! Nullable column operands of scalar concatenation.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -17,7 +18,6 @@ use crate::{
     rules::{
         function_body_support::{BodyNode, function_body},
         null_support::may_hold_null,
-        policy_support::unnested,
         statement_support::selects,
     },
     traits::{
@@ -83,7 +83,7 @@ fn operands<'a>(
     expression: &'a Expr,
     visit: &mut impl FnMut(&'a Expr) -> Result<(), LookupError>,
 ) -> Result<(), LookupError> {
-    match unnested(expression) {
+    match unnest(expression) {
         Expr::BinaryOp {
             left,
             op: BinaryOperator::StringConcat,

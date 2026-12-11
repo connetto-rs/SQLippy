@@ -3,6 +3,7 @@
 //! input parameter of an enum type.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{cell::RefCell, iter, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -416,10 +417,7 @@ impl<'a, DB: DatabaseLike> Descent<'_, '_, '_, 'a, DB> {
             if !self.touches(*argument) {
                 continue;
             }
-            let mut passed = *argument;
-            while let Expr::Nested(inner) = passed {
-                passed = inner;
-            }
+            let passed = unnest(argument);
             if !self.is_parameter(passed)
                 || !enumeration(self.ladders.database, callee, position)?
                     .is_some_and(|labeled| ptr::eq(labeled, self.ordered))
@@ -486,10 +484,8 @@ impl<'a, DB: DatabaseLike> Descent<'_, '_, '_, 'a, DB> {
 
     /// Whether `column` is a column of the parameter's enum type and `bound`
     /// the parameter, so `column >= bound` drops rows as the bound grows.
-    fn bounds(&self, column: &Expr, mut bound: &Expr) -> Result<bool, LookupError> {
-        while let Expr::Nested(inner) = bound {
-            bound = inner;
-        }
+    fn bounds(&self, column: &Expr, bound: &Expr) -> Result<bool, LookupError> {
+        let bound = unnest(bound);
         if !self.is_parameter(bound)
             || !matches!(column, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
             || self.is_parameter(column)

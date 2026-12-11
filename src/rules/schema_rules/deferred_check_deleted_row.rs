@@ -1,6 +1,7 @@
 //! Submodule providing the `DeferredCheckDeletedRow` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -25,7 +26,7 @@ use crate::{
         guarded_parent_support::sole_relation,
         key_support::equality_keys,
         plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
-        policy_support::{equalities, sql_query_body, unnested},
+        policy_support::{equalities, sql_query_body},
         trigger_support::{
             evaluated, fires_on_insert, fires_on_update, new_field, row_trigger, stored,
             trigger_block, triggers_with_functions,
@@ -211,7 +212,7 @@ impl<'db, DB: DatabaseLike> Tests<'db, DB> {
         let Some(exposed) = sole_relation(self.database, &from.relation, self.table) else {
             return false;
         };
-        let column = |expression: &Expr| match unnested(expression) {
+        let column = |expression: &Expr| match unnest(expression) {
             Expr::Identifier(column) => Some(stored(column).into_owned()),
             Expr::CompoundIdentifier(parts) if parts.len() == 2 && stored(&parts[0]) == exposed => {
                 Some(stored(&parts[1]).into_owned())

@@ -2,6 +2,7 @@
 //! shared by the rules that ask whether PostgreSQL can find rows without
 //! reading a whole table.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -19,7 +20,7 @@ use sqlparser::ast::{
 };
 
 use crate::rules::{
-    policy_support::{equated, is_column_reference, unnested},
+    policy_support::{equated, is_column_reference},
     statement_support::OwnLevel,
 };
 
@@ -141,7 +142,7 @@ pub(crate) fn entry_columns<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     Ok(entries
         .into_iter()
         .map(|entry| {
-            let name = match unnested(entry) {
+            let name = match unnest(entry) {
                 Expr::Identifier(name) => name,
                 Expr::CompoundIdentifier(parts) => parts.last()?,
                 _ => return None,
@@ -201,7 +202,7 @@ pub(crate) fn snapshot_indexed<DB: DatabaseLike>(
         if index.predicate().is_some() {
             continue;
         }
-        let Expr::Identifier(entry) = unnested(leading(index.expression(database)?)) else {
+        let Expr::Identifier(entry) = unnest(leading(index.expression(database)?)) else {
             continue;
         };
         if identifiers_match(name, quoted, &entry.value, entry.quote_style.is_some()) {

@@ -6,14 +6,12 @@ use sql_traits::{
     utils::columns_in_expression,
 };
 use sqlparser::ast::{Expr, IndexType};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        index_support::index_target,
-        policy_support::{is_column_reference, unnested},
-    },
+    rules::{index_support::index_target, policy_support::is_column_reference},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -99,7 +97,7 @@ fn repeated<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     database: &'db DB,
     index: &'db I,
 ) -> Result<Option<(String, &'db DB::Column)>, LookupError> {
-    let elements: Vec<&Expr> = match unnested(index.expression(database)?) {
+    let elements: Vec<&Expr> = match unnest(index.expression(database)?) {
         Expr::Tuple(elements) => elements.iter().collect(),
         single => vec![single],
     };

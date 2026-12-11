@@ -5,6 +5,7 @@ use sql_traits::{
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, IndexLike, PolicyLike, TableLike},
 };
 use sqlparser::ast::Expr;
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::{Interruption, PolicyClause, PolicySite},
@@ -129,10 +130,7 @@ impl<DB: DatabaseLike> TableRule for AlwaysRaisingExpression<DB> {
                 .map(|key| ("key", key.expression()))
                 .chain(index.predicate().map(|predicate| ("predicate", predicate)))
             {
-                let mut inner = expression;
-                while let Expr::Nested(nested) = inner {
-                    inner = nested;
-                }
+                let inner = unnest(expression);
                 if (kind == "key"
                     && matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
                     || table

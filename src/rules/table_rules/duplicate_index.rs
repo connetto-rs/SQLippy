@@ -7,14 +7,12 @@ use sql_traits::{
     utils::identifier_resolution::normalize_identifier,
 };
 use sqlparser::ast::{IndexType, ObjectName, ObjectNamePart, OrderBySort};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        index_support::shape,
-        policy_support::{is_column_reference, unnested},
-    },
+    rules::{index_support::shape, policy_support::is_column_reference},
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, TableRule},
 };
 
@@ -60,7 +58,7 @@ impl Entry {
         let keys = index
             .keys(database)?
             .map(|key| {
-                plain &= is_column_reference(unnested(key.expression()));
+                plain &= is_column_reference(unnest(key.expression()));
                 let descending = matches!(key.order(), Some(OrderBySort::Desc));
                 Key {
                     expression: shape(key.expression()),

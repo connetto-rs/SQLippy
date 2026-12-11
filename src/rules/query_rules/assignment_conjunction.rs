@@ -1,5 +1,6 @@
 //! Submodule providing the `AssignmentConjunction` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -18,7 +19,6 @@ use super::duplicate_column_assignment::{Clause, visit_clauses};
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::unnested,
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 
@@ -60,7 +60,7 @@ fn written_table(statement: &Statement) -> Option<(&ObjectName, Option<&Ident>)>
 
 /// Whether an expression is a literal with optional parentheses or sign.
 fn constant(expression: &Expr) -> bool {
-    match unnested(expression) {
+    match unnest(expression) {
         Expr::Value(value) => !matches!(value.value, Value::Placeholder(_)),
         Expr::TypedString(_) => true,
         Expr::Interval(interval) => constant(&interval.value),
@@ -78,14 +78,14 @@ fn compared(value: &Expr) -> Option<(&Expr, &Expr)> {
         left,
         op: BinaryOperator::And | BinaryOperator::Or,
         right,
-    } = unnested(value)
+    } = unnest(value)
     else {
         return None;
     };
     if !constant(left) {
         return None;
     }
-    match unnested(right) {
+    match unnest(right) {
         Expr::BinaryOp {
             left,
             op:
@@ -111,7 +111,7 @@ fn column<'e, DB: DatabaseLike>(
     table: &DB::Table,
     database: &DB,
 ) -> Result<Option<&'e Ident>, LookupError> {
-    let ident = match unnested(expression) {
+    let ident = match unnest(expression) {
         Expr::Identifier(ident) => ident,
         Expr::CompoundIdentifier(parts) => match parts.split_last() {
             Some((ident, qualifier)) if qualifies(qualifier, name, alias) => ident,

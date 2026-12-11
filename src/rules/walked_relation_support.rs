@@ -4,6 +4,7 @@
 //! each output reaches when PostgreSQL pulls the relation up into the query
 //! reading it.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -31,7 +32,6 @@ use crate::rules::{
         ItemUse, Items, item_uses, output_expression, output_name, same_name, stored_relation,
     },
     key_support::equality_keys,
-    policy_support::unnested,
     volatility_support::runs_volatile,
 };
 
@@ -850,7 +850,7 @@ fn bare_column<DB: DatabaseLike>(
     sources: &[Source<'_, DB>],
     expression: &Expr,
 ) -> Option<(usize, usize)> {
-    let (qualifier, column) = match unnested(expression) {
+    let (qualifier, column) = match unnest(expression) {
         Expr::CompoundIdentifier(parts) => {
             let (column, qualifiers) = parts.split_last()?;
             (Some(qualifiers.last()?), column)

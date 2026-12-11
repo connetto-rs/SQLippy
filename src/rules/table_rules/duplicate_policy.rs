@@ -2,6 +2,7 @@
 
 use sql_traits::traits::{DatabaseLike, PolicyLike, TableLike};
 use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, Expr};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     engine::Engine,
@@ -92,14 +93,6 @@ CREATE POLICY tenant_floor ON docs AS RESTRICTIVE USING (tenant = 1);",
     }
 }
 
-/// The expression without its outer parentheses.
-fn unparenthesized(expression: &Expr) -> &Expr {
-    match expression {
-        Expr::Nested(inner) => unparenthesized(inner),
-        _ => expression,
-    }
-}
-
 /// What a policy grants or narrows, apart from its name: type, command,
 /// sorted roles with `None` for `PUBLIC`, and its clauses without outer
 /// parentheses.
@@ -125,8 +118,8 @@ fn definition<'db, DB: DatabaseLike>(
         policy.policy_type(),
         policy.command(),
         roles,
-        policy.using_expression(database)?.map(unparenthesized),
-        policy.check_expression(database)?.map(unparenthesized),
+        policy.using_expression(database)?.map(unnest),
+        policy.check_expression(database)?.map(unnest),
     ))
 }
 

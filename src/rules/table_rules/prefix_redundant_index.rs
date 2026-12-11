@@ -5,11 +5,12 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike},
 };
 use sqlparser::ast::{Expr, IndexType};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{is_column_reference, unnested},
+    rules::policy_support::is_column_reference,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -31,7 +32,7 @@ impl<'db, DB: DatabaseLike> Shape<'db, DB> {
         index: &'db I,
         unique: bool,
     ) -> Result<Option<Self>, LookupError> {
-        let elements: Vec<&Expr> = match unnested(index.expression(database)?) {
+        let elements: Vec<&Expr> = match unnest(index.expression(database)?) {
             Expr::Tuple(elements) => elements.iter().collect(),
             single => vec![single],
         };

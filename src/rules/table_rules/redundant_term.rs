@@ -13,6 +13,7 @@ use sql_traits::{
     },
 };
 use sqlparser::ast::{Expr, Statement};
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::{Interruption, PolicyClause, PolicySite},
@@ -20,7 +21,7 @@ use crate::{
     rules::{
         clause_support::{Clause, visit_clauses},
         function_body_support::{BodyNode, function_body},
-        policy_support::{conjuncts, disjuncts, unnested},
+        policy_support::{conjuncts, disjuncts},
     },
     traits::{
         Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule, TableRule,
@@ -133,7 +134,7 @@ impl<DB: DatabaseLike> TableRule for RedundantTerm<DB> {
             );
             let expression = check.expression(database);
             for term in site.redundant_terms(expression, Outcomes::NOT_FALSE)? {
-                let term = unnested(term);
+                let term = unnest(term);
                 reporter.table(
                     table,
                     format!(
@@ -159,7 +160,7 @@ impl<DB: DatabaseLike> TableRule for RedundantTerm<DB> {
                     continue;
                 };
                 for term in site.redundant_terms(expression, Outcomes::TRUE)? {
-                    let term = unnested(term);
+                    let term = unnest(term);
                     reporter.policies(
                         vec![PolicySite {
                             table: Box::new(table.clone()),
@@ -181,7 +182,7 @@ impl<DB: DatabaseLike> TableRule for RedundantTerm<DB> {
             };
             let index_name = index.name().unwrap_or("the partial index");
             for term in site.redundant_terms(predicate, Outcomes::TRUE)? {
-                let term = unnested(term);
+                let term = unnest(term);
                 reporter.index(
                     index,
                     format!(
@@ -223,7 +224,7 @@ impl<DB: DatabaseLike> SchemaRule for RedundantTerm<DB> {
                     others,
                 );
                 for term in site.redundant_terms(expression, Outcomes::NOT_FALSE)? {
-                    let term = unnested(term);
+                    let term = unnest(term);
                     let name = domain.name();
                     reporter.domain(
                         domain,
@@ -406,7 +407,7 @@ fn clause_findings<DB: DatabaseLike, N: Walk + ?Sized>(
             found.push(ClauseFinding {
                 clause,
                 expression: expression.to_string(),
-                term: unnested(term).to_string(),
+                term: unnest(term).to_string(),
             });
         }
         Ok(())
@@ -476,7 +477,7 @@ where
     ///
     /// Returns the lookup errors reading the terms.
     fn nested(&self, expression: &'a Expr, found: &mut Vec<&'a Expr>) -> Result<(), LookupError> {
-        let expression = unnested(expression);
+        let expression = unnest(expression);
         let conjunction = conjuncts(expression);
         let disjunction = disjuncts(expression);
         let kept = if conjunction.len() > 1 {

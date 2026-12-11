@@ -1,5 +1,6 @@
 //! Submodule providing the `DefinerMaintainedColumnClientWritable` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -25,7 +26,6 @@ use crate::{
     rules::{
         cte_support::{same_name, stored_column, stored_table},
         function_body_support::function_body,
-        policy_support::unnested,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -42,7 +42,7 @@ impl Target<'_> {
     /// under the alias, or under a trailing part of the table name when the
     /// table has no alias.
     fn keeps(&self, column: &Ident, value: &Expr) -> bool {
-        match unnested(value) {
+        match unnest(value) {
             Expr::Identifier(read) => same_name(read, column),
             Expr::CompoundIdentifier(parts) => {
                 parts.split_last().is_some_and(|(read, qualifier)| {
@@ -100,7 +100,7 @@ impl<DB: DatabaseLike> Maintained<'_, '_, DB> {
         assignments: &[Assignment],
     ) -> Result<(), LookupError> {
         for assignment in assignments {
-            let (columns, values) = match (&assignment.target, unnested(&assignment.value)) {
+            let (columns, values) = match (&assignment.target, unnest(&assignment.value)) {
                 (AssignmentTarget::ColumnName(column), _) => (
                     std::slice::from_ref(column),
                     std::slice::from_ref(&assignment.value),

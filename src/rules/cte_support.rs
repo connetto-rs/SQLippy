@@ -3,6 +3,7 @@
 //! table expressions.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, collections::HashMap, convert::Infallible, iter, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -20,7 +21,7 @@ use sqlparser::ast::{
 
 use crate::rules::{
     plpgsql_flow_support::rows_query,
-    policy_support::{conjuncts, equated, unnested},
+    policy_support::{conjuncts, equated},
 };
 
 /// The `WITH` items visible where a walk over a query stands, scoped as
@@ -488,7 +489,7 @@ impl<'q> RecursiveItem<'q> {
 
     /// The working table column `expression` reads as it stands.
     pub(crate) fn working_column<'e>(&self, expression: &'e Expr) -> Option<&'e Ident> {
-        match unnested(expression) {
+        match unnest(expression) {
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [table, column] if same_name(table, self.working) => Some(column),
                 _ => None,
@@ -600,7 +601,7 @@ impl<'q> RecursiveItem<'q> {
         exposed: &Ident,
         expression: &'e Expr,
     ) -> Option<&'e Ident> {
-        match unnested(expression) {
+        match unnest(expression) {
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [table, column] if same_name(table, exposed) => Some(column),
                 _ => None,

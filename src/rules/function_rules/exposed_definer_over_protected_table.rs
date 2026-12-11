@@ -1,5 +1,6 @@
 //! Submodule providing the `ExposedDefinerOverProtectedTable` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -80,7 +81,7 @@ use crate::{
             acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
             is_column_reference, is_contradiction, is_role_read, is_tautology, only_equalities,
             selects_every_column, sets_only_search_path, sql_query_body, sql_statements_body,
-            unnested, unwrapped,
+            unwrapped,
         },
         set_call_support::item_expression,
         table_rules::redundant_term::{assumed, guaranteed_checks},
@@ -2636,7 +2637,7 @@ fn names_other_setting_than_search_path(call: &Function) -> bool {
 /// in turn each such subquery of that `WHERE`. Finding more rows in them
 /// never turns `condition` false.
 fn positive_relations(condition: &Expr, found: &mut Vec<*const TableFactor>) {
-    let subquery = match unnested(condition) {
+    let subquery = match unnest(condition) {
         Expr::Exists {
             subquery,
             negated: false,
@@ -3598,7 +3599,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             target: InTarget::Subquery(set),
             negated,
             global,
-        } = unnested(conjunct)
+        } = unnest(conjunct)
         else {
             return written_over_joined(resolver, equalities, relation, joined, conjunct);
         };
@@ -3677,7 +3678,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         relation: &TableFactor,
         conjunct: &Expr,
     ) -> Vec<Expr> {
-        let pairs = match unnested(conjunct) {
+        let pairs = match unnest(conjunct) {
             Expr::In { expr, .. } => match semi_join(conjunct).and_then(carried_column) {
                 Some((drawn, ..)) => vec![(expr.as_ref(), drawn)],
                 None => return Vec::new(),
@@ -3700,7 +3701,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                                 data_type: FunctionResultType::Scalar { .. },
                             },
                             binding,
-                        ) = resolver.reference(unnested(drawn))?
+                        ) = resolver.reference(unnest(drawn))?
                         else {
                             return None;
                         };
@@ -3737,7 +3738,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         for (tested, item_column) in pairs {
             let Some(entry) = self
                 .context
-                .reference(unnested(item_column))
+                .reference(unnest(item_column))
                 .ok()
                 .flatten()
                 .filter(|(_, binding)| binding.merge().is_none())
@@ -3805,7 +3806,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             left,
             op: op @ (BinaryOperator::And | BinaryOperator::Or),
             right,
-        } = unnested(condition)
+        } = unnest(condition)
         {
             let left = self.implied(table, left, conditions)?;
             let right = self.implied(table, right, conditions)?;
@@ -4177,7 +4178,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             let using = policy.using_clause(database)?;
             for arm in using
                 .iter()
-                .flat_map(|using| disjuncts(unnested(using.expression())))
+                .flat_map(|using| disjuncts(unnest(using.expression())))
             {
                 for conjunct in conjuncts(arm) {
                     if let Some(candidate) = stated(&row, conjunct)
@@ -5147,9 +5148,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         for select in leaves {
             let mut references = Vec::with_capacity(select.projection.len());
             for item in &select.projection {
-                let Some(reference) = item_expression(item).and_then(|projected| {
-                    self.context.reference(unnested(projected)).ok().flatten()
-                }) else {
+                let Some(reference) = item_expression(item)
+                    .and_then(|projected| self.context.reference(unnest(projected)).ok().flatten())
+                else {
                     return Ok(None);
                 };
                 references.push(reference);
@@ -5268,7 +5269,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             if set.with.is_some() || !limits_nothing(set) || !filters_nothing(select) {
                 return Ok(None);
             }
-            let keys = match unnested(key) {
+            let keys = match unnest(key) {
                 Expr::Tuple(elements) => elements.iter().collect(),
                 key => vec![key],
             };
@@ -5277,7 +5278,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 [],
             ) = (select.projection.as_slice(), select.from.as_slice())
             {
-                let call = unnested(value);
+                let call = unnest(value);
                 let Expr::Function(written) = call else {
                     return Ok(None);
                 };
@@ -5345,7 +5346,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     /// The position among the columns of the call `relation` reads of the
     /// column `value` names of it.
     fn call_column(&self, value: &Expr, relation: &TableFactor) -> Option<usize> {
-        match self.context.reference(unnested(value)).ok().flatten()? {
+        match self.context.reference(unnest(value)).ok().flatten()? {
             (ColumnDefinition::FunctionResult { .. }, binding) => binding
                 .entry()
                 .filter(|entry| ptr::eq(entry.factor(), relation))
@@ -5397,7 +5398,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             }
             let Some((ColumnDefinition::Base { table, column, .. }, Some(entry))) = self
                 .context
-                .reference(unnested(key))
+                .reference(unnest(key))
                 .ok()
                 .flatten()
                 .map(|(definition, binding)| (definition, binding.entry()))
@@ -5908,7 +5909,7 @@ impl<'r> Equalities<'r> {
         let mut equalities = Self::default();
         let mut pairs = tested.to_vec();
         for &(_, filter) in filters {
-            match unnested(filter) {
+            match unnest(filter) {
                 Expr::In { .. } => {
                     if let Some(select) = found(filter) {
                         pairs.extend(carried_pairs(filter, select));
@@ -6387,7 +6388,7 @@ impl<'r, 'q, 'a, DB: DatabaseLike> Resolver<'r, 'q, 'a, DB> {
     /// The column `side` names, with what `=` compares its values by, or
     /// `None` when two equal values of it may differ.
     fn equated(&self, side: &Expr) -> Result<Option<(Node<'r>, Cow<'r, Identity>)>, LookupError> {
-        let Some((definition, binding)) = self.reference(unnested(side)) else {
+        let Some((definition, binding)) = self.reference(unnest(side)) else {
             return Ok(None);
         };
         let identity = match (self.merge(&binding), definition) {
@@ -6633,10 +6634,10 @@ fn tuple_columns(expression: &Expr) -> Vec<String> {
             target: InTarget::Subquery(_),
             ..
         } = node
-            && let Expr::Tuple(values) = unnested(expr)
+            && let Expr::Tuple(values) = unnest(expr)
         {
             for value in values {
-                if let Expr::Identifier(_) = unnested(value)
+                if let Expr::Identifier(_) = unnest(value)
                     && let Some(name) = stored_name(value)
                     && !names.iter().any(|seen| *seen == name)
                 {
@@ -6719,7 +6720,7 @@ fn opaque_test(test: &Expr) -> Option<Expr> {
         right,
         is_some: false,
     } = test
-        && let Expr::Function(function) = unnested(right)
+        && let Expr::Function(function) = unnest(right)
         && function.name.to_string().eq_ignore_ascii_case("array")
         && let FunctionArguments::Subquery(query) = &function.args
     {
@@ -6816,7 +6817,7 @@ fn truth_value(expression: &Expr) -> Option<Option<bool>> {
 /// outside any `NOT`, through `AND` and `OR`, with the row and the set as
 /// [`membership`] reads them.
 fn tested_sets<'e>(expression: &'e Expr, sets: &mut Vec<TestedSet<'e>>) {
-    match unnested(expression) {
+    match unnest(expression) {
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And | BinaryOperator::Or,
@@ -7260,11 +7261,11 @@ fn walked_test(condition: &Expr) -> Option<Walked<'_>> {
         target: InTarget::Subquery(query),
         negated: false,
         ..
-    } = unnested(condition)
+    } = unnest(condition)
     else {
         return None;
     };
-    let Expr::Identifier(column) = unnested(expr) else {
+    let Expr::Identifier(column) = unnest(expr) else {
         return None;
     };
     let with = query.with.as_ref().filter(|with| with.recursive)?;
@@ -8747,7 +8748,7 @@ fn carried_column(select: &Select) -> Option<(&Expr, &[Ident])> {
 /// `found` projects for it: the value with the only column, or each field
 /// of a row with the column at its position.
 fn carried_pairs<'e>(condition: &'e Expr, found: &'e Select) -> Vec<(&'e Expr, &'e Expr)> {
-    let Expr::In { expr, .. } = unnested(condition) else {
+    let Expr::In { expr, .. } = unnest(condition) else {
         return Vec::new();
     };
     if let Expr::Tuple(fields) = expr.as_ref() {
@@ -8885,7 +8886,7 @@ fn joined_from<'q>(
         left,
         op: BinaryOperator::Eq,
         right,
-    } = unnested(on)
+    } = unnest(on)
     else {
         return None;
     };
@@ -8893,7 +8894,7 @@ fn joined_from<'q>(
         .into_iter()
         .find_map(|(stepped, reached)| {
             let (Expr::CompoundIdentifier(stepped), Expr::CompoundIdentifier(reached)) =
-                (unnested(stepped), unnested(reached))
+                (unnest(stepped), unnest(reached))
             else {
                 return None;
             };
@@ -9024,7 +9025,7 @@ fn semi_joined(condition: &Expr) -> Option<&Query> {
         target: InTarget::Subquery(subquery),
         negated: false,
         ..
-    }) = unnested(condition)
+    }) = unnest(condition)
     else {
         return None;
     };
@@ -9712,9 +9713,9 @@ fn bound_columns<'e>(conjunct: &'e Expr, joined: Option<&str>) -> Option<(&'e st
         left,
         op: BinaryOperator::Eq,
         right,
-    } = unnested(conjunct)
+    } = unnest(conjunct)
         && let (Expr::CompoundIdentifier(left), Expr::CompoundIdentifier(right)) =
-            (unnested(left), unnested(right))
+            (unnest(left), unnest(right))
     {
         return [(left, right), (right, left)]
             .into_iter()

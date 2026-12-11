@@ -3,6 +3,7 @@
 //! through an index.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::HashMap, ops::ControlFlow};
 
 use sql_traits::{
@@ -19,7 +20,7 @@ use crate::{
         authority_support::is_literal,
         index_support::{Side, comparison_sides},
         policy_support::{
-            conjuncts, derives_from_caller, equated, holds_caller, is_column_reference, unnested,
+            conjuncts, derives_from_caller, equated, holds_caller, is_column_reference,
         },
     },
 };
@@ -145,7 +146,7 @@ impl<DB: DatabaseLike, T> Judge<'_, '_, '_, DB, T> {
         let mut pins = Vec::new();
         for (left, right) in operands.iter().copied().flat_map(equated) {
             for (column, value) in [(left, right), (right, left)] {
-                let column = unnested(column);
+                let column = unnest(column);
                 if is_column_reference(column)
                     && (is_literal(value) || self.caller.side(Side::Expr(value), in_sublink)?)
                 {
