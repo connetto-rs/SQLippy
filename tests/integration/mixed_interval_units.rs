@@ -111,6 +111,14 @@ fn infinite_interval_fields_do_not_prove_mixed_classes() {
 }
 
 #[test]
+fn qualifiers_without_postgres_grammar_do_not_prove_mixed_classes() {
+    for qualifier in ["MONTH TO DAY", "YEAR TO SECOND", "DAY TO MONTH"] {
+        let sql = format!("SELECT INTERVAL '1 month 1 day' {qualifier} = INTERVAL '1 day'");
+        assert!(objects(&sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
 fn comparisons_mixing_classes_are_reported() {
     for (sql, object) in [
         (
