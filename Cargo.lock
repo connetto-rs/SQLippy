@@ -2338,6 +2338,7 @@ dependencies = [
  "inflection-rs",
  "pg_diesel",
  "sql-traits",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",

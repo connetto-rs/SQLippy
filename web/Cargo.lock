@@ -3078,6 +3078,7 @@ dependencies = [
  "heck",
  "inflection-rs",
  "sql-traits",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
