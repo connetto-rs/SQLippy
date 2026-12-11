@@ -1,6 +1,7 @@
 //! Whether a policy expression can be true for a caller holding no
 //! credential, judged conservatively with every declared credential `NULL`.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, cell::RefCell, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -35,7 +36,7 @@ use crate::{
         function_reach_support::keyword_arguments,
         key_support::no_inheritors,
         plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, rows_query, walk_block},
-        policy_support::{may_aggregate, sql_query_body, sql_set_body, unnested},
+        policy_support::{may_aggregate, sql_query_body, sql_set_body},
         row_equality_support::{RowEqualities, TableFacts},
         type_support::parse_type,
     },
@@ -2427,7 +2428,7 @@ fn returns_columns(select: &Select, alias: Option<&TableAlias>, item: &Cte) -> b
 fn reads_column(output: &SelectItem, column: Option<&Ident>, exposed: &Ident) -> bool {
     column
         .zip(output_expression(output))
-        .is_some_and(|(column, expression)| match unnested(expression) {
+        .is_some_and(|(column, expression)| match unnest(expression) {
             Expr::Identifier(read) => same_name(read, column),
             Expr::CompoundIdentifier(parts) => matches!(
                 parts.as_slice(),

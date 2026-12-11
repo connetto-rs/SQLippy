@@ -2,6 +2,7 @@
 //! exists, shared by the foreign key and unique key existence oracles.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{
     borrow::Cow,
     cell::{Cell, OnceCell, RefCell},
@@ -1702,7 +1703,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             else {
                 return Ok(None);
             };
-            let Some(projected) = resolve(without_parentheses(projected)) else {
+            let Some(projected) = resolve(unnest(projected)) else {
                 return Ok(None);
             };
             admitted.push((position, projected));
@@ -2370,8 +2371,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         target: &Expr,
         budgeted: bool,
     ) -> Result<bool, LookupError> {
-        let target = without_parentheses(target);
-        if facts.iter().any(|fact| without_parentheses(fact) == target) {
+        let target = unnest(target);
+        if facts.iter().any(|fact| unnest(fact) == target) {
             return Ok(true);
         }
         let parts = conjuncts(target);
@@ -2488,11 +2489,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             target: InTarget::Subquery(query),
             negated: false,
             ..
-        } = without_parentheses(clause)
+        } = unnest(clause)
         else {
             return Ok(None);
         };
-        let items = match without_parentheses(expr) {
+        let items = match unnest(expr) {
             Expr::Tuple(items) => items.as_slice(),
             item => slice::from_ref(item),
         };
@@ -2553,7 +2554,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
             if let Some((items, set)) = membership(filter)
                 && let [item] = items
-                && let Some((source, column)) = resolve(without_parentheses(item))
+                && let Some((source, column)) = resolve(unnest(item))
                 && self.admissible(&set, reader)?
                 && !self.names_item(set.as_ref())
             {
@@ -2652,8 +2653,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let mut joined: Vec<((usize, usize), Vec<DrawnColumn>)> = Vec::new();
         for (left, right) in filters(select).flat_map(equated) {
             let (Some(left), Some(right)) = (
-                resolved_at(sources, without_parentheses(left)),
-                resolved_at(sources, without_parentheses(right)),
+                resolved_at(sources, unnest(left)),
+                resolved_at(sources, unnest(right)),
             ) else {
                 continue;
             };
@@ -2772,7 +2773,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// The call to a set-returning function `query` selects alone from
     /// nothing.
     fn selected_call(&self, query: &Query) -> Result<Option<Call<'a, DB>>, LookupError> {
-        let Some(Expr::Function(call)) = scalar(query).map(without_parentheses) else {
+        let Some(Expr::Function(call)) = scalar(query).map(unnest) else {
             return Ok(None);
         };
         let Some(function) = called(self.database, call)?.filter(|function| {
@@ -2802,7 +2803,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if self.names_item(filter) {
             return Ok(None);
         }
-        let (outer, query) = match without_parentheses(filter) {
+        let (outer, query) = match unnest(filter) {
             Expr::Exists {
                 subquery,
                 negated: true,
@@ -2819,15 +2820,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         };
         let inner_column = |expression: &Expr| {
-            resolve_in(slice::from_ref(&inner), without_parentheses(expression))
-                .map(|(_, column)| column)
+            resolve_in(slice::from_ref(&inner), unnest(expression)).map(|(_, column)| column)
         };
         // The inner columns the subquery tests `IS NOT NULL`, and its other
         // conjuncts.
         let mut tested = Vec::new();
         let mut others = Vec::new();
         for conjunct in select.selection.iter().flat_map(conjuncts) {
-            match without_parentheses(conjunct) {
+            match unnest(conjunct) {
                 Expr::IsNotNull { expr: column, .. } if let Some(column) = inner_column(column) => {
                     tested.push(column);
                 }
@@ -2847,7 +2847,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             else {
                 return Ok(None);
             };
-            inner_column(projected).zip(resolve_in(sources, without_parentheses(outer)))
+            inner_column(projected).zip(resolve_in(sources, unnest(outer)))
         } else {
             let [
                 Expr::BinaryOp {
@@ -2861,7 +2861,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             };
             // An outer column is qualified by a relation the subquery
             // does not read, so that it names no inner column.
-            let outer_column = |expression: &Expr| match without_parentheses(expression) {
+            let outer_column = |expression: &Expr| match unnest(expression) {
                 qualified @ Expr::CompoundIdentifier(parts)
                     if parts.len() == 2 && identifier(&parts[0]) != inner.name =>
                 {
@@ -3766,14 +3766,13 @@ fn walk_joins<DB: DatabaseLike>(
     let mut from = vec![None; width];
     for (left, right) in filters(step).flat_map(equated) {
         for (walk_side, edge_side) in [(left, right), (right, left)] {
-            if let Some((source, column)) = resolve_in(sources, without_parentheses(walk_side))
+            if let Some((source, column)) = resolve_in(sources, unnest(walk_side))
                 && walked.contains(&sources[source].name)
                 && let Some(position) = sources[source]
                     .columns
                     .iter()
                     .position(|name| *name == column)
-                && let Some((other, edge_column)) =
-                    resolve_in(sources, without_parentheses(edge_side))
+                && let Some((other, edge_column)) = resolve_in(sources, unnest(edge_side))
                 && matches!(sources[other].kind, SourceKind::Table(index) if index == edge_row)
             {
                 from[position] = Some(edge_column);
@@ -4061,14 +4060,11 @@ fn outputs<DB: DatabaseLike>(sources: &[Source<'_, DB>], select: &Select) -> Opt
                 outputs.extend(source_columns(found)?);
             }
             SelectItem::UnnamedExpr(value) => {
-                let value = without_parentheses(value);
+                let value = unnest(value);
                 outputs.push((output_name(value), resolve_in(sources, value)));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                outputs.push((
-                    identifier(alias),
-                    resolve_in(sources, without_parentheses(expr)),
-                ));
+                outputs.push((identifier(alias), resolve_in(sources, unnest(expr))));
             }
             SelectItem::ExprWithAliases { .. }
             | SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(_), _) => {
@@ -4240,14 +4236,14 @@ fn drawn<'c, DB: DatabaseLike>(
     row: &mut Option<usize>,
 ) -> Option<(Vec<DrawnColumn>, &'c Query)> {
     let (tested, query) = sublink_operands(condition)?;
-    let items = match without_parentheses(tested) {
+    let items = match unnest(tested) {
         Expr::Tuple(items) => items.as_slice(),
         item => slice::from_ref(item),
     };
     let mut on = *row;
     let mut columns = Vec::new();
     for (position, item) in items.iter().enumerate() {
-        let Some((source, column)) = resolve_in(sources, without_parentheses(item)) else {
+        let Some((source, column)) = resolve_in(sources, unnest(item)) else {
             continue;
         };
         let SourceKind::Table(index) = sources[source].kind else {
@@ -4747,12 +4743,4 @@ fn positions(columns: &[Cow<'_, str>], expression: &Expr) -> u64 {
         .enumerate()
         .filter(|(_, column)| names_cast_column(expression, column))
         .fold(0, |mask, (position, _)| mask | 1 << position)
-}
-
-/// Removes parentheses from an expression.
-fn without_parentheses(mut expression: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
-    expression
 }

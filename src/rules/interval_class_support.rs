@@ -20,13 +20,14 @@ use sqlparser::ast::{
     self, ArrayElemTypeDef, BinaryOperator, CharacterLength, DataType, DateTimeField, Expr,
     FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::engine::Engine;
 use crate::rules::{
     closed_set_support::names_column,
     function_reach_support::{calls_builtin, names_catalog},
     literal_support::{number_literal, string_value, text_literal},
-    policy_support::{conjuncts, equated, unnested},
+    policy_support::{conjuncts, equated},
 };
 
 /// The unit classes an interval's values may hold a non-zero amount of.
@@ -872,7 +873,7 @@ fn interval_literal(expression: &Expr, untyped: bool) -> Option<Literal> {
             ..
         } => {
             let typmod = Typmod::parsed(*fields, *precision);
-            if let Expr::Value(value) = unnested(inner)
+            if let Expr::Value(value) = unnest(inner)
                 && !matches!(value.value, ast::Value::NationalStringLiteral(_))
             {
                 return Some(Literal::read(string_value(&value.value)?, typmod));
@@ -1012,7 +1013,7 @@ pub(crate) fn called<'e>(expression: &'e Expr, name: &str) -> Option<Vec<&'e Exp
 
 /// The unit and the subject of `date_trunc('unit', subject)`.
 fn truncation(expression: &Expr) -> Option<(Unit, &Expr)> {
-    let [unit, subject] = called(unnested(expression), "date_trunc")?[..] else {
+    let [unit, subject] = called(unnest(expression), "date_trunc")?[..] else {
         return None;
     };
     Some((Unit::named(text_literal(unit)?)?, subject))
@@ -1021,7 +1022,7 @@ fn truncation(expression: &Expr) -> Option<(Unit, &Expr)> {
 /// The unit and the subject of `extract(unit FROM subject)` or
 /// `date_part('unit', subject)`.
 fn extraction(expression: &Expr) -> Option<(Unit, &Expr)> {
-    match unnested(expression) {
+    match unnest(expression) {
         Expr::Extract { field, expr, .. } => Some((Unit::extracted(field)?, expr)),
         expression => {
             let [unit, subject] = called(expression, "date_part")?[..] else {

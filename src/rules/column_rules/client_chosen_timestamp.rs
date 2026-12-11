@@ -1,5 +1,6 @@
 //! Submodule providing the `ClientChosenTimestamp` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::{ops::ControlFlow, time::Duration};
 
 use sql_traits::{
@@ -254,10 +255,7 @@ fn leaves_null(expression: &Expr, column: &str, holds: bool) -> bool {
             op: UnaryOperator::Not,
             expr,
         } => {
-            let mut negated = expr.as_ref();
-            while let Expr::Nested(inner) = negated {
-                negated = inner;
-            }
+            let negated = unnest(expr.as_ref());
             matches!(negated, Expr::IsNull { .. } | Expr::IsNotNull { .. })
                 && leaves_null(negated, column, !holds)
         }

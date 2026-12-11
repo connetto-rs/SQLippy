@@ -1,5 +1,6 @@
 //! Submodule providing the `MonotonicFlagReset` rule.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -104,7 +105,7 @@ fn initial_only<DB: DatabaseLike>(
         .unwrap_or(data_type)
         .scalar_family(database);
     for conjunct in conjuncts(expression) {
-        let mut candidate = match (family, conjunct) {
+        let candidate = match (family, conjunct) {
             (_, Expr::IsNull { expr: inner, .. })
             | (
                 Some(ScalarFamily::Bool),
@@ -115,9 +116,7 @@ fn initial_only<DB: DatabaseLike>(
             ) => inner.as_ref(),
             _ => continue,
         };
-        while let Expr::Nested(inner) = candidate {
-            candidate = inner;
-        }
+        let candidate = unnest(candidate);
         if is_column_reference(candidate)
             && matches!(scope.resolve_column_definition(candidate)?, Some(ColumnDefinition::Base { table: found_table, column: found_column, .. })
                 if database.table_id(found_table) == database.table_id(table)

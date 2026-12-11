@@ -1,6 +1,7 @@
 //! Submodule providing the `SetCallAsExists` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::HashSet, ops::ControlFlow, ptr};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
@@ -13,7 +14,7 @@ use crate::{
     rules::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         policy_support::only_equalities,
-        set_call_support::{SetCall, bare_select, item_expression, unnested},
+        set_call_support::{SetCall, bare_select, item_expression},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -151,7 +152,7 @@ impl<DB: DatabaseLike> Checks<'_, DB> {
         let values = matched
             .iter()
             .flatten()
-            .map(|value| unnested(value).to_string());
+            .map(|value| unnest(value).to_string());
         let row = if call.width() == 1 {
             values.collect::<String>()
         } else {
@@ -171,7 +172,7 @@ fn projects_nothing_aggregated(item: &SelectItem) -> bool {
         SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
         _ => item_expression(item).is_some_and(|expression| {
             matches!(
-                unnested(expression),
+                unnest(expression),
                 Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)
             )
         }),
@@ -187,7 +188,7 @@ impl<DB: DatabaseLike> Visitor for Checks<'_, DB> {
                 op: UnaryOperator::Not,
                 expr,
             } => {
-                self.negated.insert(ptr::from_ref(unnested(expr)));
+                self.negated.insert(ptr::from_ref(unnest(expr)));
             }
             Expr::Exists {
                 subquery,

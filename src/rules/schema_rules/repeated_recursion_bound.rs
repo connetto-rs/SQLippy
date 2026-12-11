@@ -1,6 +1,7 @@
 //! Submodule providing the `RepeatedRecursionBound` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::BTreeMap, convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
@@ -17,7 +18,7 @@ use crate::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::body_statements,
         literal_support::number_literal,
-        policy_support::{conjuncts, unnested, walked_clauses},
+        policy_support::{conjuncts, walked_clauses},
         statement_support::selects,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -90,7 +91,7 @@ fn compared_bound<'e>(
         left,
         op: BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq,
         right,
-    } = unnested(expression)
+    } = unnest(expression)
     else {
         return None;
     };
@@ -133,7 +134,7 @@ impl Bounds {
             let Some(exposed) = exposed else {
                 continue;
             };
-            let is_walked = |operand: &Expr| match unnested(operand) {
+            let is_walked = |operand: &Expr| match unnest(operand) {
                 Expr::Identifier(column) => walked.iter().any(|known| same_name(known, column)),
                 Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                     [relation, column] => {

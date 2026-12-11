@@ -15,6 +15,7 @@ use sql_traits::{
     },
 };
 use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator};
+use sqlparser_expr_eval::syntax::unnest;
 use sqlparser_expr_eval::{Atom, Minimal, Site, Volatility, minimal};
 
 use crate::{
@@ -97,10 +98,8 @@ impl SimplerForm {
 }
 
 /// Whether `expression` is an `AND`, an `OR` or a `NOT`, under parentheses.
-fn is_connective(mut expression: &Expr) -> bool {
-    while let Expr::Nested(inner) = expression {
-        expression = inner;
-    }
+fn is_connective(expression: &Expr) -> bool {
+    let expression = unnest(expression);
     matches!(
         expression,
         Expr::BinaryOp {

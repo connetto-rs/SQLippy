@@ -1,6 +1,7 @@
 //! Submodule providing the `OrderedSetAsDisjunction` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::HashSet, ops::ControlFlow};
 
 use sql_traits::{
@@ -23,7 +24,7 @@ use crate::{
         literal_support::text_literal,
         not_in_support::{factors, null_extended},
         null_support::may_hold_null,
-        policy_support::{compared_fields, conjuncts, unnested},
+        policy_support::{compared_fields, conjuncts},
         type_support::user_type_named,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },
@@ -286,7 +287,7 @@ impl<DB: DatabaseLike> Builder<'_, '_, '_, DB> {
     /// The index of the operand `expression` writes, registered on first
     /// sight, or `None` when it is no column or parameter of a closed set.
     fn operand(&mut self, expression: &Expr) -> Result<Option<usize>, LookupError> {
-        let expression = unnested(expression);
+        let expression = unnest(expression);
         if !matches!(
             expression,
             Expr::Identifier(_) | Expr::CompoundIdentifier(_)

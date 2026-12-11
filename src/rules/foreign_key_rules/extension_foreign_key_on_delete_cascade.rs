@@ -2,6 +2,7 @@
 //! which enforces that extension foreign keys must have `ON DELETE CASCADE`
 //! specified.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -20,7 +21,7 @@ use crate::{
     rules::{
         cte_support::stored_table,
         key_support::{identifying_keys, key_pairs},
-        policy_support::{only_equalities, unnested},
+        policy_support::only_equalities,
         trigger_support::{
             fires_for_clients, record_field, row_trigger, shadows_record, stored, trigger_block,
         },
@@ -278,7 +279,7 @@ fn deletes_parent<DB: DatabaseLike>(
     let pairs = key_pairs(database, foreign_key)?;
     let paired = |column: &Expr, value: &Expr| {
         let field = record_field(value, "old")?;
-        let written = match unnested(column) {
+        let written = match unnest(column) {
             Expr::Identifier(written) => written,
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [table, written] if Some(stored(table)) == qualifier => written,

@@ -8,13 +8,13 @@ use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Ident, NamedWindowExpr, Query, Select, SelectItem, SetExpr,
     Statement, WindowSpec, WindowType,
 };
+use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::Interruption,
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         key_support::named,
-        policy_support::unnested,
         statement_support::{Finding, OwnLevel, check_select_expressions, check_selects, report},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
@@ -27,12 +27,12 @@ fn window_names(
     each: &mut impl FnMut(&'static str, &Ident) -> Result<(), LookupError>,
 ) -> Result<(), LookupError> {
     for expression in &spec.partition_by {
-        if let Expr::Identifier(name) = unnested(expression) {
+        if let Expr::Identifier(name) = unnest(expression) {
             each("PARTITION BY", name)?;
         }
     }
     for key in &spec.order_by {
-        if let Expr::Identifier(name) = unnested(&key.expr) {
+        if let Expr::Identifier(name) = unnest(&key.expr) {
             each("window ORDER BY", name)?;
         }
     }
@@ -49,11 +49,11 @@ fn input_first_names(
 ) -> Result<(), LookupError> {
     if let GroupByExpr::Expressions(keys, _) = &select.group_by {
         for key in keys {
-            match unnested(key) {
+            match unnest(key) {
                 Expr::Identifier(name) => each("GROUP BY", name)?,
                 Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => {
                     for member in sets.iter().flatten() {
-                        if let Expr::Identifier(name) = unnested(member) {
+                        if let Expr::Identifier(name) = unnest(member) {
                             each("GROUP BY", name)?;
                         }
                     }
@@ -233,10 +233,10 @@ impl<DB: DatabaseLike> QueryRule for SelfComparison<DB> {
                     BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt => false,
                     _ => return Ok(()),
                 };
-                let Some((relation, column)) = named(scope, unnested(left))? else {
+                let Some((relation, column)) = named(scope, unnest(left))? else {
                     return Ok(());
                 };
-                if named(scope, unnested(right))? != Some((relation.clone(), column.clone())) {
+                if named(scope, unnest(right))? != Some((relation.clone(), column.clone())) {
                     return Ok(());
                 }
                 found.push(if reflexive {

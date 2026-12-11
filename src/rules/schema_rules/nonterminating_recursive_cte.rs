@@ -1,6 +1,7 @@
 //! Submodule providing the `NonterminatingRecursiveCte` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
@@ -16,7 +17,7 @@ use crate::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         function_reach_support::calls_catalog,
-        policy_support::{conjuncts, equated, unnested},
+        policy_support::{conjuncts, equated},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -74,7 +75,7 @@ fn unending(item: &Cte) -> Option<String> {
 /// data.
 fn bounded(recursive: &RecursiveItem<'_>) -> bool {
     recursive.conditions().into_iter().any(|condition| {
-        let Expr::BinaryOp { left, op, right } = unnested(condition) else {
+        let Expr::BinaryOp { left, op, right } = unnest(condition) else {
             return false;
         };
         let (lower, upper) = match op {
@@ -105,7 +106,7 @@ fn consumed(recursive: &RecursiveItem<'_>) -> bool {
     recursive
         .conditions()
         .into_iter()
-        .any(|condition| match unnested(condition) {
+        .any(|condition| match unnest(condition) {
             Expr::IsNotNull { expr: operand, .. } => recursive
                 .working_column(operand)
                 .is_some_and(|column| shrinks(recursive, column)),
@@ -139,7 +140,7 @@ fn shrinks(recursive: &RecursiveItem<'_>, column: &Ident) -> bool {
     }) else {
         return false;
     };
-    match unnested(output) {
+    match unnest(output) {
         Expr::Case {
             operand: None,
             conditions,
@@ -156,7 +157,7 @@ fn shrinks(recursive: &RecursiveItem<'_>, column: &Ident) -> bool {
 
 /// Whether `expression` is the NULL literal.
 fn null(expression: &Expr) -> bool {
-    matches!(unnested(expression), Expr::Value(value) if value.value == Value::Null)
+    matches!(unnest(expression), Expr::Value(value) if value.value == Value::Null)
 }
 
 /// Whether `result` is `substr(column, found + k)` with `k` a whole number
@@ -167,7 +168,7 @@ fn cut(recursive: &RecursiveItem<'_>, column: &Ident, guard: &Expr, result: &Exp
         substring_from: Some(start),
         substring_for: None,
         ..
-    } = unnested(result)
+    } = unnest(result)
     else {
         return false;
     };
@@ -175,7 +176,7 @@ fn cut(recursive: &RecursiveItem<'_>, column: &Ident, guard: &Expr, result: &Exp
         left,
         op: BinaryOperator::Plus,
         right,
-    } = unnested(start)
+    } = unnest(start)
     else {
         return false;
     };
@@ -195,7 +196,7 @@ fn cut(recursive: &RecursiveItem<'_>, column: &Ident, guard: &Expr, result: &Exp
 /// Whether `found` is `instr(column, separator)`, `strpos(column, separator)`
 /// or `position(separator IN column)` with a string literal separator.
 fn searches(recursive: &RecursiveItem<'_>, column: &Ident, found: &Expr) -> bool {
-    let (text, separator) = match unnested(found) {
+    let (text, separator) = match unnest(found) {
         Expr::Position { expr, r#in } => (r#in.as_ref(), expr.as_ref()),
         Expr::Function(
             function @ Function {
@@ -221,7 +222,7 @@ fn searches(recursive: &RecursiveItem<'_>, column: &Ident, found: &Expr) -> bool
         .working_column(text)
         .is_some_and(|read| same_name(read, column))
         && matches!(
-            unnested(separator),
+            unnest(separator),
             Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
         )
 }
@@ -229,7 +230,7 @@ fn searches(recursive: &RecursiveItem<'_>, column: &Ident, found: &Expr) -> bool
 /// Whether `condition` holds `found` at least 1, as `found > 0` or
 /// `found >= 1` does.
 fn holds_found(condition: &Expr, found: &Expr) -> bool {
-    let Expr::BinaryOp { left, op, right } = unnested(condition) else {
+    let Expr::BinaryOp { left, op, right } = unnest(condition) else {
         return false;
     };
     let (position, bound, least) = match op {
@@ -239,13 +240,13 @@ fn holds_found(condition: &Expr, found: &Expr) -> bool {
         BinaryOperator::LtEq => (right, left, 1),
         _ => return false,
     };
-    unnested(position) == unnested(found) && whole_at_least(bound, least)
+    unnest(position) == unnest(found) && whole_at_least(bound, least)
 }
 
 /// Whether `expression` is a whole number literal of at least `least`.
 fn whole_at_least(expression: &Expr, least: u64) -> bool {
     matches!(
-        unnested(expression),
+        unnest(expression),
         Expr::Value(value) if matches!(
             &value.value,
             Value::Number(number, _) if number.parse::<u64>().is_ok_and(|number| number >= least)
@@ -256,7 +257,7 @@ fn whole_at_least(expression: &Expr, least: u64) -> bool {
 /// Whether an output of the recursive term computes a new value from the
 /// working table on each step, as a counter or a path does.
 fn grows(recursive: &RecursiveItem<'_>, output: &Expr) -> bool {
-    match unnested(output) {
+    match unnest(output) {
         Expr::BinaryOp {
             left,
             op:
@@ -307,7 +308,7 @@ enum Step {
 /// column's place, if it does.
 fn step(recursive: &RecursiveItem<'_>, column: &Ident) -> Option<Step> {
     let outputs = recursive.outputs()?;
-    let Expr::BinaryOp { left, op, right } = unnested(outputs.get(recursive.position(column)?)?)
+    let Expr::BinaryOp { left, op, right } = unnest(outputs.get(recursive.position(column)?)?)
     else {
         return None;
     };
@@ -330,7 +331,7 @@ fn step(recursive: &RecursiveItem<'_>, column: &Ident) -> Option<Step> {
 /// Whether `expression` is a numeric literal above zero or an interval
 /// literal that moves forward.
 fn positive(expression: &Expr) -> bool {
-    match unnested(expression) {
+    match unnest(expression) {
         Expr::Value(value) => {
             matches!(&value.value, Value::Number(number, _) if number.parse::<f64>().is_ok_and(|number| number > 0.0))
         }
@@ -348,7 +349,7 @@ fn positive(expression: &Expr) -> bool {
 /// field that moves back.
 fn forward(expression: &Expr) -> bool {
     matches!(
-        unnested(expression),
+        unnest(expression),
         Expr::Value(value) if matches!(
             &value.value,
             Value::SingleQuotedString(text)

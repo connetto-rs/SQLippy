@@ -1,6 +1,7 @@
 //! Submodule providing the `CatalogNameAsText` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -17,7 +18,7 @@ use crate::{
     lint::{LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         literal_support::text_literal,
-        policy_support::{compared_fields, unnested},
+        policy_support::compared_fields,
         type_support::underlying_type,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },
@@ -103,7 +104,7 @@ fn compared(expression: &Expr) -> Vec<(&Expr, &Expr)> {
             left,
             compare_op: BinaryOperator::Eq | BinaryOperator::NotEq,
             right,
-        } => match unnested(right) {
+        } => match unnest(right) {
             Expr::Array(array) => array
                 .elem
                 .iter()
@@ -132,7 +133,7 @@ fn text_column<DB: DatabaseLike>(
     context: &ExpressionContext<'_, '_, DB>,
     expression: &Expr,
 ) -> Result<Option<String>, LookupError> {
-    let expression = unnested(expression);
+    let expression = unnest(expression);
     if !matches!(
         expression,
         Expr::Identifier(_) | Expr::CompoundIdentifier(_)
@@ -169,7 +170,7 @@ fn written_as(written: &str, schema: Option<&str>, name: &str) -> bool {
 /// What the relation `expression` names is, described, when it is a string
 /// literal naming a relation of the schema or the trigger's table name.
 fn relation_named<DB: DatabaseLike>(database: &DB, expression: &Expr) -> Option<String> {
-    if let Expr::Identifier(name) = unnested(expression)
+    if let Expr::Identifier(name) = unnest(expression)
         && name.quote_style.is_none()
         && ["tg_table_name", "tg_relname"]
             .iter()

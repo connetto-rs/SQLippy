@@ -1,6 +1,7 @@
 //! Submodule providing the query rules that read the types of the values a
 //! statement compares and computes.
 
+use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -19,7 +20,6 @@ use crate::{
     rules::{
         clause_support::flow,
         datetime_support::Temporal,
-        policy_support::unnested,
         statement_support::{Finding, check_select_expressions, report},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
@@ -269,7 +269,7 @@ impl<DB: DatabaseLike> QueryRule for TruncatingIntegerDivision<DB> {
                     left: dividend,
                     op: BinaryOperator::Divide,
                     right: divisor,
-                } = unnested(left)
+                } = unnest(left)
                 else {
                     return Ok(None);
                 };
