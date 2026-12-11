@@ -471,7 +471,7 @@ checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 [[package]]
 name = "diesel"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#9cc0d6147768ebeaf3af0cf13eeee8b064808e50"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#f63e49233739cd939bf5c14a1130cfda494ee158"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "diesel_attribute_parser"
 version = "0.1.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#9cc0d6147768ebeaf3af0cf13eeee8b064808e50"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#f63e49233739cd939bf5c14a1130cfda494ee158"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -507,7 +507,7 @@ dependencies = [
 [[package]]
 name = "diesel_derives"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#9cc0d6147768ebeaf3af0cf13eeee8b064808e50"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#f63e49233739cd939bf5c14a1130cfda494ee158"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -520,7 +520,7 @@ dependencies = [
 [[package]]
 name = "diesel_table_macro_syntax"
 version = "0.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#9cc0d6147768ebeaf3af0cf13eeee8b064808e50"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#f63e49233739cd939bf5c14a1130cfda494ee158"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -566,7 +566,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 [[package]]
 name = "dsl_auto_type"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#9cc0d6147768ebeaf3af0cf13eeee8b064808e50"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#f63e49233739cd939bf5c14a1130cfda494ee158"
 dependencies = [
  "darling",
  "either",
@@ -2301,7 +2301,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d1cef43175b3d5fc97a5c27bd5fc41547b1bddc8"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c5d097f3a985e3b23f3adea69a9d581d384f11ed"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2360,7 +2360,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#7a97a5a642f3ad493cf4840fc131ad8c4421c15a"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#63e166e9c5a7c674c4fe02cc2140a9049d038956"
 dependencies = [
  "recursive",
  "seahash",
@@ -2423,7 +2423,7 @@ checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 [[package]]
 name = "sqlstate"
 version = "0.2.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#9cc0d6147768ebeaf3af0cf13eeee8b064808e50"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#f63e49233739cd939bf5c14a1130cfda494ee158"
 
 [[package]]
 name = "stable_deref_trait"
