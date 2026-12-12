@@ -3997,3 +3997,94 @@ fn a_restrictive_read_a_helper_drawing_from_its_walk_of_every_grant_is_reported(
       ) SELECT id FROM public.resources WHERE id IN (SELECT id FROM reached)";
     assert!(objects(&shares("", body)).contains(&"grants.grants_pkey".to_owned()));
 }
+
+/// `slots` with the column definition `id` and the key definitions `keys`,
+/// whose rows `app` reads and updates only when it owns them, granting `app`
+/// `SELECT` and `update`.
+fn slots(id: &str, keys: &str, update: &str) -> String {
+    format!(
+        "CREATE TABLE slots ({id}, owner_name TEXT NOT NULL, role_id INT NOT NULL, {keys});
+         ALTER TABLE slots ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY slots_select ON slots FOR SELECT TO app USING (owner_name = current_user);
+         CREATE POLICY slots_update ON slots FOR UPDATE TO app
+             USING (owner_name = current_user) WITH CHECK (owner_name = current_user);
+         GRANT SELECT, {update} ON slots TO app;"
+    )
+}
+
+const SLOTS_PKEY: &str = "id INT CONSTRAINT slots_pkey PRIMARY KEY";
+
+const SLOTS_WIDE: &str = "CONSTRAINT slots_id_role_id_key UNIQUE (id, role_id)";
+
+#[test]
+fn an_update_leaving_a_contained_primary_key_is_clean() {
+    assert_eq!(
+        objects(&slots(SLOTS_PKEY, SLOTS_WIDE, "UPDATE (role_id)")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn an_update_writing_the_contained_key_is_reported() {
+    assert_eq!(
+        objects(&slots(SLOTS_PKEY, SLOTS_WIDE, "UPDATE (id, role_id)")),
+        ["slots.slots_pkey", "slots.slots_id_role_id_key"]
+    );
+}
+
+#[test]
+fn an_update_of_a_key_containing_no_other_key_is_reported() {
+    assert_eq!(
+        objects(&slots("id INT NOT NULL", SLOTS_WIDE, "UPDATE (role_id)")),
+        ["slots.slots_id_role_id_key"]
+    );
+}
+
+#[test]
+fn a_deferrable_contained_key_does_not_excuse_the_update() {
+    assert_eq!(
+        objects(&slots(
+            "id INT CONSTRAINT slots_pkey PRIMARY KEY DEFERRABLE",
+            SLOTS_WIDE,
+            "UPDATE (role_id)"
+        )),
+        ["slots.slots_id_role_id_key"]
+    );
+}
+
+#[test]
+fn only_a_contained_unique_index_without_a_predicate_excuses_the_update() {
+    let indexed = |predicate: &str| {
+        objects(&format!(
+            "{} CREATE UNIQUE INDEX slots_id ON slots (id){predicate};",
+            slots("id INT NOT NULL", SLOTS_WIDE, "UPDATE (role_id)")
+        ))
+    };
+    assert_eq!(indexed(""), Vec::<String>::new());
+    assert_eq!(
+        indexed(" WHERE role_id > 0"),
+        ["slots.slots_id_role_id_key"]
+    );
+}
+
+#[test]
+fn only_a_before_update_trigger_writing_the_contained_key_keeps_the_update_reported() {
+    let triggered = |assignment: &str| {
+        objects(&format!(
+            "{}
+             CREATE FUNCTION slots_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {assignment}; RETURN NEW; END $$;
+             CREATE TRIGGER slots_rewrite BEFORE UPDATE ON slots
+                 FOR EACH ROW EXECUTE FUNCTION slots_rewrite();",
+            slots(SLOTS_PKEY, SLOTS_WIDE, "UPDATE (role_id)")
+        ))
+    };
+    assert_eq!(
+        triggered("NEW.role_id := NEW.role_id + 1"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        triggered("NEW.id := NEW.id + 1"),
+        ["slots.slots_id_role_id_key"]
+    );
+}
