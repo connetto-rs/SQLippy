@@ -346,6 +346,43 @@ fn correlated_row_free_and_unhashable_tests_are_not_reported() {
     );
 }
 
+/// A column whose equality PostgreSQL cannot hash, through a domain or a
+/// composite too, keeps its array test, which `IN` would scan as well.
+#[test]
+fn tests_of_unhashable_column_types_are_not_reported() {
+    const LEDGER: &str = "
+        CREATE DOMAIN cash AS MONEY;
+        CREATE DOMAIN quantity AS INT;
+        CREATE TYPE priced AS (amount MONEY);
+        CREATE TABLE ledger (
+            id INT, marks BIT VARYING(4), balance cash, price priced, counted quantity
+        );
+        ALTER TABLE ledger ENABLE ROW LEVEL SECURITY;";
+    for column in ["marks", "balance", "price"] {
+        let policy = format!(
+            "CREATE POLICY p ON ledger FOR SELECT
+               USING ({column} = ANY (ARRAY(SELECT l.{column} FROM ledger l)));"
+        );
+        assert_eq!(
+            schema_findings(&format!("{LEDGER} {policy}")),
+            [],
+            "{column}"
+        );
+    }
+    assert_eq!(
+        schema_findings(&format!(
+            "{LEDGER} CREATE POLICY p ON ledger FOR SELECT
+               USING (counted = ANY (ARRAY(SELECT l.counted FROM ledger l)));"
+        )),
+        [(
+            format!(
+                "Policy 'p' on 'ledger' tests `counted = ANY(ARRAY(SELECT l.counted FROM ledger l))` in its USING clause, {SCAN}."
+            ),
+            format!("Write the test as `counted IN (SELECT l.counted FROM ledger l)`, {HASHED}."),
+        )],
+    );
+}
+
 #[test]
 fn a_subquery_with_no_set_call_keeps_its_own_spelling() {
     assert_eq!(
