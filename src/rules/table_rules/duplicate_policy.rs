@@ -1,6 +1,9 @@
 //! Submodule providing the `DuplicatePolicy` rule.
 
-use sql_traits::traits::{DatabaseLike, PolicyLike, TableLike};
+use sql_traits::{
+    structs::{ExpressionScope, IdentifierCase},
+    traits::{DatabaseLike, PolicyLike, TableLike},
+};
 use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, Expr};
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -8,7 +11,7 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicyClause, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{policy_support::policy_roles, volatility_support::runs_volatile},
+    rules::{policy_support::policy_roles, volatility_support::runs_volatile_in},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -157,7 +160,17 @@ impl<DB: DatabaseLike> TableRule for DuplicatePolicy<DB> {
                 && [definition.3, definition.4]
                     .into_iter()
                     .flatten()
-                    .any(|clause| runs_volatile(database, clause))
+                    .map(|clause| {
+                        runs_volatile_in(
+                            database,
+                            &ExpressionScope::Table(table),
+                            IdentifierCase::Folded,
+                            clause,
+                        )
+                    })
+                    .find(|runs| !matches!(runs, Ok(false)))
+                    .transpose()?
+                    .is_some()
             {
                 continue;
             }

@@ -2,10 +2,15 @@
 
 use std::ops::ControlFlow;
 
-use sql_traits::{traits::DatabaseLike, utils::walk::walk};
+use sql_traits::{
+    errors::LookupError,
+    structs::{ExpressionScope, IdentifierCase},
+    traits::DatabaseLike,
+    utils::walk::walk,
+};
 use sqlparser::ast::{Delete, Expr, Statement, Update, Value, Visitor};
 
-use crate::rules::{policy_support::is_column_reference, volatility_support::runs_volatile};
+use crate::rules::{policy_support::is_column_reference, volatility_support::runs_volatile_in};
 use crate::{
     engine::Engine,
     error::Interruption,
@@ -41,9 +46,9 @@ fn is_literal_true(expression: &Expr) -> bool {
 struct Unfiltered<'a, DB>(&'a DB, Vec<(String, bool)>);
 
 impl<DB: DatabaseLike> Visitor for Unfiltered<'_, DB> {
-    type Break = ();
+    type Break = LookupError;
 
-    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<LookupError> {
         if let Statement::Update(Update { selection, .. })
         | Statement::Delete(Delete { selection, .. }) = statement
         {
@@ -51,10 +56,18 @@ impl<DB: DatabaseLike> Visitor for Unfiltered<'_, DB> {
                 None => self.1.push((statement.to_string(), false)),
                 Some(selection)
                     if !is_literal_true(selection)
-                        && walk(selection, &mut ColumnReference).is_continue()
-                        && !runs_volatile(self.0, selection) =>
+                        && walk(selection, &mut ColumnReference).is_continue() =>
                 {
-                    self.1.push((statement.to_string(), true));
+                    match runs_volatile_in(
+                        self.0,
+                        &ExpressionScope::Empty,
+                        IdentifierCase::Folded,
+                        selection,
+                    ) {
+                        Ok(false) => self.1.push((statement.to_string(), true)),
+                        Ok(true) => {}
+                        Err(error) => return ControlFlow::Break(error),
+                    }
                 }
                 Some(_) => {}
             }
@@ -120,7 +133,9 @@ impl<DB: DatabaseLike> QueryRule for UnfilteredWrite<DB> {
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
         let mut unfiltered = Unfiltered(database, Vec::new());
-        let _ = walk(statement, &mut unfiltered);
+        if let ControlFlow::Break(error) = walk(statement, &mut unfiltered) {
+            return Err(error.into());
+        }
         let resolution = match Engine::of(database) {
             Engine::PostgreSql => {
                 "Add the WHERE that selects the rows meant, or write WHERE true or TRUNCATE for a deliberate full rewrite."

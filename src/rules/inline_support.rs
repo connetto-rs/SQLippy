@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::FunctionKind,
+    structs::{ExpressionScope, FunctionKind, IdentifierCase},
     traits::{DatabaseLike, FunctionLike},
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk,
@@ -23,7 +23,7 @@ use sqlparser::{
 use super::{
     function_body_support::parameter,
     policy_support::sql_set_body,
-    volatility_support::runs_volatile,
+    volatility_support::runs_volatile_in,
     walk_support::{stop_on, stopped},
 };
 
@@ -232,7 +232,14 @@ pub(crate) fn inlined_in_expression<DB: DatabaseLike>(
     };
     let volatility = function.volatility();
     let strict = function.null_input_behavior() != FunctionCalledOnNull::CalledOnNullInput;
-    if volatility != FunctionBehavior::Volatile && runs_volatile(database, expression) {
+    if volatility != FunctionBehavior::Volatile
+        && runs_volatile_in(
+            database,
+            &ExpressionScope::FunctionBody(function),
+            IdentifierCase::Folded,
+            expression,
+        )?
+    {
         return Ok(false);
     }
     let mut showstopper = Showstopper {
