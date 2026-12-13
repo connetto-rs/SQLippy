@@ -2374,7 +2374,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#118b8c403139f4bc7e2cf6491902c64ab63dfeb5"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#37647c5387343cb541e082c9231ece50836abf56"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
