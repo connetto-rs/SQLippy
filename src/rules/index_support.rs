@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{IdentifierCase, TargetName},
+    structs::{ColumnBinding, IdentifierCase, TargetName},
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, DialectLike, IndexLike, TableIndexLike, TableLike,
     },
@@ -16,7 +16,7 @@ use sql_traits::{
     utils::walk::walk_expressions_mut,
 };
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query,
+    BinaryOperator, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query, TableFactor,
 };
 
 use crate::rules::{
@@ -232,6 +232,15 @@ pub(crate) fn indexed_behind<DB: DatabaseLike>(
         }
     }
     Ok(false)
+}
+
+/// The `FROM` item a column resolved through, which tells two readings of
+/// one table apart, or `None` when the binding names no single item, as for
+/// the policy's own row.
+pub(crate) fn relation(binding: &ColumnBinding<'_>) -> Option<*const TableFactor> {
+    binding
+        .entry()
+        .map(|entry| std::ptr::from_ref(entry.factor()))
 }
 
 /// `expression` rendered the way PostgreSQL compares an index expression:

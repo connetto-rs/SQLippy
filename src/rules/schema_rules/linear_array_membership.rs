@@ -13,7 +13,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     BinaryOperator, CreatePolicyCommand, CreatePolicyType, Expr, FunctionArguments, JoinConstraint,
-    JoinOperator, Query, Select, Statement, Visitor,
+    JoinOperator, Query, Select, Statement, TableFactor, Visitor,
 };
 
 use crate::{
@@ -22,7 +22,9 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::body_statements,
-        index_support::{Side, comparison_sides, expression_indexed, indexed},
+        index_support::{
+            Side, comparison_sides, expression_indexed, indexed, indexed_behind, relation,
+        },
         policy_support::{
             Command, conjuncts, disjuncts, is_column_reference, policy_callers, reaches, reads_row,
             walked_clauses,
@@ -45,10 +47,12 @@ const REUSED_CHECK: &str = "which PostgreSQL also evaluates for each new row in 
 
 const HASHED: &str = "which PostgreSQL looks up in a hash table";
 
-/// A stored column and the table declaring it.
+/// A stored column, the table declaring it, and the `FROM` item it is read
+/// through, which tells two readings of one table apart.
 type Stored<'r, DB> = (
     &'r <DB as DatabaseLike>::Table,
     &'r <DB as DatabaseLike>::Column,
+    Option<*const TableFactor>,
 );
 
 /// The rows one filter tests: the row a policy clause checks, or those of
@@ -87,7 +91,7 @@ impl<DB: DatabaseLike> Rows<DB> for PolicyRow<'_, DB> {
 
     fn column(&self, reference: &Expr) -> Result<Option<Stored<'_, DB>>, LookupError> {
         Ok(match self.scope.resolve_column_definition(reference)? {
-            Some(ColumnDefinition::Base { column, .. }) => Some((self.table, column)),
+            Some(ColumnDefinition::Base { column, .. }) => Some((self.table, column, None)),
             _ => None,
         })
     }
@@ -110,8 +114,10 @@ impl<DB: DatabaseLike> Rows<DB> for SelectRows<'_, '_, '_, DB> {
     }
 
     fn column(&self, reference: &Expr) -> Result<Option<Stored<'_, DB>>, LookupError> {
-        Ok(match self.scope.resolve_column_definition(reference)? {
-            Some(ColumnDefinition::Base { table, column, .. }) => Some((table, column)),
+        Ok(match self.scope.resolve_column_binding(reference)? {
+            Some((ColumnDefinition::Base { table, column, .. }, binding)) => {
+                Some((table, column, relation(&binding)))
+            }
             _ => None,
         })
     }
@@ -210,22 +216,46 @@ fn self_contained<DB: DatabaseLike>(database: &DB, subquery: &Query) -> Result<b
 }
 
 /// Whether an index without a predicate, a unique constraint or the primary
-/// key leads with `side`: a column of `rows`, or an expression over the
-/// columns of one table of `rows` that an expression index leads with.
-fn indexed_side<DB: DatabaseLike>(rows: &dyn Rows<DB>, side: &Expr) -> Result<bool, LookupError> {
+/// key serves `side` among the conditions of `chain`. It serves a column of
+/// `rows` it lists first or right after columns of the same row that `chain`
+/// tests as [`index_sides`] reads them, and an expression over the columns of
+/// one table of `rows` an expression index leads with.
+fn indexed_side<DB: DatabaseLike>(
+    rows: &dyn Rows<DB>,
+    side: &Expr,
+    chain: &[&Expr],
+) -> Result<bool, LookupError> {
     let side = unnest(side);
     if is_column_reference(side) {
-        return match rows.column(side)? {
-            Some((table, column)) => indexed(rows.database(), table, column),
-            None => Ok(false),
+        let Some((table, column, read)) = rows.column(side)? else {
+            return Ok(false);
         };
+        let database = rows.database();
+        if indexed(database, table, column)? {
+            return Ok(true);
+        }
+        let mut pinned = Vec::new();
+        for condition in chain {
+            index_sides(rows, condition, |tested| {
+                let tested = unnest(tested);
+                if is_column_reference(tested)
+                    && let Some((other, pinned_column, other_read)) = rows.column(tested)?
+                    && std::ptr::eq(other, table)
+                    && other_read == read
+                {
+                    pinned.push(pinned_column);
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(!pinned.is_empty() && indexed_behind(database, table, column, &pinned)?);
     }
     let mut table: Option<&DB::Table> = None;
     let mut single = true;
     OwnLevel::new(|expression: &Expr| {
         if is_column_reference(expression) {
             match rows.column(expression)? {
-                Some((found, _)) if table.is_none_or(|table| std::ptr::eq(table, found)) => {
+                Some((found, ..)) if table.is_none_or(|table| std::ptr::eq(table, found)) => {
                     table = Some(found);
                 }
                 _ => single = false,
@@ -240,48 +270,81 @@ fn indexed_side<DB: DatabaseLike>(rows: &dyn Rows<DB>, side: &Expr) -> Result<bo
     }
 }
 
-/// Whether an index can serve all of `condition` over `rows`: a comparison
-/// of what an index leads with against a value that reads none of `rows`, a
-/// `BETWEEN` of such values, an `IS NULL` or `IS NOT NULL` test, or an `AND`
-/// or `OR` of them. A `BitmapOr` leaves the whole `OR` in the scan filter
-/// when an arm holds any other condition. A subquery tested with `IN` is no
-/// such comparison, being a subplan.
-fn servable<DB: DatabaseLike>(rows: &dyn Rows<DB>, condition: &Expr) -> Result<bool, LookupError> {
-    Ok(match unnest(condition) {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And | BinaryOperator::Or,
-            right,
-        } => servable(rows, left)? && servable(rows, right)?,
-        Expr::IsNull { expr: side, .. } | Expr::IsNotNull { expr: side, .. } => {
-            indexed_side(rows, side)?
-        }
+/// Calls `visit` with each side `condition` compares with a value that reads
+/// none of `rows`, bounds by a `BETWEEN` of such values, or tests by `IS
+/// NULL` or `IS NOT NULL`, the tests an index serves for the side it holds. A
+/// subquery tested with `IN` is no such comparison, being a subplan.
+fn index_sides<DB: DatabaseLike>(
+    rows: &dyn Rows<DB>,
+    condition: &Expr,
+    mut visit: impl FnMut(&Expr) -> Result<(), LookupError>,
+) -> Result<(), LookupError> {
+    match unnest(condition) {
+        Expr::IsNull { expr: side, .. } | Expr::IsNotNull { expr: side, .. } => visit(side),
         Expr::Between {
             expr,
             negated: false,
             low,
             high,
-        } => !rows.reads(low)? && !rows.reads(high)? && indexed_side(rows, expr)?,
-        comparison => {
-            let mut served = false;
-            comparison_sides(comparison, |side, other| {
-                let value = match other {
-                    Side::Expr(other) => !rows.reads(other)?,
-                    Side::List(list) => {
-                        let mut values = true;
-                        for item in list {
-                            values &= !rows.reads(item)?;
-                        }
-                        values
-                    }
-                    Side::Query(_) => false,
-                };
-                served |= value && indexed_side(rows, side)?;
-                Ok(())
-            })?;
-            served
+        } => {
+            if !rows.reads(low)? && !rows.reads(high)? {
+                visit(expr)?;
+            }
+            Ok(())
         }
-    })
+        comparison => comparison_sides(comparison, |side, other| {
+            let value = match other {
+                Side::Expr(other) => !rows.reads(other)?,
+                Side::List(list) => {
+                    let mut values = true;
+                    for item in list {
+                        values &= !rows.reads(item)?;
+                    }
+                    values
+                }
+                Side::Query(_) => false,
+            };
+            if value {
+                visit(side)?;
+            }
+            Ok(())
+        }),
+    }
+}
+
+/// Whether an index can serve all of `condition` over `rows` among the
+/// conditions of `chain`, as a side [`index_sides`] reads that
+/// [`indexed_side`] finds served, or as an `AND` or `OR` of such conditions,
+/// each `AND` chain adding its own conditions to `chain`. A `BitmapOr` leaves
+/// the whole `OR` in the scan filter when an arm holds any other condition.
+fn servable<DB: DatabaseLike>(
+    rows: &dyn Rows<DB>,
+    condition: &Expr,
+    chain: &[&Expr],
+) -> Result<bool, LookupError> {
+    let condition = unnest(condition);
+    if let Expr::BinaryOp {
+        op: BinaryOperator::And | BinaryOperator::Or,
+        ..
+    } = condition
+    {
+        for arm in disjuncts(condition) {
+            let conditions = conjuncts(arm);
+            let chain: Vec<&Expr> = chain.iter().chain(&conditions).copied().collect();
+            for condition in &conditions {
+                if !servable(rows, condition, &chain)? {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+    let mut served = false;
+    index_sides(rows, condition, |side| {
+        served = served || indexed_side(rows, side, chain)?;
+        Ok(())
+    })?;
+    Ok(served)
 }
 
 /// One array test and the `IN` form that tests the same rows.
@@ -328,6 +391,8 @@ struct Tests<'r, DB: DatabaseLike> {
     operand: &'r Expr,
     /// Whether the operand stands where an index condition can.
     indexable: bool,
+    /// The conditions of the `AND` chains holding the operand.
+    chain: &'r [&'r Expr],
     depth: usize,
     /// Each test, with whether an index serves it.
     found: Vec<Tested>,
@@ -363,7 +428,7 @@ impl<DB: DatabaseLike> Tests<'_, DB> {
         }
         let served = self.indexable
             && std::ptr::eq(expression, self.operand)
-            && indexed_side(self.rows, member)?;
+            && indexed_side(self.rows, member, self.chain)?;
         Ok(Some(Tested {
             finding: Finding {
                 test: expression.to_string(),
@@ -381,7 +446,7 @@ impl<DB: DatabaseLike> Tests<'_, DB> {
         Ok(self
             .rows
             .column(unnest(member))?
-            .is_some_and(|(_, column)| {
+            .is_some_and(|(_, column, _)| {
                 column.data_type(database).hashes_equality(database) == Some(false)
             }))
     }
@@ -416,13 +481,15 @@ impl<DB: DatabaseLike> Visitor for Tests<'_, DB> {
 
 /// Each array test of `filter` outside its subqueries, with whether an index
 /// serves it. A test is served when `indexable` says the filter stands where
-/// an index condition can, an index leads with the tested value, and the
-/// test is reached through `AND` operands and through `OR` arms as
-/// [`disjunction_tests`] reads them.
+/// an index condition can, an index serves the tested value among the
+/// conditions of `chain`, which holds the conditions of the `AND` chains
+/// holding `filter`, and the test is reached through `AND` operands and
+/// through `OR` arms as [`disjunction_tests`] reads them.
 fn tests<DB: DatabaseLike>(
     rows: &dyn Rows<DB>,
     filter: &Expr,
     indexable: bool,
+    chain: &[&Expr],
     found: &mut Vec<Tested>,
 ) -> Result<(), LookupError> {
     match unnest(filter) {
@@ -431,8 +498,8 @@ fn tests<DB: DatabaseLike>(
             op: BinaryOperator::And,
             right,
         } => {
-            tests(rows, left, indexable, found)?;
-            tests(rows, right, indexable, found)
+            tests(rows, left, indexable, chain, found)?;
+            tests(rows, right, indexable, chain, found)
         }
         disjunction @ Expr::BinaryOp {
             op: BinaryOperator::Or,
@@ -442,13 +509,14 @@ fn tests<DB: DatabaseLike>(
                 .into_iter()
                 .map(|arm| Arm::new(arm, true))
                 .collect();
-            disjunction_tests(rows, &arms, indexable, found)
+            disjunction_tests(rows, &arms, indexable, chain, found)
         }
         operand => {
             let mut visitor = Tests {
                 rows,
                 operand,
                 indexable,
+                chain,
                 depth: 0,
                 found: Vec::new(),
             };
@@ -489,19 +557,32 @@ impl<'e> Arm<'e> {
 /// remains only when an index serves every condition of every arm, and
 /// otherwise leaves the whole `OR` in the scan filter. `arms` open with one
 /// of the filter's own, whose copy of each common condition is judged.
+///
+/// Each arm is judged among the conditions of `chain`, those of the `AND`
+/// chains enclosing the `OR`, and its own, as `build_paths_for_OR` in
+/// `indxpath.c` adds the enclosing conditions to the index conditions of an
+/// index an arm matches. The common conditions join `chain`.
 fn disjunction_tests<DB: DatabaseLike>(
     rows: &dyn Rows<DB>,
     arms: &[Arm<'_>],
     indexable: bool,
+    chain: &[&Expr],
     found: &mut Vec<Tested>,
 ) -> Result<(), LookupError> {
     let common = |condition: &Expr| {
         arms.iter()
             .all(|arm| arm.conditions.iter().any(|other| same(other, condition)))
     };
-    for condition in arms.iter().take(1).flat_map(|arm| &arm.conditions) {
-        if common(condition) {
-            tests(rows, condition, indexable, found)?;
+    let shared: Vec<&Expr> = arms
+        .iter()
+        .take(1)
+        .flat_map(|arm| arm.conditions.iter().copied())
+        .filter(|condition| common(condition))
+        .collect();
+    if !shared.is_empty() {
+        let enclosing: Vec<&Expr> = chain.iter().chain(&shared).copied().collect();
+        for condition in &shared {
+            tests(rows, condition, indexable, &enclosing, found)?;
         }
     }
     let remaining: Vec<Vec<&Expr>> = arms
@@ -514,14 +595,20 @@ fn disjunction_tests<DB: DatabaseLike>(
     if remaining.iter().any(Vec::is_empty) {
         return Ok(());
     }
+    let chains: Vec<Vec<&Expr>> = arms
+        .iter()
+        .map(|arm| chain.iter().chain(&arm.conditions).copied().collect())
+        .collect();
     let mut served = indexable;
-    for condition in remaining.iter().flatten() {
-        served = served && servable(rows, condition)?;
+    for (conditions, chain) in remaining.iter().zip(&chains) {
+        for condition in conditions {
+            served = served && servable(rows, condition, chain)?;
+        }
     }
-    for (arm, conditions) in arms.iter().zip(&remaining) {
+    for ((arm, conditions), chain) in arms.iter().zip(&remaining).zip(&chains) {
         if arm.own {
             for condition in conditions {
-                tests(rows, condition, served, found)?;
+                tests(rows, condition, served, chain, found)?;
             }
         }
     }
@@ -545,9 +632,14 @@ fn select_findings<DB: DatabaseLike>(
             | JoinOperator::Inner(JoinConstraint::On(condition)) => Some(condition),
             _ => None,
         });
+        let filters: Vec<&Expr> = select.selection.iter().chain(conditions).collect();
+        let chain: Vec<&Expr> = filters
+            .iter()
+            .flat_map(|filter| conjuncts(filter))
+            .collect();
         let mut tested = Vec::new();
-        for filter in select.selection.iter().chain(conditions) {
-            tests(&rows, filter, true, &mut tested)?;
+        for filter in filters {
+            tests(&rows, filter, true, &chain, &mut tested)?;
         }
         found.extend(
             tested
@@ -699,7 +791,7 @@ fn policy_findings<DB: DatabaseLike>(
     let database = row.database;
     let mut tested = Vec::new();
     if !matches!(clause, PolicyClause::Using) {
-        tests(row, expression, false, &mut tested)?;
+        tests(row, expression, false, &[], &mut tested)?;
         return Ok(tested
             .into_iter()
             .map(|tested| (tested.finding, PolicyCost::Check))
@@ -718,7 +810,7 @@ fn policy_findings<DB: DatabaseLike>(
             .flat_map(|clause| disjuncts(clause.expression()))
             .map(|arm| Arm::new(arm, false));
         let arms: Vec<Arm<'_>> = own.chain(combined).collect();
-        disjunction_tests(row, &arms, true, &mut tested)?;
+        disjunction_tests(row, &arms, true, &[], &mut tested)?;
     }
     let mut merged: Vec<Tested> = Vec::new();
     for test in tested {
@@ -763,11 +855,14 @@ fn policy_findings<DB: DatabaseLike>(
 /// with, that an index without a predicate, a unique constraint or the
 /// primary key leads with, and the test stands in the top-level `AND` chain
 /// of a filter or in an `OR` there whose arms an index serves whole, every
-/// condition of every arm. A condition every arm of an `OR` holds counts as
-/// one of the enclosing `AND` chain, since PostgreSQL factors it out before
-/// planning. The permissive policies PostgreSQL combines by `OR` for one
-/// command and one calling role count as such arms. A
-/// `WITH CHECK` clause tests each new row as an expression and is never
+/// condition of every arm. A column also counts when the index lists it
+/// right after columns of the same row that the `AND` chain holding the
+/// test, or one enclosing it, tests the way an index serves, as PostgreSQL
+/// then makes both tests index conditions. A condition every arm of an `OR`
+/// holds counts as one of the enclosing `AND` chain, since PostgreSQL
+/// factors it out before planning. The permissive policies PostgreSQL
+/// combines by `OR` for one command and one calling role count as such arms.
+/// A `WITH CHECK` clause tests each new row as an expression and is never
 /// served, and neither is a `USING` clause PostgreSQL reuses as the check of
 /// new rows for want of a `WITH CHECK`, which a `WITH CHECK` in the `IN`
 /// form fixes while the filter keeps its index.
