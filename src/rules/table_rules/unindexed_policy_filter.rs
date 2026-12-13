@@ -1,17 +1,17 @@
 //! Submodule providing the `UnindexedPolicyFilter` rule.
 
 use sql_traits::{
-    structs::{ColumnBinding, ColumnDefinition, PolicyExpression},
+    structs::{ColumnDefinition, PolicyExpression},
     traits::{ColumnLike, DatabaseLike, PolicyLike, TableLike},
 };
-use sqlparser::ast::TableFactor;
 
 use crate::{
     engine::Engine,
     error::{Interruption, PolicyClause, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        index_support::indexed_behind, policy_filter_support::caller_filters,
+        index_support::{indexed_behind, relation},
+        policy_filter_support::caller_filters,
         policy_support::is_column_reference,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
@@ -179,13 +179,4 @@ impl<DB: DatabaseLike> TableRule for UnindexedPolicyFilter<DB> {
         }
         Ok(())
     }
-}
-
-/// The `FROM` item a column resolved through, which tells two readings of
-/// one table apart, or `None` when the binding names no single item, as for
-/// the policy's own row.
-fn relation(binding: &ColumnBinding<'_>) -> Option<*const TableFactor> {
-    binding
-        .entry()
-        .map(|entry| std::ptr::from_ref(entry.factor()))
 }

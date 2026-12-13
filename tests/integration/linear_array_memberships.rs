@@ -541,6 +541,85 @@ fn a_statement_test_is_judged_by_what_its_own_select_resolves() {
     );
 }
 
+const RESOURCES: &str = "
+    CREATE TABLE resources (namespace_id UUID, id UUID, organization_namespace_id UUID NOT NULL,
+        organization_id UUID NOT NULL, PRIMARY KEY (namespace_id, id));
+    CREATE INDEX ON resources (organization_namespace_id, organization_id);
+    CREATE FUNCTION organization_keys() RETURNS TABLE (namespace_id UUID, id UUID) LANGUAGE sql STABLE AS $$ SELECT NULL::uuid, NULL::uuid $$;
+    CREATE FUNCTION residual_keys() RETURNS TABLE (namespace_id UUID, id UUID) LANGUAGE sql STABLE AS $$ SELECT NULL::uuid, NULL::uuid $$;";
+
+#[test]
+fn a_column_behind_a_leading_column_its_conjunction_tests_is_served() {
+    for view in [
+        "CREATE VIEW reached AS SELECT namespace_id, id FROM resources
+         WHERE (organization_namespace_id = ANY (ARRAY(SELECT organization.namespace_id FROM organization_keys() organization))
+               AND organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization)))
+            OR (namespace_id = ANY (ARRAY(SELECT residual.namespace_id FROM residual_keys() residual))
+               AND id = ANY (ARRAY(SELECT residual.id FROM residual_keys() residual)));",
+        "CREATE VIEW reached AS SELECT id FROM resources
+         WHERE organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization))
+           AND organization_namespace_id IS NOT NULL;",
+        "CREATE VIEW reached AS SELECT r.id FROM resources r JOIN resources s
+           ON s.organization_namespace_id = r.namespace_id
+           AND s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization))
+         WHERE s.organization_namespace_id = '00000000-0000-0000-0000-000000000001';",
+        "CREATE VIEW reached AS SELECT id FROM resources
+         WHERE organization_namespace_id = '00000000-0000-0000-0000-000000000001'
+           AND (organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization))
+             OR id = ANY (ARRAY(SELECT residual.id FROM residual_keys() residual)) AND namespace_id IS NULL);",
+    ] {
+        assert_eq!(schema_findings(&format!("{RESOURCES} {view}")), [], "{view}");
+    }
+}
+
+#[test]
+fn a_column_behind_a_leading_column_its_conjunction_does_not_test_is_reported() {
+    let organization = (
+        format!(
+            "View 'reached' tests `s.organization_id = ANY(ARRAY(SELECT organization.id FROM organization_keys() organization))`, {SCAN}."
+        ),
+        format!(
+            "Write the test as `s.organization_id IN (SELECT organization.id FROM organization_keys() organization)`, {HASHED}."
+        ),
+    );
+    for view in [
+        "CREATE VIEW reached AS SELECT s.id FROM resources s
+         WHERE s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization));",
+        "CREATE VIEW reached AS SELECT s.id FROM resources r JOIN resources s ON s.id = r.id
+         WHERE r.organization_namespace_id = '00000000-0000-0000-0000-000000000001'
+           AND s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization));",
+        "CREATE VIEW reached AS SELECT s.id FROM resources s
+         WHERE s.organization_namespace_id = s.namespace_id
+           AND s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization));",
+        "CREATE VIEW reached AS SELECT s.id FROM resources s
+         WHERE (s.organization_namespace_id IS NULL OR s.namespace_id IS NULL)
+           AND s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization));",
+        "CREATE VIEW reached AS SELECT s.id FROM resources s
+         WHERE s.organization_namespace_id BETWEEN s.namespace_id AND s.id
+           AND s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization));",
+        "CREATE VIEW reached AS SELECT s.id FROM resources s
+         WHERE (s.organization_namespace_id IS NULL
+             AND (s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization))
+               OR s.id = s.namespace_id))
+           OR s.namespace_id IS NULL;",
+    ] {
+        assert_eq!(
+            schema_findings(&format!("{RESOURCES} {view}")),
+            std::slice::from_ref(&organization),
+            "{view}"
+        );
+    }
+    assert_eq!(
+        schema_findings(&format!(
+            "{RESOURCES} CREATE VIEW reached AS SELECT s.id FROM resources s
+             WHERE (s.organization_namespace_id = '00000000-0000-0000-0000-000000000001'
+                 AND s.namespace_id IS NULL)
+               OR s.organization_id = ANY (ARRAY(SELECT organization.id FROM organization_keys() organization));"
+        )),
+        [organization],
+    );
+}
+
 #[test]
 fn an_ambiguous_column_is_a_lookup_error() {
     for sql in [
