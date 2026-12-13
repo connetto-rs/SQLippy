@@ -2,13 +2,14 @@
 
 use sql_traits::{errors::LookupError, structs::ExpressionContext, traits::DatabaseLike};
 use sqlparser::ast::{Expr, Query, Statement};
+use sqlparser_expr_eval::ClockReading as Reading;
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clock_support::{Reading, reading},
+        clock_support::reading,
         datetime_support::{
             Finder, Findings, Judge, check_statement, compared_columns, equalities,
         },
