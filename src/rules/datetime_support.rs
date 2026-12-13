@@ -18,15 +18,18 @@ use sqlparser::ast::{
     DataType, Expr, FromTable, Join, JoinConstraint, Query, Select, SetExpr, Statement,
     TableFactor, TableWithJoins, UpdateTableFromKind, Visitor,
 };
+use sqlparser::dialect::SQLiteDialect;
+use sqlparser_expr_eval::{
+    ClockReading as Reading, DateTimeText as SqliteText, EvalDialect,
+    clock::is_coarse_unit as is_coarse, syntax::argument_expression,
+};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     rules::{
         clause_support::{compares_rows, flow, projected},
-        clock_support::{
-            Reading, SqliteText, is_coarse, keeps_midnight, reading, sqlite_text, sqlite_values,
-        },
+        clock_support::reading,
         cte_support::join_constraint,
         function_reach_support::{calls_builtin, calls_catalog},
         ladder_support::listed_arguments,
@@ -535,9 +538,13 @@ pub(crate) fn sqlite_date<DB: DatabaseLike>(
 ) -> Result<Option<SqliteText>, LookupError> {
     Ok(match expression {
         Expr::Nested(inner) => sqlite_date(context, inner)?,
-        Expr::Function(call) => match (sqlite_text(call), sqlite_values(call).split_first()) {
+        Expr::Function(call) => match (
+            SQLiteDialect {}.datetime_text(call),
+            SQLiteDialect {}.datetime_arguments(call).split_first(),
+        ) {
             (Some(SqliteText::DateTime), Some((value, modifiers)))
-                if keeps_midnight(modifiers)
+                if SQLiteDialect {}.keeps_midnight(modifiers)
+                    && let Some(value) = argument_expression(value)
                     && sqlite_date(context, value)? == Some(SqliteText::Date) =>
             {
                 Some(SqliteText::StartOfPeriod)
@@ -575,9 +582,9 @@ pub(crate) fn sqlite_column<DB: DatabaseLike>(
                 Some(SqliteText::DateTime)
             } else {
                 match column.default_expression() {
-                    Some(Expr::Function(call)) => sqlite_text(call),
+                    Some(Expr::Function(call)) => SQLiteDialect {}.datetime_text(call),
                     Some(Expr::Nested(inner)) => match inner.as_ref() {
-                        Expr::Function(call) => sqlite_text(call),
+                        Expr::Function(call) => SQLiteDialect {}.datetime_text(call),
                         _ => None,
                     },
                     _ => None,

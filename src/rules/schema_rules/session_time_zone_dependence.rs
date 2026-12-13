@@ -9,14 +9,13 @@ use sql_traits::{
     traits::DatabaseLike,
 };
 use sqlparser::ast::{DataType, Expr, Join, Query, SetExpr, Statement};
-use sqlparser_expr_eval::{CoercionStep, Type};
+use sqlparser_expr_eval::{CoercionStep, Type, clock::is_coarse_unit as is_coarse};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clock_support::is_coarse,
         datetime_support::{Finder, Findings, Judge, Temporal, check_statement, set_operations},
         function_reach_support::calls_catalog,
         ladder_support::listed_arguments,

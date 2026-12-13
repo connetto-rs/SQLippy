@@ -6,13 +6,13 @@ use sql_traits::{
     traits::DatabaseLike,
 };
 use sqlparser::ast::{Expr, Join, Query, Statement};
+use sqlparser_expr_eval::DateTimeText as SqliteText;
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        clock_support::SqliteText,
         datetime_support::{
             Finder, Findings, Judge, Temporal, check_statement, compared_columns, equalities,
             is_midnight, sqlite_column, sqlite_date,
