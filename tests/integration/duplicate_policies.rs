@@ -178,3 +178,24 @@ fn restrictive_copies_casting_through_a_volatile_function_are_not_reported() {
         );
     }
 }
+
+#[test]
+fn a_restrictive_clause_calling_what_postgresql_cannot_resolve_fails_the_lookup() {
+    let constrainer: GenericConstrainer<ParserDB> = DuplicatePolicy::default().into();
+    let diagnostics = constrainer.diagnostics(
+        &ParserDB::parse::<PostgreSqlDialect>(&format!(
+            // PostgreSQL refuses it as a cross-database reference.
+            "{DOCS} CREATE POLICY far ON docs AS RESTRICTIVE USING (elsewhere.public.f(id));"
+        ))
+        .expect("schema parses"),
+    );
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [Error::Lookup(
+                sql_traits::errors::LookupError::InvalidObjectName { .. }
+            )]
+        ),
+        "{diagnostics:?}"
+    );
+}

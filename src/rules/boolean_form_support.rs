@@ -27,7 +27,7 @@ use crate::{
         function_rules::readable,
         plpgsql_site_support::{CASE, condition_keyword, plpgsql_sites, selected},
         table_rules::redundant_term::{Site as TermSite, assumed, guaranteed_checks},
-        volatility_support::runs_volatile,
+        volatility_support::{runs_volatile, runs_volatile_in},
     },
     traits::{Reporter, reporter::signature},
 };
@@ -35,6 +35,10 @@ use crate::{
 /// Reads what an expression is where its site evaluates it, `None` where no
 /// path reaches it.
 type Read<'r> = dyn Fn(&Expr) -> Result<Option<ExpressionTruth>, LookupError> + 'r;
+
+/// Whether evaluating an expression may run a `VOLATILE` function where its
+/// site evaluates it.
+type Volatile<'r> = dyn Fn(&Expr) -> Result<bool, LookupError> + 'r;
 
 /// Whether `redundant_term` reports a term of a filter, which then gets no
 /// finding of its own here.
@@ -152,11 +156,11 @@ fn clauses_may_simplify<N: Walk + ?Sized>(node: &N, filters: bool, value_sites: 
 /// # Errors
 ///
 /// Returns the lookup errors reading a term.
-fn simpler_form<DB: DatabaseLike>(
-    database: &DB,
+fn simpler_form(
     expression: &Expr,
     site: Site,
     read: &Read<'_>,
+    volatile: &Volatile<'_>,
 ) -> Result<Option<SimplerForm>, LookupError> {
     if !may_simplify(expression, site) {
         return Ok(None);
@@ -167,11 +171,12 @@ fn simpler_form<DB: DatabaseLike>(
         if failure.is_err() || !reached {
             return Atom::OPAQUE;
         }
-        match read(term) {
-            Ok(Some(truth)) => Atom {
+        let volatile = |truth| volatile(term).map(|runs| (truth, runs));
+        match read(term).and_then(|truth| truth.map(volatile).transpose()) {
+            Ok(Some((truth, runs_volatile))) => Atom {
                 may_be_null: truth.outcomes.null,
                 may_raise: truth.raising != Raising::Never,
-                volatility: if runs_volatile(database, term) {
+                volatility: if runs_volatile {
                     Volatility::Volatile
                 } else {
                     Volatility::Stable
@@ -213,10 +218,10 @@ fn simpler_form<DB: DatabaseLike>(
 /// # Errors
 ///
 /// Returns the lookup errors reading a clause.
-fn clause_forms<N: Walk + ?Sized, DB: DatabaseLike>(
-    database: &DB,
+fn clause_forms<N: Walk + ?Sized>(
     node: &N,
     read: &Read<'_>,
+    volatile: &Volatile<'_>,
     judged: Option<&Judged<'_>>,
     values: bool,
 ) -> Result<Vec<(&'static str, SimplerForm)>, LookupError> {
@@ -235,7 +240,7 @@ fn clause_forms<N: Walk + ?Sized, DB: DatabaseLike>(
         if !wanted {
             return Ok(());
         }
-        let Some(form) = simpler_form(database, expression, site, read)? else {
+        let Some(form) = simpler_form(expression, site, read, volatile)? else {
             return Ok(());
         };
         if let Some(judged) = judged
@@ -257,12 +262,12 @@ fn clause_forms<N: Walk + ?Sized, DB: DatabaseLike>(
 ///
 /// Returns the lookup errors reading a clause.
 fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
-    database: &DB,
     context: &ExpressionContext<'_, '_, DB>,
     node: &N,
     values: bool,
 ) -> Result<Vec<(&'static str, SimplerForm)>, LookupError> {
     let read = |expression: &Expr| context.truth_under(expression, &[]).map(Some);
+    let volatile = |expression: &Expr| runs_volatile(context, expression);
     let judged = |expression: &Expr| {
         let site = TermSite::new(
             |expression, assumptions| context.truth_under(expression, assumptions),
@@ -270,7 +275,7 @@ fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
         );
         Ok(!site.redundant_terms(expression, Outcomes::TRUE)?.is_empty())
     };
-    clause_forms(database, node, &read, Some(&judged), values)
+    clause_forms(node, &read, &volatile, Some(&judged), values)
 }
 
 /// Reports the simpler forms of the checks of `table`, each read under the
@@ -297,7 +302,10 @@ fn report_checks<DB: DatabaseLike>(
                 .truth_under(database, expression, case, &base)
                 .map(Some)
         };
-        let Some(form) = simpler_form(database, expression, Site::Check, &read)?
+        let volatile = |expression: &Expr| {
+            runs_volatile_in(database, &ExpressionScope::Table(table), case, expression)
+        };
+        let Some(form) = simpler_form(expression, Site::Check, &read, &volatile)?
             .filter(|form| shape.wants(form))
         else {
             continue;
@@ -342,6 +350,14 @@ pub(crate) fn report_table<DB: DatabaseLike>(
             .truth_under(database, expression, IdentifierCase::AsWritten, &base)
             .map(Some)
     };
+    let volatile = |expression: &Expr| {
+        runs_volatile_in(
+            database,
+            &ExpressionScope::Table(table),
+            IdentifierCase::AsWritten,
+            expression,
+        )
+    };
     let judged = |expression: &Expr| {
         let site = TermSite::new(
             |expression, assumptions| {
@@ -359,7 +375,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
             let Some(expression) = expression else {
                 continue;
             };
-            if let Some(form) = simpler_form(database, expression, Site::Value, &read)?
+            if let Some(form) = simpler_form(expression, Site::Value, &read, &volatile)?
                 .filter(|form| shape.wants(form))
             {
                 let subject = format!("Column '{table_name}.{}'", column.column_name());
@@ -376,7 +392,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
             let Some(expression) = expression else {
                 continue;
             };
-            let Some(form) = simpler_form(database, expression, Site::Filter, &read)?
+            let Some(form) = simpler_form(expression, Site::Filter, &read, &volatile)?
                 .filter(|form| shape.wants(form))
             else {
                 continue;
@@ -403,7 +419,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
         let Some(predicate) = index.predicate() else {
             continue;
         };
-        let Some(form) = simpler_form(database, predicate, Site::Filter, &read)?
+        let Some(form) = simpler_form(predicate, Site::Filter, &read, &volatile)?
             .filter(|form| shape.wants(form))
         else {
             continue;
@@ -455,7 +471,10 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
                     .truth_under(database, expression, case, &others)
                     .map(Some)
             };
-            let Some(form) = simpler_form(database, expression, Site::Check, &read)?
+            let volatile = |expression: &Expr| {
+                Ok(domain.function_volatility(database, expression, case)? == Volatility::Volatile)
+            };
+            let Some(form) = simpler_form(expression, Site::Check, &read, &volatile)?
                 .filter(|form| shape.wants(form))
             else {
                 continue;
@@ -481,7 +500,7 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
         }
         let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
         let subject = format!("View '{}'", view.view_name());
-        for (place, form) in context_forms(database, &context, view.definition(), true)? {
+        for (place, form) in context_forms(&context, view.definition(), true)? {
             if !shape.wants(&form) {
                 continue;
             }
@@ -494,7 +513,7 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
         }
         let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
         let subject = format!("Materialized view '{}'", view.view_name());
-        for (place, form) in context_forms(database, &context, view.definition(), true)? {
+        for (place, form) in context_forms(&context, view.definition(), true)? {
             if !shape.wants(&form) {
                 continue;
             }
@@ -545,7 +564,7 @@ fn report_function<DB: DatabaseLike>(
                     database,
                     IdentifierCase::Folded,
                 )?;
-                context_forms(database, &context, statement, !plpgsql)?
+                context_forms(&context, statement, !plpgsql)?
             }
             BodyNode::Expression(expression) => {
                 if !may_simplify(expression, Site::Value)
@@ -560,11 +579,12 @@ fn report_function<DB: DatabaseLike>(
                     IdentifierCase::Folded,
                 )?;
                 let read = |expression: &Expr| context.truth_under(expression, &[]).map(Some);
+                let volatile = |expression: &Expr| runs_volatile(&context, expression);
                 let mut forms = Vec::new();
-                if let Some(form) = simpler_form(database, expression, Site::Value, &read)? {
+                if let Some(form) = simpler_form(expression, Site::Value, &read, &volatile)? {
                     forms.push(("its returned value", form));
                 }
-                forms.extend(context_forms(database, &context, expression, true)?);
+                forms.extend(context_forms(&context, expression, true)?);
                 forms
             }
         };
@@ -599,6 +619,8 @@ fn plpgsql_forms<DB: DatabaseLike>(
 ) -> Result<(), Interruption> {
     plpgsql_sites(database, function, |site| {
         let read = |expression: &Expr| readable(site.truth_under(expression, CASE));
+        let context = site.context(CASE)?;
+        let volatile = |expression: &Expr| runs_volatile(&context, expression);
         let values = match site.sql() {
             EmbeddedSql::Expression(query) => {
                 let Some(expression) = selected(query) else {
@@ -615,13 +637,13 @@ fn plpgsql_forms<DB: DatabaseLike>(
                     }
                     (None, _) => ("a value".to_owned(), Site::Value),
                 };
-                if let Some(form) = simpler_form(database, expression, kind, &read)? {
+                if let Some(form) = simpler_form(expression, kind, &read, &volatile)? {
                     found.push((place, form));
                 }
-                clause_forms(database, expression, &read, None, true)?
+                clause_forms(expression, &read, &volatile, None, true)?
             }
             EmbeddedSql::Statement(statement) => {
-                clause_forms(database, statement, &read, None, true)?
+                clause_forms(statement, &read, &volatile, None, true)?
             }
         };
         found.extend(
@@ -655,7 +677,7 @@ pub(crate) fn report_statement<DB: DatabaseLike>(
         database,
         IdentifierCase::Folded,
     )?;
-    for (place, form) in context_forms(database, &context, statement, true)? {
+    for (place, form) in context_forms(&context, statement, true)? {
         if !shape.wants(&form) {
             continue;
         }

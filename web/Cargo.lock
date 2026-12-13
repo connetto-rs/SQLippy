@@ -3043,7 +3043,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#7d71e2c988c30dbe32f683bc4ff309a0c298783e"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#f6bfbbed1d5bfa85a899df991fd2212fa7550bac"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3116,7 +3116,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#9ff2a0bcb9b5e579faf541f4463aa70b0e8a8730"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#5f5b8aec77316f6988245d10abf6167c3156b4b4"
 dependencies = [
  "recursive",
  "seahash",
@@ -3129,7 +3129,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#fb1f2dd7a5c76f5a342a7ae32ac089554bc90217"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#406c35ea269c53afae73efbd4d44614a83b51341"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3151,7 +3151,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#eeeb233ad41261e5034cd1952c9aa3cf7f986af0"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#9913b87e00906be8f52e3e0b334dd4dd2d0d902d"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",

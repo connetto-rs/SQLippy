@@ -665,3 +665,21 @@ fn the_default_constrainer_runs_shape_rules_at_their_group_levels() {
         ]
     );
 }
+
+#[test]
+fn a_where_calling_what_postgresql_cannot_resolve_fails_the_lookup() {
+    let diagnostics = query_rule(UnfilteredWrite::default()).statement_diagnostics(
+        &parse(NOTES),
+        // PostgreSQL refuses it as a cross-database reference.
+        &statement("DELETE FROM notes WHERE elsewhere.public.f(1)"),
+    );
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [Error::Lookup(
+                sql_traits::errors::LookupError::InvalidObjectName { .. }
+            )]
+        ),
+        "{diagnostics:?}"
+    );
+}

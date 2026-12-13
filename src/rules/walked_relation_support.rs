@@ -248,9 +248,9 @@ pub(crate) struct Reader<'q, DB: DatabaseLike> {
     /// How each outermost query read so far reads its `WITH` items, by the
     /// query's address.
     uses: RefCell<HashMap<*const Query, HashMap<*const Query, ItemUse>>>,
-    /// The types of each outermost query whose `UNION ALL` arms were
-    /// compared so far, by the query's address.
-    types: RefCell<HashMap<*const Query, ExpressionContext<'q, 'q, DB>>>,
+    /// The context reading each outermost query read so far, by the query's
+    /// address.
+    contexts: RefCell<HashMap<*const Query, ExpressionContext<'q, 'q, DB>>>,
 }
 
 /// A relation of a `FROM` list: the name a query reads it by, `None` for an
@@ -263,7 +263,7 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
         Self {
             database,
             uses: RefCell::new(HashMap::new()),
-            types: RefCell::new(HashMap::new()),
+            contexts: RefCell::new(HashMap::new()),
         }
     }
 
@@ -294,7 +294,7 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
                             ..place
                         };
                         let rows = self.query(&item.query, read)?;
-                        let fence = self.item_fence(item, place.root);
+                        let fence = self.item_fence(item, place.root)?;
                         rows.map(|rows| Rows {
                             fence: fence.or(rows.fence),
                             ..rows.renamed(&item.alias.columns)
@@ -380,7 +380,11 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
     /// Why PostgreSQL does not fold `item`, a `WITH` item of `root`, into
     /// the query reading it, which it does for a non-recursive item without
     /// a volatile call written `NOT MATERIALIZED` or read once.
-    fn item_fence(&self, item: &Cte, root: &'q Query) -> Option<Fence> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors reading an expression of `item`.
+    fn item_fence(&self, item: &Cte, root: &'q Query) -> Result<Option<Fence>, LookupError> {
         let used = self
             .uses
             .borrow_mut()
@@ -389,15 +393,40 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
             .get(&ptr::from_ref(item.query.as_ref()))
             .copied()
             .unwrap_or_default();
-        if used.recursive {
+        Ok(if used.recursive {
             Some(Fence::Recursive)
         } else if item.materialized == Some(CteAsMaterialized::Materialized) {
             Some(Fence::Materialized)
         } else if item.materialized.is_none() && used.reads > 1 {
             Some(Fence::ReadAgain)
         } else {
-            runs_volatile(self.database, item.query.as_ref()).then_some(Fence::Volatile)
-        }
+            self.with_context(root, |context| runs_volatile(context, item.query.as_ref()))?
+                .then_some(Fence::Volatile)
+        })
+    }
+
+    /// What `read` answers with the context reading `root`, an outermost
+    /// query, made once per query.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors resolving the relations of `root`, and those
+    /// `read` returns.
+    fn with_context<T>(
+        &self,
+        root: &'q Query,
+        read: impl FnOnce(&ExpressionContext<'q, 'q, DB>) -> Result<T, LookupError>,
+    ) -> Result<T, LookupError> {
+        let mut contexts = self.contexts.borrow_mut();
+        let context = match contexts.entry(ptr::from_ref(root)) {
+            Entry::Occupied(cached) => cached.into_mut(),
+            Entry::Vacant(missing) => missing.insert(ExpressionContext::new(
+                root,
+                self.database,
+                IdentifierCase::Folded,
+            )?),
+        };
+        read(context)
     }
 
     /// The rows `query` yields read at `place`. Its `ORDER BY`, `LIMIT`,
@@ -558,27 +587,20 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
         let mut arms = Vec::new();
         union_all_arms(left, &mut arms);
         union_all_arms(right, &mut arms);
-        let mut types = self.types.borrow_mut();
-        let context = match types.entry(ptr::from_ref(root)) {
-            Entry::Occupied(cached) => cached.into_mut(),
-            Entry::Vacant(missing) => missing.insert(ExpressionContext::new(
-                root,
-                self.database,
-                IdentifierCase::Folded,
-            )?),
-        };
-        let width = arms.iter().map(Vec::len).max().unwrap_or_default();
-        Ok((0..width).any(|column| {
-            let mut known =
-                arms.iter()
-                    .filter_map(|arm| match context.type_of(arm.get(column)?).ok()? {
-                        OperandType::Known { type_name, .. } => Some(type_name),
-                        _ => None,
-                    });
-            known
-                .next()
-                .is_some_and(|first| known.any(|other| other != first))
-        }))
+        self.with_context(root, |context| {
+            let width = arms.iter().map(Vec::len).max().unwrap_or_default();
+            Ok((0..width).any(|column| {
+                let mut known =
+                    arms.iter()
+                        .filter_map(|arm| match context.type_of(arm.get(column)?).ok()? {
+                            OperandType::Known { type_name, .. } => Some(type_name),
+                            _ => None,
+                        });
+                known
+                    .next()
+                    .is_some_and(|first| known.any(|other| other != first))
+            }))
+        })
     }
 
     /// The rows `select` yields, `None` when a wildcard spans a relation
@@ -684,7 +706,7 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
             Some(Distinct::On(distinct)) => keys.extend(unique_on(&sources, &held, distinct)),
             Some(Distinct::All) | None => {}
         }
-        let fence = self.select_fence(select, &calls);
+        let fence = self.select_fence(select, &calls, place.root)?;
         Ok(Some(Rows {
             outputs,
             keys,
@@ -694,31 +716,45 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
         }))
     }
 
-    /// Why PostgreSQL evaluates `select`, whose select list makes `calls`,
-    /// whole instead of pulling it up. A volatile call outside its select
-    /// list does not keep it from being pulled up.
-    fn select_fence(&self, select: &Select, calls: &Calls) -> Option<Fence> {
+    /// Why PostgreSQL evaluates `select`, a query of `root` whose select list
+    /// makes `calls`, whole instead of pulling it up. A volatile call outside
+    /// its select list does not keep it from being pulled up.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors reading a select-list value.
+    fn select_fence(
+        &self,
+        select: &Select,
+        calls: &Calls,
+        root: &'q Query,
+    ) -> Result<Option<Fence>, LookupError> {
         let grouped = !matches!(
             &select.group_by,
             GroupByExpr::Expressions(grouped, modifiers) if grouped.is_empty() && modifiers.is_empty()
         );
-        if matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_))) {
-            Some(Fence::Distinct)
-        } else if grouped || select.having.is_some() {
-            Some(Fence::Grouped)
-        } else if calls.window {
-            Some(Fence::Windowed)
-        } else if calls.set_returning {
-            Some(Fence::SetReturning)
-        } else if select
-            .projection
-            .iter()
-            .any(|item| runs_volatile(self.database, item))
-        {
-            Some(Fence::Volatile)
-        } else {
-            None
-        }
+        Ok(
+            if matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_))) {
+                Some(Fence::Distinct)
+            } else if grouped || select.having.is_some() {
+                Some(Fence::Grouped)
+            } else if calls.window {
+                Some(Fence::Windowed)
+            } else if calls.set_returning {
+                Some(Fence::SetReturning)
+            } else if self.with_context(root, |context| {
+                for item in &select.projection {
+                    if runs_volatile(context, item)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })? {
+                Some(Fence::Volatile)
+            } else {
+                None
+            },
+        )
     }
 
     /// The kinds of the calls in `projection`, outside any subquery. A call
