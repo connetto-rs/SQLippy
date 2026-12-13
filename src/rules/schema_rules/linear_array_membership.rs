@@ -45,24 +45,6 @@ const REUSED_CHECK: &str = "which PostgreSQL also evaluates for each new row in 
 
 const HASHED: &str = "which PostgreSQL looks up in a hash table";
 
-/// Normalized names of the built-in types whose equality PostgreSQL cannot
-/// hash, read from `pg_operator.oprcanhash` on PostgreSQL 18.7. An `IN` over
-/// them scans as the array does.
-const UNHASHABLE: [&str; 12] = [
-    "bit",
-    "bit varying",
-    "box",
-    "circle",
-    "line",
-    "lseg",
-    "money",
-    "path",
-    "point",
-    "polygon",
-    "tsquery",
-    "tsvector",
-];
-
 /// A stored column and the table declaring it.
 type Stored<'r, DB> = (
     &'r <DB as DatabaseLike>::Table,
@@ -400,8 +382,7 @@ impl<DB: DatabaseLike> Tests<'_, DB> {
             .rows
             .column(unnest(member))?
             .is_some_and(|(_, column)| {
-                let name = column.data_type(database).normalized_name(database);
-                UNHASHABLE.contains(&name.to_ascii_lowercase().as_str())
+                column.data_type(database).hashes_equality(database) == Some(false)
             }))
     }
 }
