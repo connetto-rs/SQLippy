@@ -135,11 +135,12 @@ use crate::{
 /// when no client role may delete from its table or the link's `ON DELETE`
 /// is `CASCADE` or `RESTRICT`, so that no other row can take its place. A
 /// helper called in the body is read as its own arms, with the call's
-/// arguments in place of its parameters when each is a key column the check
-/// passes, a literal other than `NULL`, or reads no column, parameter or
-/// subquery, calls no volatile function and yields inside a definer what it
-/// yields outside one, as an invoker selecting `current_setting('role')`
-/// does. A row an arm reads
+/// arguments, and the default of each parameter it leaves out, in place of
+/// its parameters when each is a key column the check passes, a literal,
+/// `NULL` only for a helper not declared `STRICT`, or reads no column,
+/// parameter or subquery, calls no volatile function and yields inside a
+/// definer what it yields outside one, as an invoker selecting
+/// `current_setting('role')` does. A row an arm reads
 /// also meets, along the same chains, what the rows its filters draw its
 /// columns from meet, as `column IN (SELECT ...)` draws them from each arm
 /// of the subquery or of the helper it calls, in each arm of a disjunction

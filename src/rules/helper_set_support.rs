@@ -12,9 +12,10 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
-    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity, Ident,
-    ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, TableFunctionArgs, Value, Visitor, WildcardAdditionalOptions,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionCalledOnNull,
+    FunctionSecurity, Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
+    SetQuantifier, Statement, TableAlias, TableFactor, TableFunctionArgs, Value, Visitor,
+    WildcardAdditionalOptions,
 };
 
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
             aliased_columns, column_of, filters_nothing, limits_nothing, parameter_ordinal,
             projected_row, reads_column_or_parameter, select_members,
         },
-        ladder_support::{Ladders, called, listed_arguments, positional_arguments},
+        ladder_support::{Ladders, called, defaulted_arguments, listed_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_query_body, sql_set_body},
         volatility_support::runs_volatile_in,
@@ -211,7 +212,8 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     /// the call, when it is a set-returning `LANGUAGE sql` function that sets
     /// no parameter besides the search path, whose body names reach on that
     /// path what they reach on the schema's own, and the call passes an
-    /// argument [`Self::is_invariant`] admits for each input parameter, which
+    /// argument [`Self::binds`] admits for each input parameter, or leaves
+    /// it to a default [`Self::binds`] admits, which
     /// the query reads in place of every reference to the parameter.
     pub(crate) fn helper_body(
         &self,
@@ -223,11 +225,11 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
         let Some(function) = called(self.database, call)? else {
             return Ok(None);
         };
-        let Some(arguments) = positional_arguments(call, function) else {
+        let Some(arguments) = defaulted_arguments(call, function) else {
             return Ok(None);
         };
         for argument in &arguments {
-            if !self.is_invariant(argument)? {
+            if !self.binds(function, argument)? {
                 return Ok(None);
             }
         }
@@ -358,6 +360,24 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
                 call_name: None,
             },
         ))?)
+    }
+
+    /// Whether the body of `function` may read `argument` in place of its
+    /// parameter, as [`Self::is_invariant`] admits, or as `NULL` when the
+    /// argument is `NULL` and `function` is called on `NULL` input.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error resolving a call raised.
+    pub(crate) fn binds(
+        &self,
+        function: &DB::Function,
+        argument: &Expr,
+    ) -> Result<bool, LookupError> {
+        if matches!(literal(argument), Some(Value::Null)) {
+            return Ok(function.null_input_behavior() == FunctionCalledOnNull::CalledOnNullInput);
+        }
+        self.is_invariant(argument)
     }
 
     /// Whether the argument `argument` yields one value wherever the

@@ -4263,3 +4263,83 @@ fn a_row_a_definer_helper_reads_for_a_policy_counts_only_where_its_owner_reads_e
     assert!(!reports_bound_helper(&granted("BYPASSRLS"), body, exists));
     assert!(reports_bound_helper(&granted(""), body, exists));
 }
+
+/// Whether the key of `fields` into `templates` is reported when one
+/// helper taking `parameters`, marked `strictness` and selecting the
+/// templates `body` yields, both confines the key in the check `check` and
+/// makes the templates `readable_templates()` yields readable.
+fn reports_defaulted_helper(parameters: &str, strictness: &str, body: &str, check: &str) -> bool {
+    let reported = objects(&format!(
+        "{TEMPLATES}
+         CREATE FUNCTION readable_templates({parameters}) RETURNS TABLE (id INT)
+         LANGUAGE sql STABLE {strictness} SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+         AS $$ {body} $$;
+         CREATE POLICY templates_read ON templates FOR SELECT TO app
+           USING (id IN (SELECT * FROM readable_templates()));
+         CREATE POLICY fields_insert ON fields FOR INSERT TO app WITH CHECK ({check});"
+    ));
+    assert!(
+        reported
+            .iter()
+            .all(|object| object == "fields.fields_template"),
+        "{reported:?}"
+    );
+    !reported.is_empty()
+}
+
+#[test]
+fn a_call_leaving_a_parameter_to_its_default_is_read_with_the_default_bound() {
+    let nullable = "target INT DEFAULT NULL";
+    let any_or_one = "SELECT template.id FROM public.templates template
+        WHERE template.visible AND (target IS NULL OR template.id = target)";
+    let exists = "EXISTS (SELECT FROM readable_templates(template_id))";
+    let cases = [
+        (nullable, "", any_or_one, exists, false),
+        (
+            nullable,
+            "",
+            any_or_one,
+            "template_id IN (SELECT * FROM readable_templates(template_id))",
+            false,
+        ),
+        (
+            "target INT DEFAULT NULL, shown BOOLEAN DEFAULT true",
+            "",
+            "SELECT template.id FROM public.templates template
+             WHERE template.visible = shown AND (target IS NULL OR template.id = target)",
+            exists,
+            false,
+        ),
+        // A key equal to the sentinel finds every visible template.
+        (
+            "target INT DEFAULT 0",
+            "",
+            "SELECT template.id FROM public.templates template
+             WHERE template.visible AND (target = 0 OR template.id = target)",
+            exists,
+            true,
+        ),
+        (nullable, "STRICT", any_or_one, exists, true),
+        (
+            nullable,
+            "",
+            "SELECT template.id FROM public.templates template
+             WHERE template.visible AND template.id = target",
+            exists,
+            true,
+        ),
+    ];
+    let outcomes: Vec<(&str, &str, &str, &str, bool)> = cases
+        .iter()
+        .map(|(parameters, strictness, body, check, _)| {
+            (
+                *parameters,
+                *strictness,
+                *body,
+                *check,
+                reports_defaulted_helper(parameters, strictness, body, check),
+            )
+        })
+        .collect();
+    assert_eq!(outcomes, cases);
+}
