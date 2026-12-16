@@ -15,7 +15,10 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::clock_support::{bound_clock, is_clock, upper_bound},
+    rules::{
+        clause_support::flow,
+        clock_support::{bound_clock, is_clock, upper_bound},
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -24,21 +27,26 @@ use crate::{
 struct ChangingChild<'c, 'q, 'db, DB: DatabaseLike> {
     context: &'c ExpressionContext<'q, 'db, DB>,
     depth: usize,
+    changing: bool,
+}
+
+impl<DB: DatabaseLike> ChangingChild<'_, '_, '_, DB> {
+    /// Records whether `expression`, when directly under the walked node, may
+    /// change between evaluations with equal inputs.
+    fn enter(&mut self, expression: &Expr) -> Result<(), LookupError> {
+        if self.depth == 1 {
+            self.changing |= self.context.function_volatility(expression)? != Volatility::Immutable;
+        }
+        self.depth += 1;
+        Ok(())
+    }
 }
 
 impl<DB: DatabaseLike> Visitor for ChangingChild<'_, '_, '_, DB> {
-    type Break = Option<LookupError>;
+    type Break = LookupError;
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
-        if self.depth == 1 {
-            match self.context.function_volatility(expression) {
-                Ok(Volatility::Immutable) => {}
-                Ok(_) => return ControlFlow::Break(None),
-                Err(error) => return ControlFlow::Break(Some(error)),
-            }
-        }
-        self.depth += 1;
-        ControlFlow::Continue(())
+        flow(self.enter(expression))
     }
 
     fn post_visit_expr(&mut self, _expression: &Expr) -> ControlFlow<Self::Break> {
@@ -66,17 +74,15 @@ impl<DB: DatabaseLike> Changing<'_, '_, '_, '_, DB> {
             if self.context.function_volatility(expression)? == Volatility::Immutable {
                 return Ok(false);
             }
-            return match walk(
-                expression,
-                &mut ChangingChild {
-                    context: self.context,
-                    depth: 0,
-                },
-            ) {
-                ControlFlow::Continue(()) => Ok(true),
-                ControlFlow::Break(None) => Ok(false),
-                ControlFlow::Break(Some(error)) => Err(error),
+            let mut child = ChangingChild {
+                context: self.context,
+                depth: 0,
+                changing: false,
             };
+            walk(expression, &mut child)
+                .break_value()
+                .map_or(Ok(()), Err)?;
+            return Ok(!child.changing);
         };
         if is_clock(expression, Engine::of(self.database)) {
             return Ok(true);

@@ -215,7 +215,7 @@ fn function_filters<DB: DatabaseLike>(
     database: &DB,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
-    for function in database.functions() {
+    'functions: for function in database.functions() {
         let Some(block) = plpgsql_block(function) else {
             continue;
         };
@@ -229,9 +229,8 @@ fn function_filters<DB: DatabaseLike>(
         let Some((condition, read)) = early_return(&block.statements) else {
             continue;
         };
-        let triggers: Vec<&DB::Trigger> = function.triggers(database).collect();
-        let movable = |trigger: &&DB::Trigger| {
-            row_trigger(*trigger, TriggerPeriod::After)
+        let movable = |trigger: &DB::Trigger| {
+            row_trigger(trigger, TriggerPeriod::After)
                 && trigger.events().iter().all(|event| match event {
                     TriggerEvent::Insert => !read.old,
                     TriggerEvent::Delete => !read.new,
@@ -239,43 +238,36 @@ fn function_filters<DB: DatabaseLike>(
                     event => matches!(event, TriggerEvent::Update(_)),
                 })
         };
-        if triggers.is_empty() || !triggers.iter().all(movable) {
-            continue;
+        let mut targets = Vec::new();
+        for trigger in function.triggers(database) {
+            match trigger.relation(database)? {
+                Relation::Table(table) | Relation::ForeignTable(table) if movable(trigger) => {
+                    targets.push((trigger, table));
+                }
+                _ => continue 'functions,
+            }
         }
         // A condition that is not `IMMUTABLE` may answer differently when
         // `WHEN` runs it at the row change, and one whose names do not bind
         // may not be written there.
-        let mut immutable = true;
-        for trigger in &triggers {
-            let (Relation::Table(table) | Relation::ForeignTable(table)) =
-                trigger.relation(database)?
-            else {
-                continue;
-            };
-            if !matches!(
-                volatility_in(
-                    database,
-                    &ExpressionScope::Trigger(table),
-                    IdentifierCase::Folded,
-                    condition,
-                ),
-                Ok(Volatility::Immutable)
-            ) {
-                immutable = false;
-                break;
-            }
-        }
-        if !immutable {
+        if targets.is_empty()
+            || !targets.iter().all(|&(_, table)| {
+                matches!(
+                    volatility_in(
+                        database,
+                        &ExpressionScope::Trigger(table),
+                        IdentifierCase::Folded,
+                        condition,
+                    ),
+                    Ok(Volatility::Immutable)
+                )
+            })
+        {
             continue;
         }
         let when = negated(condition);
         let called = signature(function, database);
-        for trigger in triggers {
-            let (Relation::Table(table) | Relation::ForeignTable(table)) =
-                trigger.relation(database)?
-            else {
-                continue;
-            };
+        for (trigger, table) in targets {
             reporter.table(
                 table,
                 format!(

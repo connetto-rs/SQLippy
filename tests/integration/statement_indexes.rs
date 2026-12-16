@@ -99,6 +99,7 @@ fn a_where_no_index_can_serve_is_reported() {
         UnindexedFilter::default(),
         &[
             ("SELECT id FROM users WHERE score = 1", &["score = 1"]),
+            ("INSERT INTO users DEFAULT VALUES", &[]),
             (
                 "SELECT id FROM users WHERE team_id = 7 OR score = 1",
                 &["team_id = 7 OR score = 1"],
