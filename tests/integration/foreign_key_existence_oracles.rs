@@ -4106,6 +4106,18 @@ fn a_key_passed_to_a_helper_is_read_through_its_body_bound_to_the_key() {
         ),
         (named, "true", true),
         (named, "EXISTS (SELECT FROM readable_template(id))", true),
+        (named, "EXISTS (SELECT FROM abs(template_id))", true),
+        (
+            named,
+            "EXISTS (SELECT FROM readable_template(template_id) WITH ORDINALITY)",
+            true,
+        ),
+        (
+            "SELECT field.template_id FROM public.fields field
+             WHERE field.template_id = target OR field.id = target",
+            exists,
+            true,
+        ),
         (
             named,
             "EXISTS (SELECT count(*) FROM readable_template(template_id))",
@@ -4197,6 +4209,20 @@ fn a_row_a_policy_reads_through_a_helper_counts_where_the_helper_reads_every_row
                 "WHERE template.visible AND template.id > 0",
             ),
             true,
+        ),
+        (
+            VISIBLE.replace(
+                "WHERE template.visible",
+                "WHERE template.visible AND current_user = 'app'",
+            ),
+            true,
+        ),
+        (
+            format!(
+                "{VISIBLE} CREATE POLICY templates_listed ON templates FOR SELECT TO app
+                   USING (id IN (SELECT 1 UNION SELECT 2));"
+            ),
+            false,
         ),
     ];
     let outcomes: Vec<(&str, bool)> = cases
