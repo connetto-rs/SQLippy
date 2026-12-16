@@ -58,6 +58,17 @@ struct Step {
     read: usize,
 }
 
+/// A relation the walk is expanding.
+struct Entry<'a, 'db, DB: DatabaseLike> {
+    table: &'db DB::Table,
+    /// The role whose policies the walk applies to the relation.
+    holder: &'a Holder,
+    /// The length of the path when the walk entered the relation.
+    depth: usize,
+    /// Whether a called function's query reads the relation.
+    call: bool,
+}
+
 /// A recursion path, its querying roles and the relation that closes it.
 struct Finding<'db, DB: DatabaseLike> {
     steps: Vec<Step>,
@@ -173,11 +184,15 @@ impl<'db, DB: DatabaseLike> Analysis<'db, DB> {
     }
 
     /// Expands `steps`, taken as `current` for a query `caller` runs.
-    fn expand(
-        &self,
-        caller: &Holder,
-        current: &Holder,
-        active: &mut Vec<&'db DB::Table>,
+    ///
+    /// A called function's read starts a query of its own, where only the
+    /// relations entered since that call close a cycle. A call closes one when
+    /// it reads a table an earlier call on the path read as the same role.
+    fn expand<'a>(
+        &'a self,
+        caller: &'a Holder,
+        current: &'a Holder,
+        active: &mut Vec<Entry<'a, 'db, DB>>,
         path: &mut Vec<Step>,
         steps: Vec<Step>,
         found: &mut Vec<(Vec<Step>, &'db DB::Table)>,
@@ -200,10 +215,25 @@ impl<'db, DB: DatabaseLike> Analysis<'db, DB> {
                 continue;
             }
             path.push(step);
-            if let Some(start) = active.iter().position(|relation| *relation == read.table) {
-                found.push((path[start..].to_vec(), read.table));
+            let closing = if read.call {
+                active
+                    .iter()
+                    .find(|entry| entry.call && entry.table == read.table && entry.holder == holder)
             } else {
-                active.push(read.table);
+                let query = active.iter().rposition(|entry| entry.call).unwrap_or(0);
+                active[query..]
+                    .iter()
+                    .find(|entry| entry.table == read.table)
+            };
+            if let Some(entry) = closing {
+                found.push((path[entry.depth..].to_vec(), read.table));
+            } else {
+                active.push(Entry {
+                    table: read.table,
+                    holder,
+                    depth: path.len(),
+                    call: read.call,
+                });
                 self.expand(caller, holder, active, path, next, found);
                 active.pop();
             }
@@ -221,7 +251,12 @@ impl<'db, DB: DatabaseLike> Analysis<'db, DB> {
                     self.expand(
                         holder,
                         holder,
-                        &mut vec![table],
+                        &mut vec![Entry {
+                            table,
+                            holder,
+                            depth: 0,
+                            call: false,
+                        }],
                         &mut Vec::new(),
                         steps,
                         &mut found,
@@ -560,11 +595,12 @@ impl<DB: DatabaseLike> SchemaRule for LatentPolicyReadCycle<DB> {
 ///
 /// The rewriter cannot see into a function body, so PostgreSQL does not raise
 /// `infinite recursion detected in policy` for these. The function reads its
-/// table when it runs, that table's policies lead back to the calling policy,
-/// and the statement fails with `stack depth limit exceeded`. An invoker
-/// function reads as the role expanding the policy, a `SECURITY DEFINER` as its
-/// owner, and nothing when the owner bypasses row-level security, owns the
-/// table without `FORCE`, or is not named in the schema.
+/// table when it runs, in a query of its own that applies that table's
+/// `SELECT` policies. When those reach the same call again, the statement
+/// fails with `stack depth limit exceeded`. An invoker function reads as the
+/// role expanding the policy, a `SECURITY DEFINER` as its owner, and nothing
+/// when the owner bypasses row-level security, owns the table without
+/// `FORCE`, or is not named in the schema.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
