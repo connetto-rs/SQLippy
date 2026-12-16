@@ -156,7 +156,9 @@ fn fixed_columns_are_removed_one_at_a_time() {
 fn a_foreign_key_into_the_wider_primary_key_keeps_it_unique() {
     let sql = format!(
         "{} CREATE TABLE template_uses (namespace_id INT NOT NULL, id INT NOT NULL, kind INT NOT NULL,
-             FOREIGN KEY (namespace_id, id, kind) REFERENCES templates (namespace_id, id, kind));",
+             FOREIGN KEY (namespace_id, id, kind) REFERENCES templates (namespace_id, id, kind));
+         CREATE UNIQUE INDEX templates_tag ON templates (tag);
+         CREATE TABLE template_tags (tag INT REFERENCES templates (tag));",
         templates(
             "FOREIGN KEY (namespace_id, id, kind) REFERENCES resources (namespace_id, id, kind)"
         )
@@ -165,11 +167,35 @@ fn a_foreign_key_into_the_wider_primary_key_keeps_it_unique() {
     assert_eq!(resolutions.len(), 1);
     assert!(
         resolutions[0].1.contains(
-            "keep UNIQUE (namespace_id, id, kind) for the foreign keys of 'template_uses'"
+            "keep UNIQUE (namespace_id, id, kind) for the foreign keys of 'template_uses' that"
         ),
         "{}",
         resolutions[0].1
     );
+}
+
+#[test]
+fn a_foreign_key_matching_under_a_looser_collation_fixes_nothing() {
+    // SQLite matches the reference under the parent's NOCASE collation, so
+    // 'A' and 'a' both reference the resource the binary primary key keeps apart.
+    let constrainer: GenericConstrainer<ParserDB> = SuperkeyPrimaryKey::default().into();
+    let schema = |collation: &str| {
+        ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(&format!(
+            "CREATE TABLE resources (namespace_id INTEGER NOT NULL, id INTEGER NOT NULL,
+                 kind TEXT {collation} NOT NULL, PRIMARY KEY (namespace_id, id),
+                 UNIQUE (namespace_id, id, kind));
+             CREATE TABLE templates (namespace_id INTEGER NOT NULL, id INTEGER NOT NULL,
+                 kind TEXT NOT NULL, PRIMARY KEY (namespace_id, id, kind),
+                 FOREIGN KEY (namespace_id, id, kind) REFERENCES resources (namespace_id, id, kind));"
+        ))
+        .expect("schema parses")
+    };
+    assert!(
+        constrainer
+            .validate_schema(&schema("COLLATE NOCASE"))
+            .is_ok()
+    );
+    assert!(constrainer.validate_schema(&schema("")).is_err());
 }
 
 #[test]
