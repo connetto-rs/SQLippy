@@ -656,6 +656,9 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     /// The key columns whose values only rows of their writer's principal
     /// hold, which a check pinning one to a principal accessor confines.
     principal_columns: u64,
+    /// The key columns that are the columns they map onto, when the key
+    /// references the written table itself, `None` for any other key.
+    written_row: Option<u64>,
     /// The helper arms each clause reads, by the clause's address.
     helpers: RefCell<HashMap<*const Expr, Option<Rc<HelperArms<'a, DB>>>>>,
     /// Which sets lie within which.
@@ -791,6 +794,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             null_skips,
             null_forcing,
             principal_columns: 0,
+            written_row: None,
             helpers: RefCell::new(HashMap::new()),
             sets: HelperSets::new(database),
             consumptions: Vec::new(),
@@ -834,6 +838,49 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             principal_columns,
             ..self
         }
+    }
+
+    /// This confinement of a key into the written table itself, also
+    /// settling a key whose check holds each key column, or those the key
+    /// maps onto a unique key that is not deferrable, equal to the column it
+    /// maps onto in the written row. The key then matches the written row or
+    /// no row.
+    pub(crate) fn matching_written_row(self) -> Self {
+        let identical = self
+            .key_columns
+            .iter()
+            .zip(&self.referenced_columns)
+            .enumerate()
+            .filter(|(_, (key, referenced))| key == referenced)
+            .fold(0, |mask, (position, _)| mask | 1 << position);
+        Self {
+            written_row: Some(identical),
+            ..self
+        }
+    }
+
+    /// The key columns `conjunct` equates with the column they map onto in
+    /// the written row, when the key references the written table.
+    fn columns_held_to_written_row(&self, conjunct: &Expr) -> u64 {
+        if self.written_row.is_none() {
+            return 0;
+        }
+        let mut held = 0;
+        for (left, right) in equated(conjunct) {
+            for (position, (key, referenced)) in self
+                .key_columns
+                .iter()
+                .zip(&self.referenced_columns)
+                .enumerate()
+            {
+                if (names_column(left, key) && names_column(right, referenced))
+                    || (names_column(left, referenced) && names_column(right, key))
+                {
+                    held |= 1 << position;
+                }
+            }
+        }
+        held
     }
 
     /// Whether `gate` pins a principal column of the key to a declared
@@ -1286,12 +1333,17 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(confined);
         }
         let mut confined = 0;
+        let mut held = self.written_row.unwrap_or_default();
         for conjunct in conjuncts(clause) {
+            held |= self.columns_held_to_written_row(conjunct);
             confined |= if disjuncts(conjunct).len() > 1 {
                 self.columns_confined_by_clause(policy, conjunct)?
             } else {
                 self.columns_confined_by_conjunct(policy, conjunct)?
             };
+        }
+        if self.written_row.is_some() && (held == self.whole_key() || self.covers_row_key(held)) {
+            return Ok(self.whole_key());
         }
         Ok(confined)
     }

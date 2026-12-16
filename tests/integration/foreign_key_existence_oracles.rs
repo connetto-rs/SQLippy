@@ -3833,3 +3833,114 @@ fn a_read_through_a_projection_of_the_check_call_admits_the_key() {
         ]
     );
 }
+
+/// Whether the key of `templates` into itself is reported when the writer
+/// inserts and updates rows meeting `check` and reads only its own rows.
+fn reports_first_version(table: &str, check: &str) -> bool {
+    reported(&format!(
+        "CREATE TABLE templates (
+           namespace_id INT NOT NULL,
+           id INT NOT NULL,
+           organization_id INT NOT NULL,
+           owner TEXT NOT NULL,
+           first_version_namespace_id INT NOT NULL,
+           first_version_id INT NOT NULL,
+           {table}
+         );
+         ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT, UPDATE ON templates TO app;
+         CREATE POLICY templates_select ON templates FOR SELECT TO app USING (owner = current_user);
+         CREATE POLICY templates_insert ON templates FOR INSERT TO app WITH CHECK ({check});
+         CREATE POLICY templates_update ON templates FOR UPDATE TO app
+           USING (owner = current_user) WITH CHECK ({check});"
+    ))
+    .into_iter()
+    .any(|(object, _)| object == "templates.templates_first_version")
+}
+
+#[test]
+fn a_key_held_to_the_written_rows_own_key_matches_that_row() {
+    let composite = "PRIMARY KEY (namespace_id, id),
+        UNIQUE (organization_id, namespace_id, id),
+        CONSTRAINT templates_first_version
+          FOREIGN KEY (organization_id, first_version_namespace_id, first_version_id)
+          REFERENCES templates (organization_id, namespace_id, id)";
+    let single = "PRIMARY KEY (id),
+        CONSTRAINT templates_first_version FOREIGN KEY (first_version_id) REFERENCES templates (id)";
+    let id_unique = format!("{composite}, UNIQUE (id)");
+    let id_deferrable = format!("{composite}, UNIQUE (id) DEFERRABLE");
+    let tables = [
+        ("single", single),
+        ("composite", composite),
+        ("composite with unique id", id_unique.as_str()),
+        (
+            "composite with deferrable unique id",
+            id_deferrable.as_str(),
+        ),
+    ];
+    let cases = [
+        ("single", "first_version_id = id", false),
+        ("single", "templates.first_version_id = templates.id", false),
+        (
+            "single",
+            "first_version_id = id OR first_version_id IN (SELECT id FROM templates)",
+            false,
+        ),
+        (
+            "composite",
+            "(first_version_namespace_id, first_version_id) = (namespace_id, id)",
+            false,
+        ),
+        (
+            "composite",
+            "first_version_namespace_id = namespace_id AND id = first_version_id",
+            false,
+        ),
+        (
+            "composite",
+            "(first_version_namespace_id, first_version_id) = (namespace_id, id)
+             OR (first_version_namespace_id, first_version_id) IN (SELECT namespace_id, id FROM templates)",
+            false,
+        ),
+        ("composite with unique id", "first_version_id = id", false),
+        ("single", "first_version_id = id OR first_version_id > 0", true),
+        ("single", "first_version_id = organization_id", true),
+        ("single", "first_version_id::REAL = id::REAL", true),
+        ("composite", "first_version_id = id", true),
+        ("composite with deferrable unique id", "first_version_id = id", true),
+        (
+            "composite",
+            "(first_version_namespace_id, first_version_id) = (id, namespace_id)",
+            true,
+        ),
+        (
+            "composite",
+            "first_version_namespace_id = namespace_id OR first_version_id = id",
+            true,
+        ),
+    ];
+    let outcomes: Vec<(&str, &str, bool)> = cases
+        .iter()
+        .map(|(name, check, _)| {
+            let (_, table) = tables.iter().find(|(label, _)| label == name).unwrap();
+            (*name, *check, reports_first_version(table, check))
+        })
+        .collect();
+    let expected: Vec<(&str, &str, bool)> = cases
+        .iter()
+        .map(|(name, check, reported)| (*name, *check, *reported))
+        .collect();
+    assert_eq!(outcomes, expected);
+}
+
+#[test]
+fn a_key_into_another_table_held_to_the_written_rows_key_is_reported() {
+    assert_eq!(
+        objects(&format!(
+            "{NOTES} ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+             GRANT INSERT ON notes TO app;
+             CREATE POLICY notes_insert ON notes FOR INSERT TO app WITH CHECK (secret_id = id);"
+        )),
+        vec!["notes.notes_secret"]
+    );
+}
