@@ -15,7 +15,11 @@ use sql_traits::{
 use sqlparser::ast::{BinaryOperator, Expr, Value};
 use sqlparser_expr_eval::syntax::unnest;
 
-use crate::rules::{function_reach_support::keyword_arguments, literal_support::string_value};
+use crate::rules::{
+    function_reach_support::keyword_arguments,
+    function_rules::{readable, unreadable_body},
+    literal_support::string_value,
+};
 
 const QUOTING: [&str; 3] = ["quote_ident", "quote_literal", "quote_nullable"];
 
@@ -41,13 +45,43 @@ pub(crate) enum CommandText {
     Definition(Rc<CommandText>),
 }
 
-/// The text the command of `site` may evaluate to.
+/// The text one dynamic-execution site may run.
+pub(crate) struct SiteText<'db, DB: DatabaseLike> {
+    /// The text the site's command may evaluate to.
+    pub(crate) text: CommandText,
+    /// The `pg_catalog` function a call site runs the text with, `None` for
+    /// an `EXECUTE`.
+    pub(crate) function: Option<&'db DB::Function>,
+}
+
+/// The text each dynamic-execution site of `function` may run, and no site
+/// for a body sql-traits does not read.
 ///
 /// # Errors
 ///
-/// Returns the lookup errors typing the command and the values reaching
-/// its variables runs into.
-pub(crate) fn command_text<'db, DB: DatabaseLike>(
+/// Returns the lookup errors reading the sites, typing their commands and
+/// the values reaching their variables runs into.
+pub(crate) fn site_texts<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    function: &'db DB::Function,
+) -> Result<Vec<SiteText<'db, DB>>, LookupError> {
+    let body = match function.dynamic_execution_sites(database) {
+        Err(error) if unreadable_body(&error) => return Ok(Vec::new()),
+        body => body?,
+    };
+    readable(body.sites())?
+        .iter()
+        .map(|site| {
+            Ok(SiteText {
+                text: command_text(database, site)?,
+                function: site.function(),
+            })
+        })
+        .collect()
+}
+
+/// The text the command of `site` may evaluate to.
+fn command_text<'db, DB: DatabaseLike>(
     database: &'db DB,
     site: &DynamicExecution<'_, 'db, DB>,
 ) -> Result<CommandText, LookupError> {
@@ -233,15 +267,11 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
                 else_result,
                 ..
             } => {
-                return Ok(CommandText::Choice(
-                    self.read_all(
-                        conditions
-                            .iter()
-                            .map(|condition| &condition.result)
-                            .chain(else_result.as_deref()),
-                        frame,
-                    )?,
-                ));
+                let results = conditions
+                    .iter()
+                    .map(|condition| &condition.result)
+                    .chain(else_result.as_deref());
+                return Ok(CommandText::Choice(self.read_all(results, frame)?));
             }
             Expr::Function(call) => {
                 if let Some(arguments) = ["coalesce", "greatest", "least"]
@@ -250,11 +280,10 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
                 {
                     return Ok(CommandText::Choice(self.read_all(arguments, frame)?));
                 }
-                if let Some(mut arguments) = keyword_arguments(call, "nullif") {
-                    return arguments.next().map_or_else(
-                        || Ok(CommandText::Constant(String::new())),
-                        |first| self.read(first, frame),
-                    );
+                if let Some(first) =
+                    keyword_arguments(call, "nullif").and_then(|mut arguments| arguments.next())
+                {
+                    return self.read(first, frame);
                 }
             }
             _ => {}
@@ -292,12 +321,13 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
         }
         match read(expression, frame)?.map(VariableRead::reaching) {
             Some(Reaching::Unreachable) => Ok(CommandText::Choice(Vec::new())),
-            Some(Reaching::Definitions(definitions)) => Ok(CommandText::Choice(
-                definitions
+            Some(Reaching::Definitions(definitions)) => {
+                let texts: Result<_, _> = definitions
                     .iter()
                     .map(|definition| self.follow(definition, expression))
-                    .collect::<Result<_, _>>()?,
-            )),
+                    .collect();
+                Ok(CommandText::Choice(texts?))
+            }
             None => Ok(CommandText::Spliced(expression.to_string())),
         }
     }
@@ -321,6 +351,7 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
                     CommandText::Definition(Rc::clone(text))
                 }));
         }
+        let slot = self.definitions.len();
         self.definitions.push((definition.id(), None));
         let text = match definition.source() {
             DefinitionSource::Null => CommandText::Constant(String::new()),
@@ -347,13 +378,7 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
             _ => CommandText::Spliced(operand.to_string()),
         };
         let text = Rc::new(text);
-        if let Some((_, slot)) = self
-            .definitions
-            .iter_mut()
-            .find(|(id, _)| *id == definition.id())
-        {
-            *slot = Some(Rc::clone(&text));
-        }
+        self.definitions[slot].1 = Some(Rc::clone(&text));
         Ok(CommandText::Definition(text))
     }
 
@@ -365,22 +390,18 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
         arguments: &[&Expr],
         frame: &Frame<'_, '_, '_, 'db, DB>,
     ) -> Result<CommandText, LookupError> {
-        let Some((pattern, values)) = arguments.split_first() else {
-            return Ok(CommandText::Unread(Vec::new()));
-        };
-        let Some(text) = string_constant(pattern) else {
-            return Ok(CommandText::Unread(
-                self.read_all(arguments.iter().copied(), frame)?,
-            ));
+        let (pattern, values) = arguments.split_at(arguments.len().min(1));
+        let Some(text) = pattern.first().and_then(|pattern| string_constant(pattern)) else {
+            let parts = self.read_all(arguments.iter().copied(), frame)?;
+            return Ok(CommandText::Unread(parts));
         };
         let mut parts = Vec::new();
         for piece in format_pieces(text) {
             match piece {
                 FormatPiece::Text(text) => parts.push(CommandText::Constant(text.to_owned())),
                 FormatPiece::Placeholder(index, 's') => {
-                    if let Some(value) = values.get(index) {
-                        parts.push(self.read(value, frame)?);
-                    }
+                    let value = values.get(index).map(|value| self.read(value, frame));
+                    parts.extend(value.transpose()?);
                 }
                 FormatPiece::Placeholder(..) => parts.push(CommandText::Unread(Vec::new())),
             }
@@ -395,14 +416,12 @@ impl<'db, DB: DatabaseLike> TextReader<'db, DB> {
         arguments: &[&Expr],
         frame: &Frame<'_, '_, '_, 'db, DB>,
     ) -> Result<CommandText, LookupError> {
-        let Some((separator, values)) = arguments.split_first() else {
-            return Ok(CommandText::Unread(Vec::new()));
-        };
-        let separator = self.read(separator, frame)?;
+        let (separator, values) = arguments.split_at(arguments.len().min(1));
+        let separator = self.read_all(separator.iter().copied(), frame)?;
         let mut parts = Vec::with_capacity(values.len() * 2);
         for value in values {
             if !parts.is_empty() {
-                parts.push(separator.clone());
+                parts.extend(separator.iter().cloned());
             }
             parts.push(self.read(value, frame)?);
         }
@@ -434,4 +453,41 @@ fn read<'f, 'r, 'db, DB: DatabaseLike>(
         .reads
         .iter()
         .find(|read| read.variable().id() == variable.id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FormatPiece, format_pieces};
+
+    #[test]
+    fn format_pieces_follow_positions_flags_and_widths() {
+        use FormatPiece::{Placeholder, Text};
+        assert_eq!(
+            format_pieces("GRANT %s ON %I TO %%%L;"),
+            [
+                Text("GRANT "),
+                Placeholder(0, 's'),
+                Text(" ON "),
+                Placeholder(1, 'I'),
+                Text(" TO "),
+                Text("%"),
+                Placeholder(2, 'L'),
+                Text(";"),
+            ]
+        );
+        // `*` takes the next value as the width, and `*n$` the n-th.
+        assert_eq!(
+            format_pieces("%-*s|%*2$s|%2$-10s"),
+            [
+                Placeholder(1, 's'),
+                Text("|"),
+                Placeholder(2, 's'),
+                Text("|"),
+                Placeholder(1, 's'),
+            ]
+        );
+        // Position zero fills nothing, and a pattern ending inside a
+        // placeholder ends the pieces.
+        assert_eq!(format_pieces("%0$s %"), [Text(" ")]);
+    }
 }

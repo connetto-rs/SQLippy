@@ -6,7 +6,7 @@ use sql_traits::traits::{DatabaseLike, FunctionLike};
 use sqlparser::{
     ast::Statement,
     dialect::PostgreSqlDialect,
-    tokenizer::{Token, Tokenizer, Word},
+    tokenizer::{Token, TokenWithSpan, Tokenizer, Word},
 };
 
 use crate::{
@@ -14,9 +14,8 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        command_text_support::{CommandText, command_text},
+        command_text_support::{CommandText, site_texts},
         expression_site_support::parsed_body_statements,
-        function_rules::unreadable_body,
     },
     traits::{
         Constrainer, FunctionRule, GenericConstrainer, Reporter,
@@ -155,14 +154,16 @@ fn alternatives(
 }
 
 /// The statements of the SQL `text`, each as its tokens without whitespace
-/// and comments, none when `text` does not tokenize.
+/// and comments, up to where a part the body does not spell out leaves text
+/// that does not lex.
 fn statements(text: &str) -> Vec<Vec<Token>> {
-    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize() else {
-        return Vec::new();
-    };
+    let mut tokens = Vec::new();
+    // The tokens before an error stay in the buffer.
+    let _ =
+        Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location_into_buf(&mut tokens);
     let mut statements = Vec::new();
     let mut statement = Vec::new();
-    for token in tokens {
+    for TokenWithSpan { token, .. } in tokens {
         match token {
             Token::Whitespace(_) => {}
             Token::SemiColon => {
@@ -228,6 +229,14 @@ impl<'t> Words<'t> {
     /// returns which.
     fn take_any(&mut self, keywords: &[&'static str]) -> Option<&'static str> {
         keywords.iter().copied().find(|keyword| self.take(keyword))
+    }
+
+    /// Takes an `IF EXISTS` or `IF NOT EXISTS`.
+    fn take_existence(&mut self) {
+        if self.take("IF") {
+            self.take("NOT");
+            self.take("EXISTS");
+        }
     }
 
     /// Takes the words of a possibly qualified name, `None` when the next
@@ -297,43 +306,31 @@ fn command(tokens: &[Token]) -> Option<Command> {
             let kind = words.take_any(&RELATIONS);
             if kind == Some("INDEX") {
                 words.take("CONCURRENTLY");
-                if words.take("IF") {
-                    words.take("NOT");
-                    words.take("EXISTS");
-                }
+                words.take_existence();
                 if !words.take("ON") {
                     words.name();
                     words.take("ON");
                 }
                 words.take("ONLY");
                 words.name().map(|relation| vec![relation])
-            } else if kind.is_some() {
-                if words.take("IF") {
-                    words.take("NOT");
-                    words.take("EXISTS");
-                }
-                let name = words.name();
+            } else {
+                let name = kind.and_then(|_| {
+                    words.take_existence();
+                    words.name()
+                });
                 if temporary || name.as_ref().is_some_and(|name| name.temporary(&[])) {
                     return Some(Command::Temporary(name.map(|name| name.name)));
                 }
-                None
-            } else if temporary {
-                return Some(Command::Temporary(None));
-            } else {
                 None
             }
         }
         "DROP" => words.take_any(&RELATIONS).and_then(|_| {
             words.take("CONCURRENTLY");
-            if words.take("IF") {
-                words.take("EXISTS");
-            }
+            words.take_existence();
             words.names()
         }),
         "ALTER" => words.take_any(&RELATIONS).and_then(|_| {
-            if words.take("IF") {
-                words.take("EXISTS");
-            }
+            words.take_existence();
             words.take("ONLY");
             words.name().map(|relation| vec![relation])
         }),
@@ -352,19 +349,8 @@ impl<DB: DatabaseLike> SchemaChangeInFunction<DB> {
             .filter(|statement| !matches!(statement, Statement::Query(_)))
             .map(ToString::to_string)
             .collect();
-        let body = match function.dynamic_execution_sites(database) {
-            Ok(body) => body,
-            Err(error) if unreadable_body(&error) => return Ok(texts),
-            Err(error) => return Err(error.into()),
-        };
-        let sites = match body.sites() {
-            Ok(sites) => sites,
-            Err(error) if unreadable_body(&error) => return Ok(texts),
-            Err(error) => return Err(error.into()),
-        };
-        let mut read = HashMap::new();
-        for site in &sites {
-            texts.extend(alternatives(&command_text(database, site)?, &mut read));
+        for site in site_texts(database, function)? {
+            texts.extend(alternatives(&site.text, &mut HashMap::new()));
         }
         Ok(texts)
     }

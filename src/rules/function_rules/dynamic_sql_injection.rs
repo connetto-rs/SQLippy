@@ -8,10 +8,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        command_text_support::{CommandText, command_text},
-        function_rules::unreadable_body,
-    },
+    rules::command_text_support::{CommandText, SiteText, site_texts},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -156,18 +153,11 @@ impl<DB: DatabaseLike> FunctionRule for DynamicSqlInjection<DB> {
         if function.target_name().schema() == Some("pg_catalog") {
             return Ok(());
         }
-        let body = match function.dynamic_execution_sites(database) {
-            Ok(body) => body,
-            Err(error) if unreadable_body(&error) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let sites = match body.sites() {
-            Ok(sites) => sites,
-            Err(error) if unreadable_body(&error) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        for site in &sites {
-            let text = command_text(database, site)?;
+        for SiteText {
+            text,
+            function: catalog_function,
+        } in site_texts(database, function)?
+        {
             let mut found = Vec::new();
             spliced(&text, &mut Vec::new(), &mut found);
             if found.is_empty() {
@@ -179,7 +169,7 @@ impl<DB: DatabaseLike> FunctionRule for DynamicSqlInjection<DB> {
                 .map(|operand| format!("'{operand}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let resolution = match site.function() {
+            let resolution = match catalog_function {
                 None => {
                     "Pass the values with USING, or quote them with format's %L or %I placeholders, quote_literal or quote_ident."
                 }
