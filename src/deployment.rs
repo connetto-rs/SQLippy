@@ -982,8 +982,10 @@ impl Deployment {
     /// so a declaration on either spelling serves both. They read every set
     /// an arm of such a helper's body selects as within a call to it, an arm
     /// the body joins by `UNION` or one seeding the `WITH RECURSIVE` walk the
-    /// body returns, with the argument the call passes for each parameter
-    /// when it yields one value wherever the call reads it.
+    /// body returns, with the argument the call passes for each parameter,
+    /// or the default of each parameter it leaves out, when each yields one
+    /// value wherever the call reads it and is `NULL` only for a helper not
+    /// declared `STRICT`.
     ///
     /// # Errors
     ///

@@ -546,12 +546,51 @@ pub(crate) fn positional_arguments<'c, F: FunctionLike>(
     listed_arguments(call).filter(|arguments| arguments.len() == inputs)
 }
 
+/// [`positional_arguments`], with the default of each trailing input
+/// parameter `call` leaves out in its place.
+pub(crate) fn defaulted_arguments<'e, F: FunctionLike>(
+    call: &'e Function,
+    function: &'e F,
+) -> Option<Vec<&'e Expr>> {
+    defaulted(listed_arguments(call)?, function)
+}
+
+/// [`relation_arguments`], with the default of each trailing input
+/// parameter `relation` leaves out in its place.
+pub(crate) fn defaulted_relation_arguments<'e, F: FunctionLike>(
+    relation: &'e TableFactor,
+    function: &'e F,
+) -> Option<Vec<&'e Expr>> {
+    defaulted(relation_listed(relation)?, function)
+}
+
+/// `arguments`, passed for the leading input parameters of `function`,
+/// followed by the default of each input parameter after them, or `None`
+/// when one of those has none.
+fn defaulted<'e, F: FunctionLike>(
+    mut arguments: Vec<&'e Expr>,
+    function: &'e F,
+) -> Option<Vec<&'e Expr>> {
+    let inputs = inputs(function)?;
+    for default in function.argument_defaults().skip(arguments.len()) {
+        arguments.push(default?);
+    }
+    (arguments.len() == inputs).then_some(arguments)
+}
+
 /// [`positional_arguments`] for `relation`, a set-returning call in a
 /// `FROM` list that numbers no row.
 pub(crate) fn relation_arguments<'r, F: FunctionLike>(
     relation: &'r TableFactor,
     function: &F,
 ) -> Option<Vec<&'r Expr>> {
+    let inputs = inputs(function)?;
+    relation_listed(relation).filter(|arguments| arguments.len() == inputs)
+}
+
+/// The arguments `relation`, a set-returning call in a `FROM` list that
+/// numbers no row, passes, when it passes each positionally.
+fn relation_listed(relation: &TableFactor) -> Option<Vec<&Expr>> {
     let (TableFactor::Table {
         args: Some(TableFunctionArgs {
             args: arguments, ..
@@ -568,8 +607,7 @@ pub(crate) fn relation_arguments<'r, F: FunctionLike>(
     else {
         return None;
     };
-    let inputs = inputs(function)?;
-    unnamed(arguments).filter(|arguments| arguments.len() == inputs)
+    unnamed(arguments)
 }
 
 /// How many input parameters `function` takes, or `None` when one is

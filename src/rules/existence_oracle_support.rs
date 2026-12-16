@@ -49,7 +49,7 @@ use crate::{
             witnessed, yields_per_row,
         },
         key_support::{equality_keys, instances, named},
-        ladder_support::{called, positional_arguments, relation_arguments},
+        ladder_support::{called, defaulted_arguments, defaulted_relation_arguments},
         null_support::may_hold_null,
         policy_read_support::{reads_every_row, sublink_reads},
         policy_support::{
@@ -1927,6 +1927,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             {
                 return Ok(None);
             }
+            // A default bound in a helper's body may leave a filter every
+            // row passes, as `NULL IS NULL OR id = NULL`.
+            if is_tautology(self.database, instance.table, &stated)? {
+                continue;
+            }
             filters.push(normalized(&stated));
         }
         Ok(Some(Sublink {
@@ -2701,7 +2706,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             else {
                 return Ok(None);
             };
-            let arguments = self.check_arguments(positional_arguments(call, function))?;
+            let arguments = self.check_arguments(function, defaulted_arguments(call, function))?;
             return Ok(self
                 .helper_body_arms(function, Reader::Writer, arguments.as_deref())?
                 .filter(|arms| arms.iter().all(|arm| arm.outputs.len() == 1))
@@ -2763,7 +2768,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         };
         let Some(arguments) = self
-            .check_arguments(relation_arguments(&from.relation, function))?
+            .check_arguments(
+                function,
+                defaulted_relation_arguments(&from.relation, function),
+            )?
             .filter(|arguments| {
                 arguments
                     .iter()
@@ -3128,7 +3136,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         Ok(Some(Call {
             function,
-            arguments: self.bound_arguments(positional_arguments(call, function))?,
+            arguments: self.bound_arguments(function, defaulted_arguments(call, function))?,
         }))
     }
 
@@ -3535,7 +3543,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let call = match function {
             Some(function) => Some(Rc::new(Call {
                 function,
-                arguments: self.bound_arguments(relation_arguments(factor, function))?,
+                arguments: self
+                    .bound_arguments(function, defaulted_relation_arguments(factor, function))?,
             })),
             None => None,
         };
@@ -4079,13 +4088,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// which the called body may read in place of its parameter.
     fn bound_arguments(
         &self,
+        function: &DB::Function,
         arguments: Option<Vec<&Expr>>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         let Some(arguments) = arguments else {
             return Ok(None);
         };
         for argument in &arguments {
-            if !self.binds(argument)? {
+            if !self.binds(function, argument)? {
                 return Ok(None);
             }
         }
@@ -4097,6 +4107,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// [`written_key`].
     fn check_arguments(
         &self,
+        function: &DB::Function,
         arguments: Option<Vec<&Expr>>,
     ) -> Result<Option<Vec<Expr>>, LookupError> {
         let Some(arguments) = arguments else {
@@ -4108,7 +4119,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 .and_then(|name| self.key_columns.iter().position(|column| *column == name));
             bound.push(match key {
                 Some(position) => written_key(position),
-                None if self.binds(argument)? => argument.clone(),
+                None if self.binds(function, argument)? => argument.clone(),
                 None => return Ok(None),
             });
         }
@@ -4117,10 +4128,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// Whether the body of a helper may read `argument` in place of its
     /// parameter, as it may a [`written_key`], which stands for one value
-    /// throughout the check, and an argument [`HelperSets::is_invariant`]
-    /// admits.
-    fn binds(&self, argument: &Expr) -> Result<bool, LookupError> {
-        Ok(written_key_position(argument).is_some() || self.sets.is_invariant(argument)?)
+    /// throughout the check, and an argument [`HelperSets::binds`] admits
+    /// for `function`.
+    fn binds(&self, function: &DB::Function, argument: &Expr) -> Result<bool, LookupError> {
+        Ok(written_key_position(argument).is_some() || self.sets.binds(function, argument)?)
     }
 }
 
