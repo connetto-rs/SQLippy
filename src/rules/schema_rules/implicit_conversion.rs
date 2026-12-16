@@ -184,14 +184,6 @@ impl Literal {
             Self::Null => true,
         }
     }
-
-    /// Whether an operator meeting the literal with an operand of the type
-    /// named `operand` computes in that type. Beside a `real`, a decimal
-    /// literal keeps its `numeric` type and PostgreSQL widens the `real` to
-    /// `double precision`.
-    fn meets(&self, operand: &str) -> bool {
-        !matches!((self, operand), (Self::Decimal, "float4")) && self.adapts_to(operand)
-    }
 }
 
 /// Whether the type named `name` holds text, `varchar` and `text` alike.
@@ -325,6 +317,57 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         Ok(())
     }
 
+    /// The finding of two operands an operator takes as the types named
+    /// `left_type` and `right_type`, of one family, without converting
+    /// either, unless one side is made of literals of the other's type the
+    /// operator takes unconverted. `right` holds the values of the right
+    /// operand, the elements of an array an `IN` list builds or the right
+    /// operand itself.
+    fn mixed_family(
+        &self,
+        expression: &Expr,
+        left: &Expr,
+        left_type: &str,
+        right: &[&Expr],
+        right_type: &str,
+    ) -> Result<Option<TypedFinding>, LookupError> {
+        if identity(left_type) == identity(right_type)
+            || family(left_type).is_none()
+            || family(left_type) != family(right_type)
+            || self.unconverted_literals(std::iter::once(left), left_type, right_type)?
+            || self.unconverted_literals(right.iter().copied(), right_type, left_type)?
+        {
+            return Ok(None);
+        }
+        let (left_type, right_type) = (shown(left_type), shown(right_type));
+        Ok(Some(TypedFinding {
+            found: format!("`{expression}`, whose operands are `{left_type}` and `{right_type}`"),
+            resolution: format!(
+                "Cast one side so both have the same type, as `({left})::{right_type}`."
+            ),
+        }))
+    }
+
+    /// Whether every value of `values` is a literal standing for a value of
+    /// the type named `other` that the operator takes unconverted as the
+    /// type named `taken`, or as its element type inside an `ARRAY[...]`.
+    fn unconverted_literals<'e>(
+        &self,
+        values: impl Iterator<Item = &'e Expr>,
+        taken: &str,
+        other: &str,
+    ) -> Result<bool, LookupError> {
+        let taken = element_name(taken);
+        literals(values, &|value, literal| {
+            Ok(literal.adapts_to(other)
+                && {
+                    let operand = self.context.type_of(value)?;
+                    matches!(operand, OperandType::UntypedLiteral)
+                        || matches!(operand, OperandType::Known { type_name, .. } if type_name.name() == taken)
+                })
+        })
+    }
+
     /// The findings of the operators `expression` applies itself.
     fn operators(&self, expression: &Expr) -> Result<Vec<TypedFinding>, LookupError> {
         let site = Site::Within(expression);
@@ -352,13 +395,13 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 | Operand::Any(ArraySource::Node(node))
                 | Operand::All(ArraySource::Node(node)) => {
                     if let Some((left, left_evidence)) = left
-                        && let Some(finding) = mixed_family(
+                        && let Some(finding) = self.mixed_family(
                             expression,
                             left,
                             left_evidence.target().name(),
                             &[node],
                             right.target().name(),
-                        )
+                        )?
                     {
                         findings.push(finding);
                         continue;
@@ -387,13 +430,13 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
                 | Operand::All(ArraySource::Built(elements)) => {
                     let element = element_name(right.target().name());
                     if let Some((left, left_evidence)) = left {
-                        if let Some(finding) = mixed_family(
+                        if let Some(finding) = self.mixed_family(
                             expression,
                             left,
                             left_evidence.target().name(),
                             elements,
                             element,
-                        ) {
+                        )? {
                             findings.push(finding);
                             continue;
                         }
@@ -623,9 +666,9 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
             }
         }
         if let Value::Node(Expr::Array(array)) = value
-            && literals(array.elem.iter(), &|literal| {
-                literal.adapts_to(element_name(target))
-            })
+            && literals(array.elem.iter(), &|_, literal| {
+                Ok(literal.adapts_to(element_name(target)))
+            })?
         {
             return Ok(None);
         }
@@ -741,45 +784,25 @@ fn read_string(site: Site<'_>, operand: &Expr, read_as: &str) -> TypedFinding {
     }
 }
 
-/// The finding of two operands an operator takes as the types named
-/// `left_type` and `right_type`, of one family, without converting either,
-/// unless one side is made of literals the operator computes in the other's
-/// type. `right` holds the values of the right operand, the elements of an
-/// array an `IN` list builds or the right operand itself.
-fn mixed_family(
-    expression: &Expr,
-    left: &Expr,
-    left_type: &str,
-    right: &[&Expr],
-    right_type: &str,
-) -> Option<TypedFinding> {
-    if identity(left_type) == identity(right_type)
-        || family(left_type).is_none()
-        || family(left_type) != family(right_type)
-        || literals(std::iter::once(left), &|literal| literal.meets(right_type))
-        || literals(right.iter().copied(), &|literal| literal.meets(left_type))
-    {
-        return None;
-    }
-    let (left_type, right_type) = (shown(left_type), shown(right_type));
-    Some(TypedFinding {
-        found: format!("`{expression}`, whose operands are `{left_type}` and `{right_type}`"),
-        resolution: format!(
-            "Cast one side so both have the same type, as `({left})::{right_type}`."
-        ),
-    })
-}
-
 /// Whether every value of `values` is a literal `fits` accepts, an
 /// `ARRAY[...]` through its elements.
 fn literals<'e>(
-    mut values: impl Iterator<Item = &'e Expr>,
-    fits: &impl Fn(&Literal) -> bool,
-) -> bool {
-    values.all(|value| match value {
-        Expr::Array(array) => literals(array.elem.iter(), fits),
-        _ => Literal::of(value).is_some_and(|literal| fits(&literal)),
-    })
+    values: impl Iterator<Item = &'e Expr>,
+    fits: &impl Fn(&'e Expr, &Literal) -> Result<bool, LookupError>,
+) -> Result<bool, LookupError> {
+    for value in values {
+        let fitting = match value {
+            Expr::Array(array) => literals(array.elem.iter(), fits)?,
+            _ => match Literal::of(value) {
+                Some(literal) => fits(value, &literal)?,
+                None => false,
+            },
+        };
+        if !fitting {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The element type of the array type named `name`, or `name` itself.

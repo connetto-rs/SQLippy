@@ -3421,6 +3421,9 @@ fn helper_exposed(policy: &str, body: &str) -> Vec<String> {
              CREATE FUNCTION authz.selected_uid() RETURNS TEXT LANGUAGE sql STABLE
                SET search_path = pg_catalog, pg_temp AS $$
                  SELECT (SELECT current_setting('app.user_id', true))::text $$;
+             CREATE FUNCTION authz.present_uid() RETURNS TEXT LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT coalesce(current_setting('app.user_id', true), '') $$;
              CREATE POLICY own_memberships ON memberships FOR SELECT TO app
                USING (user_id = current_setting('app.user_id', true));
              CREATE POLICY readable ON resources FOR SELECT TO app USING ({policy});
@@ -3464,6 +3467,10 @@ fn a_helper_reading_alike_stands_for_the_value_it_casts_or_calls_to_its_type() {
         (
             format!("owner_id = NULLIF({setting}, '')::uuid"),
             "resource.owner_id = authz.uuid_uid()".to_owned(),
+        ),
+        (
+            format!("owner = coalesce({setting}, '')"),
+            "resource.owner = authz.present_uid()".to_owned(),
         ),
     ] {
         assert_eq!(

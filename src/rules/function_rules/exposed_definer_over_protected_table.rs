@@ -655,10 +655,13 @@ struct Confinement<'a, DB: DatabaseLike> {
     tautologies: RefCell<HashMap<(*const DB::Table, Expr), bool>>,
     /// Whether a column may hold `NULL`, by the column.
     nullable: RefCell<HashMap<*const DB::Column, bool>>,
-    /// What [`UnderRole::read`] gave, by the `role` setting and the
-    /// expression.
-    under_role: RefCell<HashMap<(String, Expr), Option<Expr>>>,
+    /// What [`UnderRole::read`] gave.
+    under_role: RefCell<RoleReadings<DB::Table>>,
 }
+
+/// What [`UnderRole::read`] gives, by the `role` setting, the table whose
+/// columns the expression names and the expression.
+type RoleReadings<Table> = HashMap<(String, *const Table, Expr), Option<Expr>>;
 
 /// A question [`Body::entails`] answers: the table, the condition and the
 /// hypotheses, as it reads them.
@@ -1343,14 +1346,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(true)
     }
 
-    /// `filter` and the values of `assigned` as a session of `caller`
-    /// evaluates them, once for each value its `role` setting may hold,
-    /// `caller`'s own name after `SET ROLE` or `none` when logged in as it,
-    /// read by [`UnderRole`]. A `SECURITY DEFINER` function keeps that
-    /// setting. `PUBLIC` reads them as written.
+    /// `filter` and the values of `assigned`, naming the columns of `table`,
+    /// as a session of `caller` evaluates them, once for each value its
+    /// `role` setting may hold, `caller`'s own name after `SET ROLE` or
+    /// `none` when logged in as it, read by [`UnderRole`]. A
+    /// `SECURITY DEFINER` function keeps that setting. `PUBLIC` reads them
+    /// as written.
     fn readings<'e>(
         &self,
         caller: Option<&DB::Role>,
+        table: &DB::Table,
         filter: &'e Expr,
         assigned: &'e [(String, Expr)],
     ) -> Vec<Reading<'e>> {
@@ -1364,10 +1369,10 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         let mut readings: Vec<Reading<'e>> = Vec::with_capacity(2);
         for setting in [role.name(), "none"] {
-            let read_filter = self.read_under(setting, filter);
+            let read_filter = self.read_under(setting, table, filter);
             let mut read_values = Vec::with_capacity(assigned.len());
             for (_, value) in assigned {
-                read_values.push(self.read_under(setting, value));
+                read_values.push(self.read_under(setting, table, value));
             }
             let reading = if read_filter.is_none() && read_values.iter().all(Option::is_none) {
                 as_written.clone()
@@ -1393,14 +1398,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         readings
     }
 
-    /// What [`UnderRole::read`] gives of `expression` under `setting`,
-    /// cached by both.
-    fn read_under(&self, setting: &str, expression: &Expr) -> Option<Expr> {
-        let key = (setting.to_owned(), expression.clone());
+    /// What [`UnderRole::read`] gives of `expression`, naming the columns of
+    /// `table`, under `setting`, cached by the three.
+    fn read_under(&self, setting: &str, table: &DB::Table, expression: &Expr) -> Option<Expr> {
+        let key = (setting.to_owned(), ptr::from_ref(table), expression.clone());
         if let Some(read) = self.under_role.borrow().get(&key) {
             return read.clone();
         }
-        let read = UnderRole::new(self.database, setting).read(expression);
+        let read = UnderRole::new(self.database, setting, table).read(expression);
         self.under_role.borrow_mut().insert(key, read.clone());
         read
     }
@@ -1903,7 +1908,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         };
         for caller in &self.confinement.callers {
             let mut open = Vec::new();
-            for reading in self.confinement.readings(*caller, filter, assigned) {
+            for reading in self.confinement.readings(*caller, table, filter, assigned) {
                 let writes_no_row =
                     reading.read
                         && (is_contradiction(database, table, &reading.filter)?
@@ -9174,10 +9179,12 @@ struct Reading<'e> {
 }
 
 /// Writes each call that reads the `role` setting as the value it yields in
-/// a session whose setting is `setting`.
+/// a session whose setting is `setting`, in an expression naming the
+/// columns of `table`.
 struct UnderRole<'d, DB: DatabaseLike> {
     database: &'d DB,
     setting: &'d str,
+    table: &'d DB::Table,
     /// The functions whose bodies are being read, so a cycle reads none.
     reading: Vec<*const DB::Function>,
     /// How many calls were written as their value.
@@ -9187,10 +9194,11 @@ struct UnderRole<'d, DB: DatabaseLike> {
 }
 
 impl<'d, DB: DatabaseLike> UnderRole<'d, DB> {
-    fn new(database: &'d DB, setting: &'d str) -> Self {
+    fn new(database: &'d DB, setting: &'d str, table: &'d DB::Table) -> Self {
         Self {
             database,
             setting,
+            table,
             reading: Vec::new(),
             written: 0,
             began: Vec::new(),
@@ -9214,8 +9222,9 @@ impl<'d, DB: DatabaseLike> UnderRole<'d, DB> {
         value
     }
 
-    /// The value `call` yields in the session, `arguments_written` telling
-    /// whether one of its arguments was written as such a value. It is the
+    /// The value `call`, the call `expression` makes, yields in the session,
+    /// `arguments_written` telling whether one of its arguments was written
+    /// as such a value. It is the
     /// setting for `current_setting('role')`. A call passing positional
     /// arguments to one schema function that is not `VOLATILE`, returns one
     /// value and sets no parameter besides `search_path` yields the
@@ -9224,7 +9233,12 @@ impl<'d, DB: DatabaseLike> UnderRole<'d, DB> {
     /// and [`yields_alike`] holds of it, or `NULL` for a `NULL` argument the
     /// function returns `NULL` on. A text literal fills only a `text`
     /// parameter.
-    fn value(&mut self, call: &Function, arguments_written: bool) -> Option<Expr> {
+    fn value(
+        &mut self,
+        expression: &Expr,
+        call: &Function,
+        arguments_written: bool,
+    ) -> Option<Expr> {
         let functions = reached(self.database, call)?;
         if !functions.is_empty()
             && functions.iter().all(|function| {
@@ -9299,7 +9313,13 @@ impl<'d, DB: DatabaseLike> UnderRole<'d, DB> {
         self.reading.push(address);
         let value = self.folded(&body);
         self.reading.pop();
-        if (arguments_written || self.written > written) && yields_alike(database, function, &value)
+        if (arguments_written || self.written > written)
+            && yields_alike(
+                database,
+                &ExpressionScope::Table(self.table),
+                expression,
+                &value,
+            )
         {
             self.written = written + 1;
             Some(value)
@@ -9321,15 +9341,16 @@ impl<DB: DatabaseLike> VisitorMut for UnderRole<'_, DB> {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Infallible> {
-        let value = match expression {
+        let read: &Expr = expression;
+        let value = match read {
             Expr::Function(call) => {
                 let began = self
                     .began
                     .pop()
                     .expect("each call is entered before it is left");
-                self.value(call, self.written > began)
+                self.value(read, call, self.written > began)
             }
-            _ => folded_literal(expression),
+            _ => folded_literal(read),
         };
         if let Some(value) = value {
             *expression = value;
@@ -9347,32 +9368,20 @@ fn selected_value<DB: DatabaseLike>(database: &DB, function: &DB::Function) -> O
     selected_expression(sql_query_body(database, function).ok()??.as_ref()).cloned()
 }
 
-/// Whether `value`, the body of `function` as [`UnderRole`] reads it,
-/// yields wherever it is written what the function returns. It is `NULL`, a
-/// literal of the declared type, a cast to it or a call of functions
-/// declared to return it, names alike anywhere, calls nothing `VOLATILE`
-/// or reading the role, privileges or search path, and calls schema
-/// functions only `SECURITY DEFINER`, which run as their owner wherever
-/// called.
-fn yields_alike<DB: DatabaseLike>(database: &DB, function: &DB::Function, value: &Expr) -> bool {
-    let typed =
-        function
-            .normalized_return_type_name(database)
-            .is_some_and(|declared| match value {
-                Expr::Value(ValueWithSpan {
-                    value: Value::Null, ..
-                }) => true,
-                Expr::Value(ValueWithSpan {
-                    value: Value::SingleQuotedString(_),
-                    ..
-                }) => declared == normalize_postgres_type("text"),
-                Expr::Value(ValueWithSpan {
-                    value: Value::Boolean(_),
-                    ..
-                }) => declared == normalize_postgres_type("boolean"),
-                value => of_declared_type(database, value, &declared),
-            });
-    typed
+/// Whether `value`, the body of the function `call` calls as [`UnderRole`]
+/// reads it, yields wherever it is written what the call returns, both
+/// resolved in `scope`. It takes the type of the call as
+/// [`returns_type_of`] reads it, names alike anywhere, calls nothing
+/// `VOLATILE` or reading the role, privileges or search path, and calls
+/// schema functions only `SECURITY DEFINER`, which run as their owner
+/// wherever called.
+fn yields_alike<DB: DatabaseLike>(
+    database: &DB,
+    scope: &ExpressionScope<'_, '_, DB>,
+    call: &Expr,
+    value: &Expr,
+) -> bool {
+    returns_type_of(database, value, scope, call, scope)
         && reads_alike_anywhere(database, value)
         && !calls_volatile(database, value)
         && walk_expressions(value, |expression| match expression {
@@ -9522,9 +9531,8 @@ fn text_value(expression: &Expr) -> Option<Option<&str>> {
 
 /// The value `call` returns as its function's body writes it, when `call`
 /// passes nothing to one schema function [`CallerBound::invoked_alike`]
-/// accepts, whose body selects a cast to its declared type or a call of a
-/// function declared to return that type, every name of which means alike
-/// wherever it is written.
+/// accepts, whose body selects a value of the type the call returns, every
+/// name of which means alike wherever it is written.
 fn helper_value<DB: DatabaseLike>(
     confinement: &Confinement<'_, DB>,
     call: &Function,
@@ -9547,30 +9555,59 @@ fn helper_value<DB: DatabaseLike>(
     {
         return None;
     }
-    let declared = function.normalized_return_type_name(database)?;
     let query = sql_query_body(database, function).ok()??;
     let value = selected_expression(&query)?;
-    (of_declared_type(database, value, &declared) && reads_alike_anywhere(database, value))
-        .then(|| value.clone())
+    (returns_type_of(
+        database,
+        value,
+        &ExpressionScope::FunctionBody(function),
+        &Expr::Function(call.clone()),
+        &ExpressionScope::Empty,
+    ) && reads_alike_anywhere(database, value))
+    .then(|| value.clone())
 }
 
-/// Whether `value` is a cast to `declared` or a call of functions all
-/// declared to return it.
-fn of_declared_type<DB: DatabaseLike>(database: &DB, value: &Expr, declared: &str) -> bool {
-    match value {
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            data_type,
-            ..
-        } => normalize_postgres_type(&data_type.to_string()) == declared,
-        Expr::Function(call) => reached(database, call).is_some_and(|functions| {
-            !functions.is_empty()
-                && functions.iter().all(|function| {
-                    function.normalized_return_type_name(database).as_deref() == Some(declared)
-                })
-        }),
-        _ => false,
-    }
+/// Whether `value`, resolved in `scope`, takes the type `call`, resolved in
+/// `call_scope`, returns. An untyped `NULL` takes any type, and an untyped
+/// string literal `text`.
+fn returns_type_of<DB: DatabaseLike>(
+    database: &DB,
+    value: &Expr,
+    scope: &ExpressionScope<'_, '_, DB>,
+    call: &Expr,
+    call_scope: &ExpressionScope<'_, '_, DB>,
+) -> bool {
+    let typed = || {
+        let value_context =
+            ExpressionContext::for_expression(value, scope, database, IdentifierCase::Folded)?;
+        let call_context =
+            ExpressionContext::for_expression(call, call_scope, database, IdentifierCase::Folded)?;
+        let (value_type, returned) = (value_context.type_of(value)?, call_context.type_of(call)?);
+        let returns = |name: &str| matches!(&returned, OperandType::Known { type_name, .. } if type_name.name() == name);
+        Ok::<_, LookupError>(
+            matches!(
+                (&value_type, &returned),
+                (
+                    OperandType::Known { type_name, .. },
+                    OperandType::Known { type_name: declared, .. },
+                ) if type_name == declared
+            ) || matches!(value_type, OperandType::UntypedLiteral)
+                && match value {
+                    Expr::Value(ValueWithSpan {
+                        value: Value::SingleQuotedString(_),
+                        ..
+                    }) => returns("text"),
+                    _ => matches!(
+                        value,
+                        Expr::Value(ValueWithSpan {
+                            value: Value::Null,
+                            ..
+                        })
+                    ),
+                },
+        )
+    };
+    typed().is_ok_and(|alike| alike)
 }
 
 /// The functions `call` may reach.
@@ -9826,10 +9863,6 @@ mod tests {
                SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'SELECT true';",
         )
         .expect("schema parses");
-        let flag = database
-            .functions()
-            .find(|function| function.target_name().name() == "flag")
-            .expect("flag is declared");
         for (value, alike) in [
             ("true", true),
             ("NULL", true),
@@ -9839,9 +9872,16 @@ mod tests {
             ("authz.invoked()", false),
             ("authz.kind_is(current_setting('role'))", true),
             ("authz.kind_is(current_user::text)", false),
+            ("1 = 1", true),
+            ("1", false),
         ] {
             assert_eq!(
-                yields_alike(&database, flag, &expression(value)),
+                yields_alike(
+                    &database,
+                    &ExpressionScope::Empty,
+                    &expression("authz.flag()"),
+                    &expression(value)
+                ),
                 alike,
                 "{value}"
             );

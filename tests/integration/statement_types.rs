@@ -170,7 +170,29 @@ fn integer_division_scaled_afterwards_is_reported() {
             ("SELECT ratio / total * 100 FROM events", &[]),
             ("SELECT score::NUMERIC / total * 100 FROM events", &[]),
             ("SELECT score / 2.5 * 100 FROM events", &[]),
-            ("SELECT abs(score) / total * 100 FROM events", &[]),
+            (
+                "SELECT abs(score) / total * 100 FROM events",
+                &["abs(score) / total * 100"],
+            ),
+            (
+                "SELECT (score + 1) / total * 100 FROM events",
+                &["(score + 1) / total * 100"],
+            ),
+            (
+                "SELECT 100 * (score / total) FROM events",
+                &["100 * (score / total)"],
+            ),
+            (
+                "SELECT id FROM events WHERE score / total > 0.4",
+                &["score / total > 0.4"],
+            ),
+            (
+                "SELECT id FROM events WHERE ratio <= score / 3",
+                &["ratio <= score / 3"],
+            ),
+            ("SELECT id FROM events WHERE score / total > 1", &[]),
+            ("SELECT id FROM events WHERE score / total > $1", &[]),
+            ("SELECT id FROM events WHERE score / 2.5 > 0.4", &[]),
             (
                 "SELECT (score) / (total) * 100 FROM events",
                 &["(score) / (total) * 100"],

@@ -6,13 +6,11 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{
-        ColumnDefinition, ColumnDefinitionScope, ExpressionContext, ExpressionScope, IdentifierCase,
-    },
-    traits::{ColumnLike, DataTypeLike, DatabaseLike},
+    structs::{ExpressionContext, ExpressionScope, IdentifierCase, OperandType},
+    traits::DatabaseLike,
     utils::walk::walk,
 };
-use sqlparser::ast::{BinaryOperator, DataType, Expr, Statement, Value, ValueWithSpan, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Statement, Visitor};
 
 use crate::{
     error::Interruption,
@@ -20,82 +18,21 @@ use crate::{
     rules::{
         clause_support::flow,
         datetime_support::Temporal,
-        statement_support::{Finding, check_select_expressions, report},
+        statement_support::{Finding, report},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 
-/// Whether the type named `name` the way PostgreSQL normalizes it is an
-/// integer type.
-fn names_integer(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "int" | "integer" | "int4" | "smallint" | "int2" | "bigint" | "int8"
-    )
-}
-
-/// Whether `expression`, resolved in `scope`, is an integer.
-fn is_integer<DB: DatabaseLike>(
-    database: &DB,
-    scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
+/// Whether `expression` takes one of the types named `names`.
+fn typed_as<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
     expression: &Expr,
+    names: &[&str],
 ) -> Result<bool, LookupError> {
-    // Expression evaluator: the type comes from columns, derived-table
-    // outputs, casts and integer literals. The evaluator types every
-    // expression, such as `a + b`, and the literals Q11 and Q13 compare with.
-    Ok(match expression {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            match scope.resolve_column_definition(expression)? {
-                Some(ColumnDefinition::Base { column, .. }) => {
-                    names_integer(&column.data_type(database).normalized_name(database))
-                }
-                Some(ColumnDefinition::Expression {
-                    expression,
-                    scope: defining,
-                }) => is_integer(database, &defining, expression)?,
-                _ => false,
-            }
-        }
-        Expr::Nested(inner) => is_integer(database, scope, inner)?,
-        Expr::Cast { data_type, .. } => matches!(
-            data_type,
-            DataType::Int(_)
-                | DataType::Integer(_)
-                | DataType::SmallInt(_)
-                | DataType::BigInt(_)
-                | DataType::Int2(_)
-                | DataType::Int4(_)
-                | DataType::Int8(_)
-        ),
-        Expr::Value(ValueWithSpan {
-            value: Value::Number(number, _),
-            ..
-        }) => !number.contains(['.', 'e', 'E']),
-        _ => false,
-    })
-}
-
-/// Reports every finding `find` returns for the expressions of `statement`.
-fn report_findings<DB: DatabaseLike>(
-    database: &DB,
-    statement: &Statement,
-    reporter: &mut Reporter<'_, DB>,
-    resolution: &str,
-    mut find: impl FnMut(
-        &ColumnDefinitionScope<'_, '_, '_, DB>,
-        &Expr,
-    ) -> Result<Option<String>, LookupError>,
-) -> Result<(), Interruption> {
-    report(statement, reporter, |found| {
-        check_select_expressions(database, statement, |scope, expression| {
-            found.extend(find(scope, expression)?.map(|message| Finding {
-                object: expression.to_string(),
-                message,
-                resolution: resolution.to_owned(),
-            }));
-            Ok(())
-        })
-    })
+    Ok(matches!(
+        context.type_of(expression)?,
+        OperandType::Known { type_name, .. } if names.contains(&type_name.name())
+    ))
 }
 
 query_rule!(
@@ -204,12 +141,14 @@ impl<DB: DatabaseLike> QueryRule for TimestampBetween<DB> {
 
 query_rule!(
     /// Struct defining a rule that reports integer division scaled
-    /// afterwards, such as `score / total * 100`.
+    /// afterwards, such as `score / total * 100`, or compared with a
+    /// fractional value, such as `score / total > 0.4`.
     ///
-    /// Integer division truncates toward zero before the multiplication.
-    /// Measured on PostgreSQL 17.11 and 18.6, `score / total * 100` gave only
-    /// 0 and 100 where `score * 100 / total` gave 0, 50 and 100. Bare integer
-    /// division such as `id / 1000` is not reported.
+    /// Integer division truncates toward zero before the multiplication or
+    /// the comparison. Measured on PostgreSQL 17.11 and 18.6,
+    /// `score / total * 100` gave only 0 and 100 where `score * 100 / total`
+    /// gave 0, 50 and 100, and on PostgreSQL 18 `1 / 2 > 0.4` is false.
+    /// Bare integer division such as `id / 1000` is not reported.
     ///
     /// # Example
     ///
@@ -225,11 +164,12 @@ query_rule!(
     ///     constrainer.validate_statement(&database, statement)
     /// };
     /// assert!(check("SELECT score / total * 100 FROM t").is_err());
+    /// assert!(check("SELECT 1 FROM t WHERE score / total > 0.4").is_err());
     /// assert!(check("SELECT score * 100 / total FROM t").is_ok());
     /// ```
     TruncatingIntegerDivision,
     LintGroup::Suspicious,
-    "Integer division truncates toward zero, so scaling the quotient afterwards keeps only whole multiples.",
+    "Integer division truncates toward zero, so scaling the quotient afterwards keeps only whole multiples and comparing it with a fraction compares the truncated value.",
     Some("https://www.postgresql.org/docs/current/functions-math.html"),
     RuleExample {
         bad: "CREATE TABLE results (score INT, total INT);\n\
@@ -238,6 +178,77 @@ SELECT score / total * 100 FROM results;",
 SELECT score * 100 / total FROM results;",
     }
 );
+
+/// Collects the integer quotients a walk meets scaled or compared with a
+/// fractional value.
+struct TruncatedQuotients<'c, 'q, 'db, DB: DatabaseLike> {
+    context: &'c ExpressionContext<'q, 'db, DB>,
+    found: &'c mut Vec<Finding>,
+}
+
+impl<DB: DatabaseLike> TruncatedQuotients<'_, '_, '_, DB> {
+    /// Whether `operand`, through parentheses, divides into an integer.
+    fn integer_quotient(&self, operand: &Expr) -> Result<bool, LookupError> {
+        let quotient = unnest(operand);
+        Ok(matches!(
+            quotient,
+            Expr::BinaryOp {
+                op: BinaryOperator::Divide,
+                ..
+            }
+        ) && typed_as(self.context, quotient, &["int2", "int4", "int8"])?)
+    }
+
+    /// Whether one of `left` and `right` is an integer quotient and the
+    /// other a fractional value.
+    fn compares_fraction(&self, left: &Expr, right: &Expr) -> Result<bool, LookupError> {
+        const FRACTIONAL: [&str; 3] = ["numeric", "float4", "float8"];
+        Ok(
+            (self.integer_quotient(left)? && typed_as(self.context, right, &FRACTIONAL)?)
+                || (self.integer_quotient(right)? && typed_as(self.context, left, &FRACTIONAL)?),
+        )
+    }
+
+    /// Records `expression` when it scales an integer quotient or compares
+    /// one with a fractional value.
+    fn truncated(&mut self, expression: &Expr) -> Result<(), LookupError> {
+        let Expr::BinaryOp { left, op, right } = expression else {
+            return Ok(());
+        };
+        let effect = match op {
+            BinaryOperator::Multiply
+                if self.integer_quotient(left)? || self.integer_quotient(right)? =>
+            {
+                "divides integers before scaling"
+            }
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+                if self.compares_fraction(left, right)? =>
+            {
+                "compares an integer quotient with a fractional value"
+            }
+            _ => return Ok(()),
+        };
+        self.found.push(Finding {
+            object: expression.to_string(),
+            message: format!("`{expression}` {effect}, so the quotient is truncated first."),
+            resolution: "Multiply before dividing, or cast one operand to numeric.".to_owned(),
+        });
+        Ok(())
+    }
+}
+
+impl<DB: DatabaseLike> Visitor for TruncatedQuotients<'_, '_, '_, DB> {
+    type Break = LookupError;
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
+        flow(self.truncated(expression))
+    }
+}
 
 impl<DB: DatabaseLike> QueryRule for TruncatingIntegerDivision<DB> {
     type Database = DB;
@@ -248,37 +259,20 @@ impl<DB: DatabaseLike> QueryRule for TruncatingIntegerDivision<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        report_findings(
-            database,
+        let context = ExpressionContext::for_statement(
             statement,
-            reporter,
-            "Multiply before dividing, or cast one operand to numeric.",
-            |scope, expression| {
-                // Expression evaluator: an integer quotient compared with a
-                // fractional value, such as `score / total > 0.4`, waits on
-                // the evaluator, which types the compared value.
-                let Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Multiply,
-                    ..
-                } = expression
-                else {
-                    return Ok(None);
-                };
-                let Expr::BinaryOp {
-                    left: dividend,
-                    op: BinaryOperator::Divide,
-                    right: divisor,
-                } = unnest(left)
-                else {
-                    return Ok(None);
-                };
-                Ok((is_integer(database, scope, dividend)?
-                    && is_integer(database, scope, divisor)?)
-                    .then(|| {
-                        format!("`{expression}` divides integers before scaling, so the quotient is truncated first.")
-                    }))
-            },
-        )
+            &ExpressionScope::Empty,
+            database,
+            IdentifierCase::Folded,
+        )?;
+        report(statement, reporter, |found| {
+            let mut quotients = TruncatedQuotients {
+                context: &context,
+                found,
+            };
+            walk(statement, &mut quotients)
+                .break_value()
+                .map_or(Ok(()), Err)
+        })
     }
 }
