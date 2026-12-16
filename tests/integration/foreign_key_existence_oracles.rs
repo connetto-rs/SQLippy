@@ -2502,7 +2502,8 @@ fn objects_under(deployment: Deployment, sql: &str) -> Vec<String> {
 fn sharable_schema(readable: &str, header: &str, body: &str, check: &str) -> String {
     format!(
         "CREATE ROLE app;
-         CREATE FUNCTION readable(level TEXT) RETURNS SETOF INT LANGUAGE sql STABLE {readable} AS $$ SELECT id FROM resources $$;
+         CREATE FUNCTION readable(level TEXT) RETURNS SETOF INT LANGUAGE sql STABLE {readable}
+           AS $$ SELECT id FROM resources WHERE level = current_setting('app.level') $$;
          CREATE FUNCTION sharable() RETURNS TABLE (resource_id INT, role TEXT)
          LANGUAGE sql STABLE SECURITY DEFINER {header} AS $$ {body} $$;
          CREATE TABLE resources (id INT PRIMARY KEY, organization_id INT NOT NULL, UNIQUE (organization_id, id));
@@ -3441,7 +3442,8 @@ const ARMED_RESOURCES: &str = "CREATE ROLE app;
       kind TEXT NOT NULL, archived BOOLEAN NOT NULL, PRIMARY KEY (namespace_id, id),
       UNIQUE (organization_id, namespace_id, id, archived));
     CREATE FUNCTION resources_with(min_role TEXT) RETURNS TABLE (namespace_id INT, id INT)
-      LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT namespace_id, id FROM resources $$;
+      LANGUAGE sql STABLE SECURITY DEFINER AS $$
+      SELECT namespace_id, id FROM resources WHERE min_role = current_setting('app.role') $$;
     CREATE FUNCTION organization_readers() RETURNS SETOF INT
       LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT organization_id FROM resources WHERE kind = 'organization' $$;
     CREATE FUNCTION residual_reads() RETURNS TABLE (namespace_id INT, id INT)
@@ -4039,4 +4041,225 @@ fn each_arm_of_a_check_may_be_excused_by_another_proof() {
         .map(|(inserts, reported)| (inserts.as_str(), *reported))
         .collect();
     assert_eq!(outcomes, expected);
+}
+
+/// Templates and the fields referencing them that `app` may insert.
+const TEMPLATES: &str = "CREATE TABLE templates (id INT PRIMARY KEY, visible BOOLEAN NOT NULL);
+    CREATE TABLE fields (
+        id INT PRIMARY KEY,
+        template_id INT NOT NULL CONSTRAINT fields_template REFERENCES templates (id)
+    );
+    ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE fields ENABLE ROW LEVEL SECURITY;
+    GRANT SELECT ON templates TO app;
+    GRANT INSERT ON fields TO app;";
+
+const VISIBLE: &str = "CREATE FUNCTION visible_templates() RETURNS TABLE (id INT)
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT template.id FROM public.templates template WHERE template.visible
+    $$;";
+
+/// Whether the key of `fields` into `templates` is reported when `app`
+/// reads the templates `visible` declares `visible_templates()` to yield,
+/// inserts into `fields` are checked with `check`, and `body` selects the
+/// templates `readable_template(target)` yields.
+fn reports_bound_helper(visible: &str, body: &str, check: &str) -> bool {
+    let reported = objects(&format!(
+        "{TEMPLATES} {visible}
+         CREATE POLICY templates_read ON templates FOR SELECT TO app
+           USING (id IN (SELECT * FROM visible_templates()));
+         CREATE FUNCTION readable_template(target INT) RETURNS TABLE (id INT)
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ {body} $$;
+         CREATE POLICY fields_insert ON fields FOR INSERT TO app WITH CHECK ({check});"
+    ));
+    assert!(
+        reported
+            .iter()
+            .all(|object| object == "fields.fields_template"),
+        "{reported:?}"
+    );
+    !reported.is_empty()
+}
+
+#[test]
+fn a_key_passed_to_a_helper_is_read_through_its_body_bound_to_the_key() {
+    let named = "SELECT template.id FROM public.templates template
+        WHERE template.visible AND (target IS NULL OR template.id = target)";
+    let exists = "EXISTS (SELECT FROM readable_template(template_id))";
+    let cases = [
+        (named, exists, false),
+        (
+            named,
+            "EXISTS (SELECT 1 FROM readable_template(template_id) AS readable)",
+            false,
+        ),
+        (
+            named,
+            "template_id IN (SELECT * FROM readable_template(template_id))",
+            false,
+        ),
+        (
+            "SELECT template.id FROM public.templates template
+             WHERE target = template.id AND template.visible",
+            exists,
+            false,
+        ),
+        (named, "true", true),
+        (named, "EXISTS (SELECT FROM readable_template(id))", true),
+        (named, "EXISTS (SELECT FROM abs(template_id))", true),
+        (
+            named,
+            "EXISTS (SELECT FROM readable_template(template_id) WITH ORDINALITY)",
+            true,
+        ),
+        (
+            "SELECT field.template_id FROM public.fields field
+             WHERE field.template_id = target OR field.id = target",
+            exists,
+            true,
+        ),
+        (
+            named,
+            "EXISTS (SELECT count(*) FROM readable_template(template_id))",
+            true,
+        ),
+        (
+            named,
+            "EXISTS (SELECT FROM readable_template(template_id) ORDER BY count(*))",
+            true,
+        ),
+        (
+            "SELECT max(template.id) FROM public.templates template
+             WHERE template.visible AND template.id = target",
+            exists,
+            true,
+        ),
+        (
+            "SELECT 1 FROM public.templates template
+             WHERE template.visible AND template.id = target HAVING count(*) >= 0",
+            exists,
+            true,
+        ),
+        (
+            "SELECT 1 FROM public.templates template
+             WHERE template.visible AND template.id = target ORDER BY count(*)",
+            exists,
+            true,
+        ),
+        (
+            "SELECT template.id FROM public.templates template WHERE template.visible",
+            exists,
+            true,
+        ),
+        (
+            "SELECT template.id FROM public.templates template WHERE template.id = target",
+            exists,
+            true,
+        ),
+        (
+            "SELECT template.id FROM public.templates template
+             WHERE template.visible OR template.id = target",
+            exists,
+            true,
+        ),
+        (
+            "SELECT template.id FROM public.templates template
+             WHERE template.visible AND template.id = target
+             UNION SELECT template.id FROM public.templates template WHERE template.id = target",
+            exists,
+            true,
+        ),
+    ];
+    let outcomes: Vec<(&str, &str, bool)> = cases
+        .iter()
+        .map(|(body, check, _)| (*body, *check, reports_bound_helper(VISIBLE, body, check)))
+        .collect();
+    assert_eq!(outcomes, cases);
+}
+
+#[test]
+fn a_row_a_policy_reads_through_a_helper_counts_where_the_helper_reads_every_row() {
+    let named = "SELECT template.id FROM public.templates template
+        WHERE template.visible AND template.id = target";
+    let exists = "EXISTS (SELECT FROM readable_template(template_id))";
+    let owned = |owner: &str| {
+        format!(
+            "CREATE ROLE helper_owner {owner}; {VISIBLE}
+             ALTER FUNCTION visible_templates() OWNER TO helper_owner;"
+        )
+    };
+    let cases = [
+        (owned("BYPASSRLS"), false),
+        (owned(""), true),
+        (
+            VISIBLE.replace("SECURITY DEFINER", "SECURITY INVOKER"),
+            true,
+        ),
+        (
+            VISIBLE.replace(
+                "WHERE template.visible",
+                "WHERE template.id = 0
+                 UNION SELECT template.id FROM public.templates template WHERE template.visible",
+            ),
+            false,
+        ),
+        (
+            VISIBLE.replace(
+                "WHERE template.visible",
+                "WHERE template.visible AND template.id > 0",
+            ),
+            true,
+        ),
+        (
+            VISIBLE.replace(
+                "WHERE template.visible",
+                "WHERE template.visible AND current_user = 'app'",
+            ),
+            true,
+        ),
+        (
+            format!(
+                "{VISIBLE} CREATE POLICY templates_listed ON templates FOR SELECT TO app
+                   USING (id IN (SELECT 1 UNION SELECT 2));"
+            ),
+            false,
+        ),
+    ];
+    let outcomes: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(visible, _)| {
+            (
+                visible.as_str(),
+                reports_bound_helper(visible, named, exists),
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(visible, reported)| (visible.as_str(), *reported))
+        .collect();
+    assert_eq!(outcomes, expected);
+}
+
+#[test]
+fn a_row_a_definer_helper_reads_for_a_policy_counts_only_where_its_owner_reads_every_row() {
+    let granted = |owner: &str| {
+        format!(
+            "CREATE ROLE helper_owner {owner};
+             CREATE TABLE grants (template_id INT NOT NULL);
+             ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY grants_read ON grants FOR SELECT TO app USING (true);
+             GRANT SELECT ON grants TO app, helper_owner;
+             CREATE FUNCTION visible_templates() RETURNS TABLE (id INT)
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+               SELECT template_id FROM public.grants
+             $$;
+             ALTER FUNCTION visible_templates() OWNER TO helper_owner;"
+        )
+    };
+    let body = "SELECT granted.template_id FROM public.grants granted
+        WHERE granted.template_id = target";
+    let exists = "EXISTS (SELECT FROM readable_template(template_id))";
+    assert!(!reports_bound_helper(&granted("BYPASSRLS"), body, exists));
+    assert!(reports_bound_helper(&granted(""), body, exists));
 }

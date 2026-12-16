@@ -102,14 +102,21 @@ use crate::{
 /// meeting one.
 /// A check may draw the key from the rows of a set-returning `LANGUAGE sql`
 /// helper, as `IN (SELECT helper())`, `= ANY (ARRAY(SELECT helper()))` or
-/// `IN (SELECT ... FROM helper())`. Every arm of the helper's body must then
+/// `IN (SELECT ... FROM helper())`, or find a row of one it passes key
+/// columns, as `EXISTS (SELECT FROM helper(key))`, each arm then grouping
+/// and aggregating nothing and drawing the key from the column of a row its
+/// filters equate with the parameter the key is passed for. Every arm of
+/// the helper's body must then
 /// draw the key column from a set the referenced policies admit, or draw the
 /// key columns a referenced policy tests together as a row value from one
 /// row of a call whose rows, cut to those columns, lie within the set the
 /// policy tests them against, or draw the key from one row of the
 /// referenced table its filters make readable, or
 /// draw the key column from a row of a table a referenced policy reads the
-/// key from, which the role reads and which meets that read's filters.
+/// key from, directly or through an arm of a helper's body, which meets
+/// that read's filters and which the role reads when the read runs as the
+/// role, or which the owner of a definer helper reads with every other row
+/// of the table.
 /// Foreign keys carry the filters of the row an arm draws the key from onto
 /// the matched row along a chain linking the two. Each link is an enforced,
 /// validated and not deferrable foreign key that checks the row holding its
@@ -128,10 +135,11 @@ use crate::{
 /// when no client role may delete from its table or the link's `ON DELETE`
 /// is `CASCADE` or `RESTRICT`, so that no other row can take its place. A
 /// helper called in the body is read as its own arms, with the call's
-/// arguments in place of its parameters when each is a literal other than
-/// `NULL` or reads no column, parameter or subquery, calls no volatile
-/// function and yields inside a definer what it yields outside one, as an
-/// invoker selecting `current_setting('role')` does. A row an arm reads
+/// arguments in place of its parameters when each is a key column the check
+/// passes, a literal other than `NULL`, or reads no column, parameter or
+/// subquery, calls no volatile function and yields inside a definer what it
+/// yields outside one, as an invoker selecting `current_setting('role')`
+/// does. A row an arm reads
 /// also meets, along the same chains, what the rows its filters draw its
 /// columns from meet, as `column IN (SELECT ...)` draws them from each arm
 /// of the subquery or of the helper it calls, in each arm of a disjunction

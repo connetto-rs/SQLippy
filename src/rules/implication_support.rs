@@ -1251,20 +1251,27 @@ pub(crate) fn witnessed(query: &Query) -> Option<&Select> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    let projected = select.projection.iter().all(|item| match item {
-        SelectItem::UnnamedExpr(projected)
-        | SelectItem::ExprWithAlias {
-            expr: projected, ..
-        } => matches!(
-            projected,
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)
-        ),
-        _ => matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-        ),
-    });
-    (query.order_by.is_none() && plain(select) && projected).then_some(select)
+    (query.order_by.is_none() && yields_per_row(select)).then_some(select)
+}
+
+/// Whether each row of `select` comes from a row of its `FROM` passing its
+/// `WHERE`, with no row when none passes, projecting columns, constants or
+/// `*`.
+pub(crate) fn yields_per_row(select: &Select) -> bool {
+    plain(select)
+        && select.projection.iter().all(|item| match item {
+            SelectItem::UnnamedExpr(projected)
+            | SelectItem::ExprWithAlias {
+                expr: projected, ..
+            } => matches!(
+                projected,
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)
+            ),
+            _ => matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            ),
+        })
 }
 
 /// The character joining the alias of a renamed reference to its column in

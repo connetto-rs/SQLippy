@@ -26,10 +26,10 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, Cte, Expr, Function, FunctionArguments, FunctionSecurity, Ident, InTarget,
-        IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
-        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor, Visitor,
-        VisitorMut, With, helpers::attached_token::AttachedToken,
+        BinaryOperator, Cte, Distinct, Expr, Function, FunctionArguments, FunctionSecurity, Ident,
+        InTarget, IsNullSyntax, JoinConstraint, JoinOperator, ObjectName, Query, Select,
+        SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
+        Value, Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -42,10 +42,11 @@ use crate::{
         consumed_key_support::Consumption,
         cte_support::{WithScopes, modifies_data, stored_table},
         grant_support::schema_of,
-        helper_set_support::{HelperSets, bound_body, recursive_walk},
+        helper_set_support::{HelperSets, bound_body, recursive_walk, yielding_arms},
         implication_support::{
-            Columns, Condition, Operand, admits, clause_implies, column_of, exclusion, is_column,
-            membership, reads_column_or_parameter,
+            Columns, Condition, Operand, admits, clause_implies, column_of, exclusion,
+            filters_nothing, is_column, membership, query_members, reads_column_or_parameter,
+            witnessed, yields_per_row,
         },
         key_support::{equality_keys, instances, named},
         ladder_support::{called, positional_arguments, relation_arguments},
@@ -165,6 +166,9 @@ struct Arm<'db, DB: DatabaseLike> {
     /// The pairs of columns of two of `rows` an equality the arm filters on
     /// holds one value in, never `NULL`.
     equal: Vec<ColumnEquality>,
+    /// Whether the arm yields a row only for rows its `FROM` and filters
+    /// leave, as [`yields_per_row`] tells of each select it is read through.
+    witnessed: bool,
 }
 
 /// A column of one row and a column of another, each row by its position
@@ -203,8 +207,8 @@ enum SourceKind {
 /// A call to a set-returning function.
 struct Call<'db, DB: DatabaseLike> {
     function: &'db DB::Function,
-    /// The arguments the call passes, each positionally, when it passes a
-    /// literal other than `NULL` for every input parameter.
+    /// The arguments the call passes, each positionally, when
+    /// [`Confinement::bound_arguments`] binds every one.
     arguments: Option<Vec<Expr>>,
 }
 
@@ -511,6 +515,9 @@ struct Sublink<'db, DB: DatabaseLike> {
     table: &'db DB::Table,
     /// The subquery's filters, stated of the table's columns.
     filters: Vec<Expr>,
+    /// Whether the subquery reads every row of the table, as a definer
+    /// helper whose owner reads them all does.
+    past_security: bool,
 }
 
 /// What the checks of a written table force on the nullable key columns of
@@ -1566,17 +1573,31 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if self.pinned_implies(arm, pinned, &drawn_columns, &tested, condition, context)? {
             return Ok(true);
         }
-        let Some(Sublink {
-            columns,
-            table,
-            filters,
-        }) = self.sublink_membership(condition.original)?
-        else {
-            return Ok(false);
-        };
+        for sublink in self.sublink_memberships(condition.original)? {
+            if self.sublink_admits(arm, &origins, &drawn_columns, context, role, &sublink)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `sublink` admits the key `arm` draws, with `origins` the
+    /// origin of each key column and `drawn_columns` that of each written
+    /// column the arm draws, because the arm draws every column the sublink
+    /// admits from one row meeting its filters, given `context`, which the
+    /// sublink reads.
+    fn sublink_admits(
+        &self,
+        arm: &Arm<'a, DB>,
+        origins: &[Option<&Origin>],
+        drawn_columns: &[(&str, &Origin)],
+        context: &[&Expr],
+        role: Option<&'a DB::Role>,
+        sublink: &Sublink<'a, DB>,
+    ) -> Result<bool, LookupError> {
         // Columns of two rows can combine into the key of a row neither admits.
         let mut index = None;
-        for (position, column) in &columns {
+        for (position, column) in &sublink.columns {
             let Some(Some((drawn_from, drawn))) = origins
                 .get(*position)
                 .map(|origin| origin.and_then(|origin| origin.row.as_ref()))
@@ -1592,16 +1613,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(false);
         };
         let row = &arm.rows[index];
-        if row.table != table {
+        if row.table != sublink.table {
             return Ok(false);
         }
-        let facts = Self::row_facts(row, index, &drawn_columns, context);
-        for filter in &filters {
+        let facts = Self::row_facts(row, index, drawn_columns, context);
+        for filter in &sublink.filters {
             if !self.entails(row, &facts, filter)? {
                 return Ok(false);
             }
         }
-        Ok(row.read_by_writer || self.row_readable(row, &facts, role)?)
+        Ok(sublink.past_security || row.read_by_writer || self.row_readable(row, &facts, role)?)
     }
 
     /// Whether `arm`, an arm of `helper`, draws the key columns `operands`
@@ -1760,19 +1781,77 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// one row of a table take, as `column = ANY (ARRAY(SELECT ...))`,
     /// `column IN (SELECT ...)` or a row value of columns `IN (SELECT ...)`
     /// pairing them by position with as many projected columns, over one
-    /// table with no other clause.
-    fn sublink_membership(&self, condition: &Expr) -> Result<Option<Sublink<'a, DB>>, LookupError> {
+    /// table with no other clause, or one for each arm of the body of a
+    /// set-returning helper the subquery selects every column of that is
+    /// such a select, read as [`HelperSets::helper_body`] reads it.
+    fn sublink_memberships(&self, condition: &Expr) -> Result<Vec<Sublink<'a, DB>>, LookupError> {
         let Some((tested, query)) = sublink_operands(condition) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let tested = match tested {
             Expr::Tuple(items) => items.as_slice(),
             item => slice::from_ref(item),
         };
+        if let Some(set) = query_members(query)
+            && matches!(set.as_ref(), Expr::Function(_))
+        {
+            return self.helper_sublinks(tested, &set);
+        }
         let Some(select) = plain_select(query) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        if query.limit_clause.is_some() || query.fetch.is_some() || select.having.is_some() {
+        if query.limit_clause.is_some() || query.fetch.is_some() {
+            return Ok(Vec::new());
+        }
+        Ok(self.sublink(tested, select, None)?.into_iter().collect())
+    }
+
+    /// The sublinks [`Self::sublink_memberships`] reads off the arms of the
+    /// body of the helper `set` calls, each `tested` against the rows its
+    /// arm yields.
+    fn helper_sublinks(
+        &self,
+        tested: &[Expr],
+        set: &Expr,
+    ) -> Result<Vec<Sublink<'a, DB>>, LookupError> {
+        let Some((function, body)) = self.sets.helper_body(set)? else {
+            return Ok(Vec::new());
+        };
+        let Some(arms) = yielding_arms(&body) else {
+            return Ok(Vec::new());
+        };
+        let definer = function.security_mode() == FunctionSecurity::Definer;
+        let mut sublinks = Vec::new();
+        for arm in arms {
+            let SetExpr::Select(select) = arm else {
+                continue;
+            };
+            let Some(mut sublink) = self.sublink(tested, select, Some(definer))? else {
+                continue;
+            };
+            // A definer's owner may read fewer rows than the writer.
+            if definer {
+                if !reads_every_row(self.database, function, sublink.table)? {
+                    continue;
+                }
+                sublink.past_security = true;
+            }
+            sublinks.push(sublink);
+        }
+        Ok(sublinks)
+    }
+
+    /// The sublink testing `tested` against the rows `select` yields, over
+    /// one table with no other clause. In the body of a helper, whether it
+    /// runs as its owner given as `definer`, every filter must yield there
+    /// what it yields to the caller.
+    fn sublink(
+        &self,
+        tested: &[Expr],
+        select: &Select,
+        definer: Option<bool>,
+    ) -> Result<Option<Sublink<'a, DB>>, LookupError> {
+        if select.having.is_some() || matches!(select.distinct, Some(Distinct::On(_))) {
             return Ok(None);
         }
         let Some(instances) = instances(self.database, select) else {
@@ -1843,12 +1922,18 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             let Some(stated) = requalified(filter, |reference| resolve(reference)) else {
                 return Ok(None);
             };
+            if let Some(definer) = definer
+                && !self.sets.admissible(filter, definer)?
+            {
+                return Ok(None);
+            }
             filters.push(normalized(&stated));
         }
         Ok(Some(Sublink {
             columns: admitted,
             table: instance.table,
             filters,
+            past_security: false,
         }))
     }
 
@@ -2587,7 +2672,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// set-returning `LANGUAGE sql` function, as `column IN (SELECT
     /// helper())` or `column = ANY (ARRAY(SELECT helper()))`, or draws
     /// `(items) IN (SELECT ... FROM relation alias)` over one such call or
-    /// one table, read as the arm of an invoker helper selecting it.
+    /// one table, read as the arm of an invoker helper selecting it, or
+    /// finds a row of such a call as [`Self::exists_arms`] reads it.
     fn helper_arms(&self, clause: &Expr) -> Result<Option<Rc<HelperArms<'a, DB>>>, LookupError> {
         let address: *const Expr = clause;
         if let Some(cached) = self.helpers.borrow().get(&address) {
@@ -2600,6 +2686,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
 
     /// [`Self::helper_arms`] uncached.
     fn read_helper_arms(&self, clause: &Expr) -> Result<Option<HelperArms<'a, DB>>, LookupError> {
+        if let Expr::Exists {
+            subquery,
+            negated: false,
+        } = unnest(clause)
+        {
+            return self.exists_arms(subquery);
+        }
         if let Some(([item], set)) = membership(clause)
             && let Expr::Function(call) = set.as_ref()
         {
@@ -2608,7 +2701,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             else {
                 return Ok(None);
             };
-            let arguments = self.bound_arguments(positional_arguments(call, function))?;
+            let arguments = self.check_arguments(positional_arguments(call, function))?;
             return Ok(self
                 .helper_body_arms(function, Reader::Writer, arguments.as_deref())?
                 .filter(|arms| arms.iter().all(|arm| arm.outputs.len() == 1))
@@ -2645,6 +2738,125 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         };
         Ok(Some(HelperArms::new(&self.key_columns, items, arms)))
+    }
+
+    /// The arms of the helper an `EXISTS` over `query` calls with key
+    /// columns, each drawing a key column from the column of a row it reads
+    /// that its filters equate with the column's [`written_key`]. The query
+    /// selects from that call alone and filters, groups and aggregates
+    /// nothing, so it finds a row exactly where an arm yields one.
+    fn exists_arms(&self, query: &Query) -> Result<Option<HelperArms<'a, DB>>, LookupError> {
+        let Some(select) = witnessed(query).filter(|_| query.with.is_none()) else {
+            return Ok(None);
+        };
+        let [from] = select.from.as_slice() else {
+            return Ok(None);
+        };
+        if !from.joins.is_empty() || !filters_nothing(select) {
+            return Ok(None);
+        }
+        let Some(call) = WrittenCall::relation(&from.relation) else {
+            return Ok(None);
+        };
+        let Some(function) = called(self.database, call)?.filter(|function| function.returns_set())
+        else {
+            return Ok(None);
+        };
+        let Some(arguments) = self
+            .check_arguments(relation_arguments(&from.relation, function))?
+            .filter(|arguments| {
+                arguments
+                    .iter()
+                    .any(|argument| written_key_position(argument).is_some())
+            })
+        else {
+            return Ok(None);
+        };
+        let Some(arms) = self
+            .helper_body_arms(function, Reader::Writer, Some(&arguments))?
+            .filter(|arms| arms.iter().all(|arm| arm.witnessed))
+        else {
+            return Ok(None);
+        };
+        let items: Vec<Expr> = self
+            .key_columns
+            .iter()
+            .map(|column| Expr::Identifier(Ident::with_quote('"', column.as_ref())))
+            .collect();
+        let arms = arms
+            .into_iter()
+            .map(|arm| Arm {
+                outputs: self.key_origins(&arm),
+                calls: Vec::new(),
+                drawn_calls: Vec::new(),
+                ..arm
+            })
+            .collect();
+        Ok(Some(HelperArms::new(&self.key_columns, &items, arms)))
+    }
+
+    /// The origin of each key column in `arm`, an arm of a helper the check
+    /// passes the [`written_key`] of key columns: the column of a row of the
+    /// arm one of its facts equates with that key, as
+    /// [`Self::equated_key`] reads it.
+    fn key_origins(&self, arm: &Arm<'a, DB>) -> Vec<Origin> {
+        (0..self.key_columns.len())
+            .map(|position| {
+                arm.rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, row)| {
+                        row.facts
+                            .iter()
+                            .chain(row.either_facts())
+                            .find_map(|fact| self.equated_key(fact, position))
+                            .map(|column| Origin {
+                                row: Some((index, column)),
+                                members: Vec::new(),
+                            })
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The stored name of the column `condition`, stated of the columns of
+    /// one row, holds equal to the [`written_key`] of the key column at
+    /// `position` wherever the check looks the key up: by an equality among
+    /// its conjuncts, or in every arm of one but those testing that key `IS
+    /// NULL` under a check that `NULL` skips.
+    fn equated_key(&self, condition: &Expr, position: usize) -> Option<String> {
+        conjuncts(condition).into_iter().find_map(|conjunct| {
+            let arms = disjuncts(conjunct);
+            if arms.len() < 2 {
+                return equated(conjunct).into_iter().find_map(|(left, right)| {
+                    [(left, right), (right, left)]
+                        .into_iter()
+                        .find(|(column, key)| {
+                            is_column(column) && written_key_position(key) == Some(position)
+                        })
+                        .and_then(|(column, _)| stored_name(column))
+                        .map(Cow::into_owned)
+                });
+            }
+            let mut held = None;
+            for arm in arms {
+                if self.null_skips
+                    && conjuncts(arm).into_iter().any(|conjunct| {
+                        matches!(unnest(conjunct), Expr::IsNull { expr, .. }
+                            if written_key_position(expr) == Some(position))
+                    })
+                {
+                    continue;
+                }
+                let column = self.equated_key(arm, position)?;
+                if held.as_ref().is_some_and(|held| *held != column) {
+                    return None;
+                }
+                held = Some(column);
+            }
+            held
+        })
     }
 
     /// The arms of `select`, read by `reader`, or `None` when one of its
@@ -2741,6 +2953,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             origin
         };
         let drawn = drawn_positions(sources, &projected);
+        let witnessed = yields_per_row(select);
         Ok(Some(match helper {
             None => vec![Arm {
                 outputs: projected.iter().map(|entry| origin(entry, None)).collect(),
@@ -2748,6 +2961,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 drawn_calls: drawn_calls(sources, &drawn, reader, None),
                 rows,
                 equal,
+                witnessed,
             }],
             Some(arms) => arms
                 .into_iter()
@@ -2760,6 +2974,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                     drawn_calls: drawn_calls(sources, &drawn, reader, Some(&arm)),
                     rows: arm.rows,
                     equal: arm.equal,
+                    witnessed: witnessed && arm.witnessed,
                 })
                 .collect(),
         }))
@@ -3716,17 +3931,29 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         query: &Query,
         reader: Reader,
     ) -> Result<Option<Vec<Arm<'a, DB>>>, LookupError> {
-        let Some(with) = &query.with else {
-            return self.set_arms(&query.body, reader);
+        let arms = match &query.with {
+            None => self.set_arms(&query.body, reader)?,
+            Some(with) => {
+                let Some(items) = plain_items(with) else {
+                    return Ok(None);
+                };
+                let depth = self.items.borrow().len();
+                self.items.borrow_mut().extend(items);
+                let arms = self.set_arms(&query.body, reader);
+                self.items.borrow_mut().truncate(depth);
+                arms?
+            }
         };
-        let Some(items) = plain_items(with) else {
-            return Ok(None);
-        };
-        let depth = self.items.borrow().len();
-        self.items.borrow_mut().extend(items);
-        let arms = self.set_arms(&query.body, reader);
-        self.items.borrow_mut().truncate(depth);
-        arms
+        // An aggregate the `ORDER BY` calls yields a row where none is read.
+        let ordered = query.order_by.is_some();
+        Ok(arms.map(|arms| {
+            arms.into_iter()
+                .map(|arm| Arm {
+                    witnessed: arm.witnessed && !ordered,
+                    ..arm
+                })
+                .collect()
+        }))
     }
 
     /// The arms of the plain `WITH` item `item` at `index` among the items
@@ -3848,9 +4075,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }
     }
 
-    /// `arguments`, when there are some and each is one
-    /// [`HelperSets::is_invariant`] admits, which the called body may read
-    /// in place of its parameter.
+    /// `arguments`, when there are some and each is one [`Self::binds`],
+    /// which the called body may read in place of its parameter.
     fn bound_arguments(
         &self,
         arguments: Option<Vec<&Expr>>,
@@ -3859,11 +4085,42 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(None);
         };
         for argument in &arguments {
-            if !self.sets.is_invariant(argument)? {
+            if !self.binds(argument)? {
                 return Ok(None);
             }
         }
         Ok(Some(arguments.into_iter().cloned().collect()))
+    }
+
+    /// [`Self::bound_arguments`] for `arguments` a check passes, each key
+    /// column among them, bare or qualified, written as its
+    /// [`written_key`].
+    fn check_arguments(
+        &self,
+        arguments: Option<Vec<&Expr>>,
+    ) -> Result<Option<Vec<Expr>>, LookupError> {
+        let Some(arguments) = arguments else {
+            return Ok(None);
+        };
+        let mut bound = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let key = stored_name(argument)
+                .and_then(|name| self.key_columns.iter().position(|column| *column == name));
+            bound.push(match key {
+                Some(position) => written_key(position),
+                None if self.binds(argument)? => argument.clone(),
+                None => return Ok(None),
+            });
+        }
+        Ok(Some(bound))
+    }
+
+    /// Whether the body of a helper may read `argument` in place of its
+    /// parameter, as it may a [`written_key`], which stands for one value
+    /// throughout the check, and an argument [`HelperSets::is_invariant`]
+    /// admits.
+    fn binds(&self, argument: &Expr) -> Result<bool, LookupError> {
+        Ok(written_key_position(argument).is_some() || self.sets.is_invariant(argument)?)
     }
 }
 
@@ -4901,4 +5158,24 @@ fn positions(columns: &[Cow<'_, str>], expression: &Expr) -> u64 {
         .enumerate()
         .filter(|(_, column)| names_cast_column(expression, column))
         .fold(0, |mask, (position, _)| mask | 1 << position)
+}
+
+const WRITTEN_KEY: &str = "$written key ";
+
+/// The value a check passes a helper for the key column at `position`, a
+/// placeholder no parsed statement holds, which the helper's body reads as
+/// one unknown value.
+fn written_key(position: usize) -> Expr {
+    Expr::Value(Value::Placeholder(format!("{WRITTEN_KEY}{position}")).into())
+}
+
+/// The position of the key column `expression` is the [`written_key`] of.
+fn written_key_position(expression: &Expr) -> Option<usize> {
+    let Expr::Value(value) = unnest(expression) else {
+        return None;
+    };
+    let Value::Placeholder(placeholder) = &value.value else {
+        return None;
+    };
+    placeholder.strip_prefix(WRITTEN_KEY)?.parse().ok()
 }
