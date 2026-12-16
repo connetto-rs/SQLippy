@@ -45,8 +45,8 @@ use crate::{
         NonFiniteNumberAllowed, NonSnakeCaseColumnName, NonSnakeCaseTableName,
         NonminimalBooleanExpression, NonterminatingRecursiveCte, NotInNullList,
         NotInNullableSubquery, NotInSubquery, NullComparison, NullCredentialRead, NullOnlyCheck,
-        NullableCompositeForeignKey, NullableConcatenation, NullableTenantKey,
-        NullableUniqueColumn, NumberedColumns, OffsetPaging, OneToManyEdgeTable,
+        NullableAttributeGroup, NullableCompositeForeignKey, NullableConcatenation,
+        NullableTenantKey, NullableUniqueColumn, NumberedColumns, OffsetPaging, OneToManyEdgeTable,
         OrderedSetAsDisjunction, OuterColumnCapture, OverlyComplexBooleanExpression,
         OwnerRightsView, OwnerRightsViewExposed, ParallelTables, PlpgsqlAmbiguousName,
         PluralColumnName, PolicyExpressionDefeatsIndex, PolicyReadCycle,
@@ -218,7 +218,7 @@ impl<DB: DatabaseLike + 'static> Default for DefaultConstrainer<DB> {
 
 /// Registers every built-in table rule at its group's default level.
 fn register_table_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let table_rules: [Box<dyn TableRule<Database = DB>>; 73] = [
+    let table_rules: [Box<dyn TableRule<Database = DB>>; 74] = [
         Box::new(AlwaysRaisingExpression::default()),
         Box::new(TimeDependentCheck::default()),
         Box::new(PrefixRedundantIndex::default()),
@@ -283,6 +283,7 @@ fn register_table_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
         Box::new(SuperkeyPrimaryKey::default()),
         Box::new(OneToManyEdgeTable::default()),
         Box::new(MixedMultivaluedFacts::default()),
+        Box::new(NullableAttributeGroup::default()),
         Box::new(UniqueKeyExistenceOracle::default()),
         Box::new(NullCredentialRead::default()),
         Box::new(NullableTenantKey::default()),
