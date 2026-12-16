@@ -338,7 +338,9 @@ fn conversions_are_reported_wherever_the_schema_writes_them() {
              CREATE FUNCTION f(n INT4) RETURNS SETOF INT4 LANGUAGE sql
                AS $$ SELECT id FROM t WHERE big = n $$;
              CREATE FUNCTION g(n INT8) RETURNS VOID LANGUAGE sql
-               AS $$ UPDATE t SET id = n $$;"
+               AS $$ UPDATE t SET id = n $$;
+             CREATE FUNCTION h(INT8) RETURNS VOID LANGUAGE sql
+               AS $$ UPDATE t SET id = $1 $$;"
         ),
         [
             format!("View 'v' uses `id = big`, whose operands are `int4` and `int8`, {PROBLEM}."),
@@ -353,6 +355,9 @@ fn conversions_are_reported_wherever_the_schema_writes_them() {
             ),
             format!(
                 "Function 'g(INT8)' uses `n` stored in column `id`, which converts it from `int8` to `int4`, {PROBLEM}."
+            ),
+            format!(
+                "Function 'h(INT8)' uses `$1` stored in column `id`, which converts it from `int8` to `int4`, {PROBLEM}."
             ),
         ]
     );
