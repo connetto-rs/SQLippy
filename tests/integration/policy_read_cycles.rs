@@ -377,6 +377,72 @@ fn a_policy_call_reading_back_into_the_table_recurses_as_the_role_the_function_r
     }
 }
 
+/// Measured on PostgreSQL 18.7 as `writer`. Each write reporting nothing here
+/// ran without recursion, and the control failed with `stack depth limit
+/// exceeded`.
+#[test]
+fn a_call_applies_only_select_policies_of_the_table_it_reads() {
+    let schema = |policies: &str| {
+        parse(&format!(
+            "CREATE ROLE writer;
+             CREATE TABLE allowed (id INT PRIMARY KEY);
+             CREATE TABLE t (id INT PRIMARY KEY, v INT);
+             CREATE TABLE u (id INT PRIMARY KEY);
+             ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE u ENABLE ROW LEVEL SECURITY;
+             CREATE FUNCTION known_t(x INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+               AS 'SELECT EXISTS (SELECT 1 FROM public.t WHERE t.id = x)';
+             CREATE FUNCTION known_u(x INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+               AS 'SELECT EXISTS (SELECT 1 FROM public.u WHERE u.id = x)';
+             {policies}"
+        ))
+    };
+    let read = "CREATE POLICY t_read ON t FOR SELECT TO writer
+                  USING (id IN (SELECT id FROM allowed));";
+    let cases = [
+        (
+            format!(
+                "{read} CREATE POLICY t_insert ON t FOR INSERT TO writer
+                   WITH CHECK (id = 1 OR public.known_t(id - 1));"
+            ),
+            vec![],
+        ),
+        (
+            format!(
+                "{read} CREATE POLICY t_update ON t FOR UPDATE TO writer USING (public.known_t(id - 1));
+                 CREATE POLICY t_delete ON t FOR DELETE TO writer USING (public.known_t(id - 1));"
+            ),
+            vec![],
+        ),
+        (
+            format!(
+                "{read} CREATE POLICY u_read ON u FOR SELECT TO writer USING (id IN (SELECT id FROM t));
+                 CREATE POLICY t_insert ON t FOR INSERT TO writer
+                   WITH CHECK (id = 1 OR public.known_u(id - 1));"
+            ),
+            vec![],
+        ),
+        (
+            "CREATE POLICY t_read ON t FOR SELECT TO writer USING (public.known_t(id));
+             CREATE POLICY t_insert ON t FOR INSERT TO writer
+               WITH CHECK (id = 1 OR public.known_t(id - 1));"
+                .to_owned(),
+            vec![(
+                "function_mediated_policy_cycle".to_owned(),
+                Level::Warn,
+                vec!["t.t_read".to_owned()],
+            )],
+        ),
+    ];
+    for (policies, expected) in cases {
+        assert_eq!(
+            cycles(&cycle_rules(), &schema(&policies)),
+            expected,
+            "{policies}"
+        );
+    }
+}
+
 #[test]
 fn a_call_cycle_over_roles_the_schema_keeps_apart_is_reported_as_latent() {
     let database = parse(
