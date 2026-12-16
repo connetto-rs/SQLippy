@@ -77,7 +77,10 @@ fn row_independent_calls_outside_sublinks_are_reported_once_each() {
             ("auth.uid()".to_owned(), false),
             ("auth.uid()".to_owned(), false),
             ("current_setting('app.user_id', true)".to_owned(), false),
-            ("current_setting('app.user_id', true)".to_owned(), false),
+            (
+                "lower(current_setting('app.user_id', true))".to_owned(),
+                false
+            ),
         ]
     );
 }
@@ -95,6 +98,20 @@ fn only_a_volatile_call_postgresql_cannot_inline_is_said_to_block_an_index() {
             ("auth.uid_sublink()".to_owned(), true),
             ("auth.uid_volatile()".to_owned(), true),
         ]
+    );
+}
+
+#[test]
+fn an_immutable_call_over_a_volatile_operator_is_reported_as_volatile() {
+    assert_eq!(
+        calls(
+            "CREATE SCHEMA app;
+             CREATE FUNCTION app.toss(a INT, b INT) RETURNS INT LANGUAGE sql VOLATILE AS 'SELECT a + b';
+             CREATE OPERATOR app.<?> (LEFTARG = INT, RIGHTARG = INT, FUNCTION = app.toss);
+             CREATE FUNCTION auth.label(n INT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS 'SELECT n::text';
+             CREATE POLICY tossed ON docs USING (owner = auth.label(1 OPERATOR(app.<?>) 1));",
+        ),
+        [("auth.label(1 OPERATOR(app.<?>) 1)".to_owned(), true)]
     );
 }
 

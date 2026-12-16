@@ -630,6 +630,11 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
             return Ok(None);
         }
         self.with_type(value, |value_type| {
+            // An untyped parameter takes its type from where it is read, so
+            // nothing converts it.
+            if literal.is_none() && matches!(value_type, OperandType::UntypedLiteral) {
+                return None;
+            }
             let source = known_name(value_type);
             if literal.is_none() && accepted(self.database, source, steps, target) {
                 return None;

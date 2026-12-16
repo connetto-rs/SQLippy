@@ -114,6 +114,10 @@ fn a_where_no_index_can_serve_is_reported() {
                 &["team_id = score"],
             ),
             ("SELECT id FROM users WHERE team_id = 7", &[]),
+            (
+                "SELECT id FROM users WHERE team_id = (random() * 10)::INT",
+                &["team_id = (random() * 10)::INT"],
+            ),
             ("SELECT id FROM users WHERE lower(name) = $1", &[]),
             ("SELECT id FROM users WHERE (upper(handle)) = $1", &[]),
             ("SELECT id FROM users WHERE lower($1) = email", &[]),

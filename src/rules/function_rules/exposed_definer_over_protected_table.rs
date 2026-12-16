@@ -87,6 +87,7 @@ use crate::{
         table_rules::redundant_term::{assumed, guaranteed_checks},
         trigger_support::stored,
         type_support::user_type_named,
+        volatility_support::runs_volatile_in,
         walk_support::holds_subquery,
     },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
@@ -9583,23 +9584,17 @@ fn reached<'a, DB: DatabaseLike>(
         .map(Iterator::collect)
 }
 
-/// Whether `value` calls a function that may be `VOLATILE`, whose result a
-/// policy evaluating the call again need not see.
+/// Whether `value`, which reads no column, may run a `VOLATILE` function,
+/// whose result a policy evaluating the call again need not see. A value
+/// whose names do not bind counts as running one.
 fn calls_volatile<DB: DatabaseLike>(database: &DB, value: &Expr) -> bool {
-    walk_expressions(value, |expression| match expression {
-        Expr::Function(call)
-            if !reached(database, call).is_some_and(|functions| {
-                !functions.is_empty()
-                    && functions
-                        .iter()
-                        .all(|function| function.volatility() != FunctionBehavior::Volatile)
-            }) =>
-        {
-            ControlFlow::Break(())
-        }
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
+    runs_volatile_in(
+        database,
+        &ExpressionScope::Empty,
+        IdentifierCase::Folded,
+        value,
+    )
+    .unwrap_or(true)
 }
 
 /// Whether every name `value` holds means alike wherever it is written: it

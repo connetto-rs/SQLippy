@@ -148,6 +148,24 @@ fn upper_bounds_by_the_current_time_and_immutable_checks_pass() {
 }
 
 #[test]
+fn checks_through_a_volatile_or_stable_operator_are_reported() {
+    let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
+    for behavior in ["VOLATILE", "STABLE"] {
+        let found = findings(
+            &constrainer,
+            "time_dependent_check",
+            &format!(
+                "CREATE SCHEMA app;
+                 CREATE FUNCTION app.toss(a INT, b INT) RETURNS INT LANGUAGE sql {behavior} AS 'SELECT a + b';
+                 CREATE OPERATOR app.<?> (LEFTARG = INT, RIGHTARG = INT, FUNCTION = app.toss);
+                 CREATE TABLE t (x INT, CHECK (x OPERATOR(app.<?>) 1 > 0));"
+            ),
+        );
+        assert_eq!(found.len(), 1, "{behavior}: {found:?}");
+    }
+}
+
+#[test]
 fn immutable_user_clocks_do_not_make_checks_time_dependent() {
     let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
     for name in [

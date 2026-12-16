@@ -19,11 +19,12 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
+use sqlparser_expr_eval::Volatility;
 
 use super::{
     function_body_support::parameter,
     policy_support::sql_set_body,
-    volatility_support::runs_volatile_in,
+    volatility_support::volatility_in,
     walk_support::{stop_on, stopped},
 };
 
@@ -90,12 +91,11 @@ fn named<'db, DB: DatabaseLike>(
 }
 
 /// Finds a term that keeps PostgreSQL from inlining an expression body: a
-/// sublink, an aggregate, a window function or a set-returning call, a call
-/// an `IMMUTABLE` function may not make, and, for a `STRICT` function, a
+/// sublink, an aggregate, a window function or a set-returning call, and,
+/// for a `STRICT` function, a call the schema does not declare or a
 /// construct that does not return `NULL` on a `NULL` input.
 struct Showstopper<'db, DB: DatabaseLike> {
     database: &'db DB,
-    immutable: bool,
     strict: bool,
 }
 
@@ -108,12 +108,11 @@ impl<DB: DatabaseLike> Showstopper<'_, DB> {
                 }
                 let reached = named(self.database, call);
                 if reached.is_empty() {
-                    return Ok(self.immutable || self.strict);
+                    return Ok(self.strict);
                 }
                 for function in reached {
                     if function.returns_set()
                         || function.kind(self.database)? != FunctionKind::Normal
-                        || (self.immutable && function.volatility() != FunctionBehavior::Immutable)
                         || (self.strict
                             && function.null_input_behavior()
                                 == FunctionCalledOnNull::CalledOnNullInput)
@@ -230,23 +229,23 @@ pub(crate) fn inlined_in_expression<DB: DatabaseLike>(
         },
         (None, _) => return Ok(false),
     };
-    let volatility = function.volatility();
     let strict = function.null_input_behavior() != FunctionCalledOnNull::CalledOnNullInput;
-    if volatility != FunctionBehavior::Volatile
-        && runs_volatile_in(
+    let declared = match function.volatility() {
+        FunctionBehavior::Immutable => Volatility::Immutable,
+        FunctionBehavior::Stable => Volatility::Stable,
+        FunctionBehavior::Volatile => Volatility::Volatile,
+    };
+    if declared != Volatility::Volatile
+        && volatility_in(
             database,
             &ExpressionScope::FunctionBody(function),
             IdentifierCase::Folded,
             expression,
-        )?
+        )? > declared
     {
         return Ok(false);
     }
-    let mut showstopper = Showstopper {
-        database,
-        immutable: volatility == FunctionBehavior::Immutable,
-        strict,
-    };
+    let mut showstopper = Showstopper { database, strict };
     if stopped(walk(expression, &mut showstopper))? {
         return Ok(false);
     }

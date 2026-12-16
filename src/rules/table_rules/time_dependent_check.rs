@@ -4,10 +4,12 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
+    structs::{ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{CheckConstraintLike, DatabaseLike, FunctionLike, TableLike},
     utils::walk::walk,
 };
 use sqlparser::ast::{Expr, FunctionArguments, FunctionBehavior, Visitor};
+use sqlparser_expr_eval::Volatility;
 
 use crate::{
     engine::Engine,
@@ -17,21 +19,64 @@ use crate::{
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
-/// Finds the calls of a check whose result can change over time, apart from
-/// clocks bounding a value from above.
-struct Changing<'a, 'db, DB: DatabaseLike> {
+/// Whether an expression directly under the walked node may change between
+/// evaluations with equal inputs.
+struct ChangingChild<'c, 'q, 'db, DB: DatabaseLike> {
+    context: &'c ExpressionContext<'q, 'db, DB>,
+    depth: usize,
+}
+
+impl<DB: DatabaseLike> Visitor for ChangingChild<'_, '_, '_, DB> {
+    type Break = Option<LookupError>;
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        if self.depth == 1 {
+            match self.context.function_volatility(expression) {
+                Ok(Volatility::Immutable) => {}
+                Ok(_) => return ControlFlow::Break(None),
+                Err(error) => return ControlFlow::Break(Some(error)),
+            }
+        }
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, _expression: &Expr) -> ControlFlow<Self::Break> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+}
+
+/// Finds the calls, operators and conversions of a check whose result can
+/// change over time, apart from clocks bounding a value from above.
+struct Changing<'a, 'c, 'q, 'db, DB: DatabaseLike> {
     database: &'db DB,
     check: &'a DB::CheckConstraint,
+    context: &'c ExpressionContext<'q, 'db, DB>,
     exempt: Vec<*const Expr>,
     found: Vec<String>,
 }
 
-impl<DB: DatabaseLike> Changing<'_, '_, DB> {
+impl<DB: DatabaseLike> Changing<'_, '_, '_, '_, DB> {
     /// Whether a call can return another result later for the same
-    /// arguments.
+    /// arguments, or an operator or conversion that no expression under it
+    /// makes changing can.
     fn changes(&self, expression: &Expr) -> Result<bool, LookupError> {
         let Expr::Function(call) = expression else {
-            return Ok(false);
+            if self.context.function_volatility(expression)? == Volatility::Immutable {
+                return Ok(false);
+            }
+            return match walk(
+                expression,
+                &mut ChangingChild {
+                    context: self.context,
+                    depth: 0,
+                },
+            ) {
+                ControlFlow::Continue(()) => Ok(true),
+                ControlFlow::Break(None) => Ok(false),
+                ControlFlow::Break(Some(error)) => Err(error),
+            };
         };
         if is_clock(expression, Engine::of(self.database)) {
             return Ok(true);
@@ -46,7 +91,7 @@ impl<DB: DatabaseLike> Changing<'_, '_, DB> {
     }
 }
 
-impl<DB: DatabaseLike> Visitor for Changing<'_, '_, DB> {
+impl<DB: DatabaseLike> Visitor for Changing<'_, '_, '_, '_, DB> {
     type Break = LookupError;
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
@@ -72,7 +117,8 @@ impl<DB: DatabaseLike> Visitor for Changing<'_, '_, DB> {
 ///
 /// The rule reports a call to a function reading the current time, to a
 /// `VOLATILE` built-in such as `random()`, or to a user function that is not
-/// `IMMUTABLE`. A clock bounding a value from above, optionally with a
+/// `IMMUTABLE`, and an operator or conversion running such a function over
+/// operands that do not change. A clock bounding a value from above, optionally with a
 /// constant tolerance, is exempt: once such a check holds it holds forever.
 ///
 /// # Example
@@ -136,13 +182,21 @@ impl<DB: DatabaseLike> TableRule for TimeDependentCheck<DB> {
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
         for check in table.check_constraints(database)? {
+            let expression = check.expression(database);
+            let context = ExpressionContext::for_expression(
+                expression,
+                &ExpressionScope::Table(table),
+                database,
+                IdentifierCase::Folded,
+            )?;
             let mut changing = Changing {
                 database,
                 check,
+                context: &context,
                 exempt: Vec::new(),
                 found: Vec::new(),
             };
-            walk(check.expression(database), &mut changing)
+            walk(expression, &mut changing)
                 .break_value()
                 .map_or(Ok(()), Err)?;
             if changing.found.is_empty() {

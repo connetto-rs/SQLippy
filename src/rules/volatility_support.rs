@@ -1,5 +1,5 @@
-//! Finds whether evaluating a node may run a function PostgreSQL may evaluate
-//! to another value on each call.
+//! Finds how far the functions evaluating a node let its value change between
+//! evaluations with equal inputs.
 
 use std::ops::ControlFlow;
 
@@ -16,6 +16,7 @@ use sqlparser_expr_eval::Volatility;
 struct Outermost<'c, 'q, 'db, DB: DatabaseLike> {
     context: &'c ExpressionContext<'q, 'db, DB>,
     depth: usize,
+    volatility: Volatility,
 }
 
 impl<DB: DatabaseLike> Visitor for Outermost<'_, '_, '_, DB> {
@@ -24,8 +25,11 @@ impl<DB: DatabaseLike> Visitor for Outermost<'_, '_, '_, DB> {
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
         if self.depth == 0 {
             match self.context.function_volatility(expression) {
-                Ok(Volatility::Volatile) => return ControlFlow::Break(None),
-                Ok(_) => {}
+                Ok(Volatility::Volatile) => {
+                    self.volatility = Volatility::Volatile;
+                    return ControlFlow::Break(None);
+                }
+                Ok(volatility) => self.volatility = self.volatility.max(volatility),
                 Err(error) => return ControlFlow::Break(Some(error)),
             }
         }
@@ -39,10 +43,47 @@ impl<DB: DatabaseLike> Visitor for Outermost<'_, '_, '_, DB> {
     }
 }
 
+/// The volatility of the most volatile function evaluating `node`, a node of
+/// `context`'s root, directly or through an operator, a written cast or a
+/// conversion the catalog inserts. A call or operator the schema does not
+/// declare reads as `VOLATILE`.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading an expression of `node`.
+pub(crate) fn volatility<DB: DatabaseLike, V: Walk + ?Sized>(
+    context: &ExpressionContext<'_, '_, DB>,
+    node: &V,
+) -> Result<Volatility, LookupError> {
+    let mut outermost = Outermost {
+        context,
+        depth: 0,
+        volatility: Volatility::Immutable,
+    };
+    match walk(node, &mut outermost) {
+        ControlFlow::Continue(()) | ControlFlow::Break(None) => Ok(outermost.volatility),
+        ControlFlow::Break(Some(error)) => Err(error),
+    }
+}
+
+/// [`volatility`] for `expression` written under `scope`, its names compared
+/// under `case`.
+///
+/// # Errors
+///
+/// Returns the lookup errors binding or reading `expression`.
+pub(crate) fn volatility_in<DB: DatabaseLike>(
+    database: &DB,
+    scope: &ExpressionScope<'_, '_, DB>,
+    case: IdentifierCase,
+    expression: &Expr,
+) -> Result<Volatility, LookupError> {
+    let context = ExpressionContext::for_expression(expression, scope, database, case)?;
+    volatility(&context, expression)
+}
+
 /// Whether evaluating `node`, a node of `context`'s root, may run a
-/// `VOLATILE` function, directly or through an operator, a written cast or a
-/// conversion the catalog inserts, a call or operator the schema does not
-/// declare included.
+/// `VOLATILE` function, as [`volatility`] reads it.
 ///
 /// # Errors
 ///
@@ -51,11 +92,7 @@ pub(crate) fn runs_volatile<DB: DatabaseLike, V: Walk + ?Sized>(
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
 ) -> Result<bool, LookupError> {
-    match walk(node, &mut Outermost { context, depth: 0 }) {
-        ControlFlow::Continue(()) => Ok(false),
-        ControlFlow::Break(None) => Ok(true),
-        ControlFlow::Break(Some(error)) => Err(error),
-    }
+    Ok(volatility(context, node)? == Volatility::Volatile)
 }
 
 /// [`runs_volatile`] for `expression` written under `scope`, its names
@@ -70,6 +107,5 @@ pub(crate) fn runs_volatile_in<DB: DatabaseLike>(
     case: IdentifierCase,
     expression: &Expr,
 ) -> Result<bool, LookupError> {
-    let context = ExpressionContext::for_expression(expression, scope, database, case)?;
-    runs_volatile(&context, expression)
+    Ok(volatility_in(database, scope, case, expression)? == Volatility::Volatile)
 }
