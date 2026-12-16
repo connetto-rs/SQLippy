@@ -610,7 +610,7 @@ fn reads_beneath<DB: DatabaseLike, V: ViewLike<DB = DB>>(
                     || (owner_rights && reads_beneath(database, inner, caller, true)?)
             }
             Relation::MaterializedView(inner) => selects_every_output(database, inner, caller)?,
-            Relation::Sequence(_) => false,
+            Relation::Sequence(sequence) => sequence.privileges(acting(caller), database)?.select,
         };
         if !readable {
             return Ok(false);

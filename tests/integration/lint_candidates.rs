@@ -159,6 +159,18 @@ fn filtering_views_whose_callers_read_the_hidden_rows_directly_are_not_reported(
         "CREATE VIEW private.inner_view WITH (security_invoker = true) AS SELECT * FROM private.open;
          CREATE VIEW private.v AS SELECT * FROM private.inner_view WHERE kind <> '';
          GRANT SELECT ON private.open, private.v TO app;",
+        "CREATE VIEW private.inner_view (id, kind) AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT (id, kind) ON private.inner_view TO app; GRANT SELECT ON private.v TO app;",
+        "CREATE MATERIALIZED VIEW private.stored AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v AS SELECT * FROM private.stored WHERE kind <> '';
+         GRANT SELECT ON private.stored, private.v TO app;",
+        "CREATE FOREIGN TABLE private.remote (id INT, kind TEXT) SERVER archive;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.remote WHERE kind <> '';
+         GRANT SELECT ON private.remote, private.v TO app;",
+        "CREATE SEQUENCE private.counter;
+         CREATE VIEW private.v AS SELECT last_value FROM private.counter WHERE is_called;
+         GRANT SELECT ON private.counter, private.v TO app;",
     ] {
         assert_eq!(barrier_findings(sql), Vec::<String>::new(), "{sql}");
     }
@@ -179,6 +191,15 @@ fn filtering_views_hiding_rows_their_callers_cannot_read_directly_are_reported()
         "CREATE VIEW private.inner_view WITH (security_invoker = true) AS SELECT * FROM private.guarded;
          CREATE VIEW private.v AS SELECT * FROM private.inner_view WHERE kind <> '';
          GRANT SELECT ON private.guarded, private.inner_view, private.v TO app;",
+        "CREATE VIEW private.inner_view (id, kind) AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT (id) ON private.inner_view TO app; GRANT SELECT ON private.v TO app;",
+        "CREATE FOREIGN TABLE private.remote (id INT, kind TEXT) SERVER archive;
+         CREATE VIEW private.v AS SELECT * FROM private.remote WHERE kind <> '';
+         GRANT SELECT ON private.remote, private.v TO app;",
+        "CREATE SEQUENCE private.counter;
+         CREATE VIEW private.v AS SELECT last_value FROM private.counter WHERE is_called;
+         GRANT SELECT ON private.v TO app;",
     ] {
         assert_eq!(barrier_findings(sql), ["v"], "{sql}");
     }
