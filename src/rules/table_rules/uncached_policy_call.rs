@@ -4,16 +4,21 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
+    structs::{ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
     utils::walk::walk,
 };
 use sqlparser::ast::{Expr, FunctionArguments, FunctionBehavior, Query, Visitor};
+use sqlparser_expr_eval::Volatility;
 
 use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{inline_support::inlined_in_expression, policy_support::walked_clauses},
+    rules::{
+        inline_support::inlined_in_expression, policy_support::walked_clauses,
+        volatility_support::volatility,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -39,16 +44,17 @@ struct Finding {
 }
 
 /// Collects the outermost calls outside sublinks whose arguments read no
-/// column and whose functions are not all `IMMUTABLE`.
-struct RowIndependentCalls<'db, DB: DatabaseLike> {
+/// column and whose functions or arguments are not all `IMMUTABLE`.
+struct RowIndependentCalls<'c, 'q, 'db, DB: DatabaseLike> {
     database: &'db DB,
     policy: &'db DB::Policy,
+    context: &'c ExpressionContext<'q, 'db, DB>,
     depth: usize,
     within: Option<*const Expr>,
     findings: Vec<Finding>,
 }
 
-impl<DB: DatabaseLike> RowIndependentCalls<'_, DB> {
+impl<DB: DatabaseLike> RowIndependentCalls<'_, '_, '_, DB> {
     fn call(&mut self, expression: &Expr) -> Result<(), LookupError> {
         let Expr::Function(call) = expression else {
             return Ok(());
@@ -74,6 +80,9 @@ impl<DB: DatabaseLike> RowIndependentCalls<'_, DB> {
                 }
             }
         }
+        let arguments = volatility(self.context, &call.args)?;
+        immutable &= arguments == Volatility::Immutable;
+        volatile |= arguments == Volatility::Volatile;
         if !reached || !immutable {
             self.within = Some(std::ptr::from_ref(expression));
             self.findings.push(Finding {
@@ -85,7 +94,7 @@ impl<DB: DatabaseLike> RowIndependentCalls<'_, DB> {
     }
 }
 
-impl<DB: DatabaseLike> Visitor for RowIndependentCalls<'_, DB> {
+impl<DB: DatabaseLike> Visitor for RowIndependentCalls<'_, '_, '_, DB> {
     type Break = LookupError;
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<LookupError> {
@@ -123,8 +132,8 @@ impl<DB: DatabaseLike> Visitor for RowIndependentCalls<'_, DB> {
 /// Wrapped as `(SELECT call)`, the planner evaluates it once per statement as
 /// an initPlan, and a set-returning call tested as `x IN (SELECT * FROM call)`
 /// is evaluated once into a hash table. Built-in calls such as
-/// `current_setting` count, calls to `IMMUTABLE` functions are folded by the
-/// planner and do not, and the SQL value functions written without
+/// `current_setting` count, calls to `IMMUTABLE` functions over `IMMUTABLE`
+/// arguments are folded by the planner and do not, and the SQL value functions written without
 /// parentheses (`current_user`) do not. A `VOLATILE` call that PostgreSQL
 /// cannot inline also keeps an index from serving the comparison.
 ///
@@ -209,9 +218,16 @@ impl<DB: DatabaseLike> TableRule for UncachedPolicyCall<DB> {
                 let Some(expression) = expression else {
                     continue;
                 };
+                let context = ExpressionContext::for_expression(
+                    expression,
+                    &ExpressionScope::Table(table),
+                    database,
+                    IdentifierCase::Folded,
+                )?;
                 let mut calls = RowIndependentCalls {
                     database,
                     policy,
+                    context: &context,
                     depth: 0,
                     within: None,
                     findings: Vec::new(),

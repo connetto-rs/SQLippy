@@ -5,7 +5,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 /// Returns the rule's findings through the public constrainer.
 fn findings(clause: &str, behavior: &str) -> usize {
     let schema = format!(
-        "CREATE ROLE authenticated; CREATE TABLE docs(owner_id INT); ALTER TABLE docs ENABLE ROW LEVEL SECURITY; CREATE FUNCTION can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql {behavior} AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE FUNCTION changing() RETURNS INT LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN 1; END $$; CREATE POLICY own ON docs TO authenticated {clause};"
+        "CREATE ROLE authenticated; CREATE SCHEMA app; CREATE FUNCTION app.toss(a INT, b INT) RETURNS INT LANGUAGE sql VOLATILE AS 'SELECT a + b'; CREATE OPERATOR app.<?> (LEFTARG = INT, RIGHTARG = INT, FUNCTION = app.toss); CREATE TABLE docs(owner_id INT); ALTER TABLE docs ENABLE ROW LEVEL SECURITY; CREATE FUNCTION can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql {behavior} AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE FUNCTION changing() RETURNS INT LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN 1; END $$; CREATE POLICY own ON docs TO authenticated {clause};"
     );
     let database = ParserDB::parse::<PostgreSqlDialect>(&schema).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = RepeatedPolicyCall::default().into();
@@ -68,6 +68,13 @@ fn volatile_calls_and_arguments_pass() {
     assert_eq!(
         findings(
             "USING(can_read(owner_id + random()::int) AND can_read(owner_id + random()::int))",
+            "STABLE"
+        ),
+        0
+    );
+    assert_eq!(
+        findings(
+            "USING(can_read(owner_id OPERATOR(app.<?>) 1) AND can_read(owner_id OPERATOR(app.<?>) 1))",
             "STABLE"
         ),
         0

@@ -12,10 +12,9 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
-    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior,
-    FunctionSecurity, Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, Statement, TableAlias, TableFactor, TableFunctionArgs, Value, Visitor,
-    WildcardAdditionalOptions,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionSecurity, Ident,
+    ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableAlias, TableFactor, TableFunctionArgs, Value, Visitor, WildcardAdditionalOptions,
 };
 
 use crate::{
@@ -29,6 +28,7 @@ use crate::{
         ladder_support::{Ladders, called, listed_arguments, positional_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_query_body, sql_set_body},
+        volatility_support::runs_volatile_in,
         walk_support::{holds_subquery, stop_on, stopped},
     },
 };
@@ -363,7 +363,7 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     /// Whether the argument `argument` yields one value wherever the
     /// statement passing it reads it, so that the body of a helper may read
     /// it in place of its parameter. It is a literal other than `NULL`, or
-    /// reads no column, parameter or subquery, calls no volatile function
+    /// reads no column, parameter or subquery, runs no volatile function
     /// and is [`Self::admissible`] in a definer.
     ///
     /// # Errors
@@ -376,26 +376,12 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
         if reads_column_or_parameter(argument) || holds_subquery(argument) {
             return Ok(false);
         }
-        let volatile = walk_expressions(argument, |expression| {
-            let Expr::Function(call) = expression else {
-                return ControlFlow::Continue(());
-            };
-            match self
-                .database
-                .functions_reached_by(call, IdentifierCase::Folded)
-            {
-                Ok(mut functions) => {
-                    if functions.any(|function| function.volatility() == FunctionBehavior::Volatile)
-                    {
-                        ControlFlow::Break(None)
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                }
-                Err(error) => ControlFlow::Break(Some(error)),
-            }
-        });
-        Ok(!stopped(volatile)? && self.admissible(argument, true)?)
+        Ok(!runs_volatile_in(
+            self.database,
+            &ExpressionScope::Empty,
+            IdentifierCase::Folded,
+            argument,
+        )? && self.admissible(argument, true)?)
     }
 
     /// Whether `call`, passing `arguments`, reaches only functions a body

@@ -4,6 +4,7 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
+    structs::{ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
     utils::walk::walk,
 };
@@ -13,7 +14,7 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::walked_clauses,
+    rules::{policy_support::walked_clauses, volatility_support::runs_volatile},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -47,39 +48,17 @@ impl Visitor for RowReference {
     }
 }
 
-/// Finds volatile or unresolved argument calls in their policy's scope.
-struct VolatileArguments<'database, DB: DatabaseLike> {
-    database: &'database DB,
-    policy: &'database DB::Policy,
-    found: bool,
-}
-
-impl<DB: DatabaseLike> Visitor for VolatileArguments<'_, DB> {
-    type Break = LookupError;
-
-    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
-        if let Expr::Function(call) = expression {
-            let mut reached = match self.policy.functions_reached_by(call, self.database) {
-                Ok(reached) => reached.peekable(),
-                Err(error) => return ControlFlow::Break(error),
-            };
-            self.found |= reached.peek().is_none()
-                || reached.any(|function| function.volatility() == FunctionBehavior::Volatile);
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 /// Collects eligible calls outside sublinks.
-struct Calls<'database, DB: DatabaseLike> {
+struct Calls<'context, 'query, 'database, DB: DatabaseLike> {
     database: &'database DB,
     policy: &'database DB::Policy,
+    context: &'context ExpressionContext<'query, 'database, DB>,
     depth: usize,
     within: Option<*const Expr>,
     expressions: Vec<String>,
 }
 
-impl<DB: DatabaseLike> Calls<'_, DB> {
+impl<DB: DatabaseLike> Calls<'_, '_, '_, DB> {
     /// Retains calls with row arguments and nonvolatile user-defined targets.
     fn consider(&mut self, expression: &Expr) -> Result<(), LookupError> {
         let Expr::Function(call) = expression else {
@@ -102,15 +81,7 @@ impl<DB: DatabaseLike> Calls<'_, DB> {
         }
         let mut row = RowReference::default();
         let _ = walk(&call.args, &mut row);
-        let mut arguments = VolatileArguments {
-            database: self.database,
-            policy: self.policy,
-            found: false,
-        };
-        walk(&call.args, &mut arguments)
-            .break_value()
-            .map_or(Ok(()), Err)?;
-        if row.found && !arguments.found {
+        if row.found && !runs_volatile(self.context, &call.args)? {
             self.within = Some(std::ptr::from_ref(expression));
             self.expressions.push(expression.to_string());
         }
@@ -118,7 +89,7 @@ impl<DB: DatabaseLike> Calls<'_, DB> {
     }
 }
 
-impl<DB: DatabaseLike> Visitor for Calls<'_, DB> {
+impl<DB: DatabaseLike> Visitor for Calls<'_, '_, '_, DB> {
     type Break = LookupError;
 
     fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<LookupError> {
@@ -244,9 +215,16 @@ impl<DB: DatabaseLike> TableRule for RepeatedPolicyCall<DB> {
                 let Some(expression) = expression else {
                     continue;
                 };
+                let context = ExpressionContext::for_expression(
+                    expression,
+                    &ExpressionScope::Table(table),
+                    database,
+                    IdentifierCase::Folded,
+                )?;
                 let mut calls = Calls {
                     database,
                     policy,
+                    context: &context,
                     depth: 0,
                     within: None,
                     expressions: Vec::new(),

@@ -2,17 +2,14 @@
 //! statement compares and computes.
 
 use sqlparser_expr_eval::syntax::unnest;
-use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{
-        ColumnDefinition, ColumnDefinitionScope, ExpressionContext, ExpressionScope, IdentifierCase,
-    },
-    traits::{ColumnLike, DataTypeLike, DatabaseLike},
-    utils::walk::walk,
+    structs::{ExpressionContext, ExpressionScope, IdentifierCase, OperandType},
+    traits::DatabaseLike,
+    utils::walk::walk_expressions,
 };
-use sqlparser::ast::{BinaryOperator, DataType, Expr, Statement, Value, ValueWithSpan, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Statement};
 
 use crate::{
     error::Interruption,
@@ -20,82 +17,44 @@ use crate::{
     rules::{
         clause_support::flow,
         datetime_support::Temporal,
-        statement_support::{Finding, check_select_expressions, report},
+        statement_support::{Finding, report},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
 
-/// Whether the type named `name` the way PostgreSQL normalizes it is an
-/// integer type.
-fn names_integer(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "int" | "integer" | "int4" | "smallint" | "int2" | "bigint" | "int8"
-    )
-}
-
-/// Whether `expression`, resolved in `scope`, is an integer.
-fn is_integer<DB: DatabaseLike>(
-    database: &DB,
-    scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
-    expression: &Expr,
-) -> Result<bool, LookupError> {
-    // Expression evaluator: the type comes from columns, derived-table
-    // outputs, casts and integer literals. The evaluator types every
-    // expression, such as `a + b`, and the literals Q11 and Q13 compare with.
-    Ok(match expression {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            match scope.resolve_column_definition(expression)? {
-                Some(ColumnDefinition::Base { column, .. }) => {
-                    names_integer(&column.data_type(database).normalized_name(database))
-                }
-                Some(ColumnDefinition::Expression {
-                    expression,
-                    scope: defining,
-                }) => is_integer(database, &defining, expression)?,
-                _ => false,
-            }
-        }
-        Expr::Nested(inner) => is_integer(database, scope, inner)?,
-        Expr::Cast { data_type, .. } => matches!(
-            data_type,
-            DataType::Int(_)
-                | DataType::Integer(_)
-                | DataType::SmallInt(_)
-                | DataType::BigInt(_)
-                | DataType::Int2(_)
-                | DataType::Int4(_)
-                | DataType::Int8(_)
-        ),
-        Expr::Value(ValueWithSpan {
-            value: Value::Number(number, _),
-            ..
-        }) => !number.contains(['.', 'e', 'E']),
-        _ => false,
-    })
-}
-
-/// Reports every finding `find` returns for the expressions of `statement`.
-fn report_findings<DB: DatabaseLike>(
+/// Reports what `find` returns for each expression of `statement`, typed in
+/// the statement's own context.
+fn report_typed<DB: DatabaseLike>(
     database: &DB,
     statement: &Statement,
     reporter: &mut Reporter<'_, DB>,
-    resolution: &str,
-    mut find: impl FnMut(
-        &ColumnDefinitionScope<'_, '_, '_, DB>,
-        &Expr,
-    ) -> Result<Option<String>, LookupError>,
+    find: impl Fn(&ExpressionContext<'_, '_, DB>, &Expr) -> Result<Option<Finding>, LookupError>,
 ) -> Result<(), Interruption> {
+    let context = ExpressionContext::for_statement(
+        statement,
+        &ExpressionScope::Empty,
+        database,
+        IdentifierCase::Folded,
+    )?;
     report(statement, reporter, |found| {
-        check_select_expressions(database, statement, |scope, expression| {
-            found.extend(find(scope, expression)?.map(|message| Finding {
-                object: expression.to_string(),
-                message,
-                resolution: resolution.to_owned(),
-            }));
-            Ok(())
+        walk_expressions(statement, |expression| {
+            flow(find(&context, expression).map(|finding| found.extend(finding)))
         })
+        .break_value()
+        .map_or(Ok(()), Err)
     })
+}
+
+/// Whether `expression` takes one of the types named `names`.
+fn typed_as<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    expression: &Expr,
+    names: &[&str],
+) -> Result<bool, LookupError> {
+    Ok(matches!(
+        context.type_of(expression)?,
+        OperandType::Known { type_name, .. } if names.contains(&type_name.name())
+    ))
 }
 
 query_rule!(
@@ -136,43 +95,27 @@ SELECT occurred_at FROM events WHERE occurred_at >= '2026-01-01 00:00+00' AND oc
     }
 );
 
-/// Collects the `BETWEEN` tests on time values a walk meets.
-struct TimeBetween<'c, 'q, 'db, DB: DatabaseLike> {
-    context: &'c ExpressionContext<'q, 'db, DB>,
-    found: &'c mut Vec<Finding>,
-}
-
-impl<DB: DatabaseLike> TimeBetween<'_, '_, '_, DB> {
-    /// Records `expression` when it tests a time value with `BETWEEN`.
-    fn between(&mut self, expression: &Expr) -> Result<(), LookupError> {
-        let Expr::Between { expr, .. } = expression else {
-            return Ok(());
-        };
-        let family = Temporal::of(&self.context.type_of(expr)?);
-        if matches!(
-            family,
-            Temporal::Timestamp | Temporal::TimestampTz | Temporal::Time
-        ) {
-            self.found.push(Finding {
-                object: expression.to_string(),
-                message: format!(
-                    "`{expression}` uses BETWEEN on a {} value, which includes both ends.",
-                    family.shown()
-                ),
-                resolution: "Write a half-open range, value >= start AND value < next_start."
-                    .to_owned(),
-            });
-        }
-        Ok(())
-    }
-}
-
-impl<DB: DatabaseLike> Visitor for TimeBetween<'_, '_, '_, DB> {
-    type Break = LookupError;
-
-    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<LookupError> {
-        flow(self.between(expression))
-    }
+/// The finding of `expression` when it tests a time value with `BETWEEN`.
+fn time_between<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    expression: &Expr,
+) -> Result<Option<Finding>, LookupError> {
+    let Expr::Between { expr, .. } = expression else {
+        return Ok(None);
+    };
+    let family = Temporal::of(&context.type_of(expr)?);
+    Ok(matches!(
+        family,
+        Temporal::Timestamp | Temporal::TimestampTz | Temporal::Time
+    )
+    .then(|| Finding {
+        object: expression.to_string(),
+        message: format!(
+            "`{expression}` uses BETWEEN on a {} value, which includes both ends.",
+            family.shown()
+        ),
+        resolution: "Write a half-open range, value >= start AND value < next_start.".to_owned(),
+    }))
 }
 
 impl<DB: DatabaseLike> QueryRule for TimestampBetween<DB> {
@@ -184,32 +127,20 @@ impl<DB: DatabaseLike> QueryRule for TimestampBetween<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        let context = ExpressionContext::for_statement(
-            statement,
-            &ExpressionScope::Empty,
-            database,
-            IdentifierCase::Folded,
-        )?;
-        report(statement, reporter, |found| {
-            let mut between = TimeBetween {
-                context: &context,
-                found,
-            };
-            walk(statement, &mut between)
-                .break_value()
-                .map_or(Ok(()), Err)
-        })
+        report_typed(database, statement, reporter, time_between)
     }
 }
 
 query_rule!(
     /// Struct defining a rule that reports integer division scaled
-    /// afterwards, such as `score / total * 100`.
+    /// afterwards, such as `score / total * 100`, or compared with a
+    /// fractional value, such as `score / total > 0.4`.
     ///
-    /// Integer division truncates toward zero before the multiplication.
-    /// Measured on PostgreSQL 17.11 and 18.6, `score / total * 100` gave only
-    /// 0 and 100 where `score * 100 / total` gave 0, 50 and 100. Bare integer
-    /// division such as `id / 1000` is not reported.
+    /// Integer division truncates toward zero before the multiplication or
+    /// the comparison. Measured on PostgreSQL 17.11 and 18.6,
+    /// `score / total * 100` gave only 0 and 100 where `score * 100 / total`
+    /// gave 0, 50 and 100, and on PostgreSQL 18 `1 / 2 > 0.4` is false.
+    /// Bare integer division such as `id / 1000` is not reported.
     ///
     /// # Example
     ///
@@ -225,11 +156,12 @@ query_rule!(
     ///     constrainer.validate_statement(&database, statement)
     /// };
     /// assert!(check("SELECT score / total * 100 FROM t").is_err());
+    /// assert!(check("SELECT 1 FROM t WHERE score / total > 0.4").is_err());
     /// assert!(check("SELECT score * 100 / total FROM t").is_ok());
     /// ```
     TruncatingIntegerDivision,
     LintGroup::Suspicious,
-    "Integer division truncates toward zero, so scaling the quotient afterwards keeps only whole multiples.",
+    "Integer division truncates toward zero, so scaling the quotient afterwards keeps only whole multiples and comparing it with a fraction compares the truncated value.",
     Some("https://www.postgresql.org/docs/current/functions-math.html"),
     RuleExample {
         bad: "CREATE TABLE results (score INT, total INT);\n\
@@ -238,6 +170,69 @@ SELECT score / total * 100 FROM results;",
 SELECT score * 100 / total FROM results;",
     }
 );
+
+/// Whether `operand`, through parentheses, divides into an integer.
+fn integer_quotient<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    operand: &Expr,
+) -> Result<bool, LookupError> {
+    let quotient = unnest(operand);
+    Ok(matches!(
+        quotient,
+        Expr::BinaryOp {
+            op: BinaryOperator::Divide,
+            ..
+        }
+    ) && typed_as(context, quotient, &["int2", "int4", "int8"])?)
+}
+
+/// Whether one of `left` and `right` is an integer quotient and the other a
+/// fractional value.
+fn compares_fraction<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    left: &Expr,
+    right: &Expr,
+) -> Result<bool, LookupError> {
+    const FRACTIONAL: [&str; 3] = ["numeric", "float4", "float8"];
+    Ok(
+        (integer_quotient(context, left)? && typed_as(context, right, &FRACTIONAL)?)
+            || (integer_quotient(context, right)? && typed_as(context, left, &FRACTIONAL)?),
+    )
+}
+
+/// The finding of `expression` when it scales an integer quotient or
+/// compares one with a fractional value.
+fn truncated_quotient<DB: DatabaseLike>(
+    context: &ExpressionContext<'_, '_, DB>,
+    expression: &Expr,
+) -> Result<Option<Finding>, LookupError> {
+    let Expr::BinaryOp { left, op, right } = expression else {
+        return Ok(None);
+    };
+    let effect = match op {
+        BinaryOperator::Multiply
+            if integer_quotient(context, left)? || integer_quotient(context, right)? =>
+        {
+            "divides integers before scaling"
+        }
+        BinaryOperator::Eq
+        | BinaryOperator::NotEq
+        | BinaryOperator::Lt
+        | BinaryOperator::LtEq
+        | BinaryOperator::Gt
+        | BinaryOperator::GtEq
+            if compares_fraction(context, left, right)? =>
+        {
+            "compares an integer quotient with a fractional value"
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Finding {
+        object: expression.to_string(),
+        message: format!("`{expression}` {effect}, so the quotient is truncated first."),
+        resolution: "Multiply before dividing, or cast one operand to numeric.".to_owned(),
+    }))
+}
 
 impl<DB: DatabaseLike> QueryRule for TruncatingIntegerDivision<DB> {
     type Database = DB;
@@ -248,37 +243,6 @@ impl<DB: DatabaseLike> QueryRule for TruncatingIntegerDivision<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        report_findings(
-            database,
-            statement,
-            reporter,
-            "Multiply before dividing, or cast one operand to numeric.",
-            |scope, expression| {
-                // Expression evaluator: an integer quotient compared with a
-                // fractional value, such as `score / total > 0.4`, waits on
-                // the evaluator, which types the compared value.
-                let Expr::BinaryOp {
-                    left,
-                    op: BinaryOperator::Multiply,
-                    ..
-                } = expression
-                else {
-                    return Ok(None);
-                };
-                let Expr::BinaryOp {
-                    left: dividend,
-                    op: BinaryOperator::Divide,
-                    right: divisor,
-                } = unnest(left)
-                else {
-                    return Ok(None);
-                };
-                Ok((is_integer(database, scope, dividend)?
-                    && is_integer(database, scope, divisor)?)
-                    .then(|| {
-                        format!("`{expression}` divides integers before scaling, so the quotient is truncated first.")
-                    }))
-            },
-        )
+        report_typed(database, statement, reporter, truncated_quotient)
     }
 }

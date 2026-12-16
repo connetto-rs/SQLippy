@@ -2,7 +2,9 @@
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ColumnDefinition, ColumnDefinitionScope, ColumnScope, IdentifierCase},
+    structs::{
+        ColumnDefinition, ColumnDefinitionScope, ColumnScope, ExpressionContext, IdentifierCase,
+    },
     traits::{ColumnLike, DatabaseLike, TableLike},
 };
 use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Statement};
@@ -17,9 +19,10 @@ use crate::{
         key_support::{Instance, instances},
         policy_support::{conjuncts, equalities, is_column_reference},
         statement_support::{
-            Finding, OwnLevel, check_queries, check_scoped_selects, check_selects, reads_outer,
-            report,
+            Finding, OwnLevel, check_queries, check_query_selects, check_selects, reads_outer,
+            report, root_query,
         },
+        volatility_support::runs_volatile,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter},
 };
@@ -179,22 +182,24 @@ fn serves<DB: DatabaseLike>(
     Ok(own && expression_indexed(database, instance.table, side)?)
 }
 
-/// Whether an index of `instance` can serve `condition`: one of its
-/// conjuncts compares what an index leads with against a value free of the
-/// table's own columns, bounds it with `BETWEEN`, tests it `IS NULL` or
-/// `IS NOT NULL`, or is an `OR` whose every arm an index can serve.
+/// Whether an index of `instance` can serve `condition`, a node of
+/// `context`'s root: one of its conjuncts compares what an index leads with
+/// against a value free of the table's own columns and of `VOLATILE`
+/// functions, bounds it with `BETWEEN`, tests it `IS NULL` or `IS NOT NULL`,
+/// or is an `OR` whose every arm an index can serve.
 fn servable<DB: DatabaseLike>(
     database: &DB,
+    context: &ExpressionContext<'_, '_, DB>,
     full: &ColumnScope<'_, '_, DB>,
     scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
     instance: &Instance<'_, DB>,
     condition: &Expr,
 ) -> Result<bool, LookupError> {
-    // Expression evaluator: every expression free of the table's own columns
-    // counts as a value, volatile calls included. The evaluator tells values
-    // an index can look up from calls such as `random()`.
-    let value =
-        |other: &Expr| Ok::<_, LookupError>(!instance.read_in(database, full, scope, other)?);
+    let value = |other: &Expr| {
+        Ok::<_, LookupError>(
+            !instance.read_in(database, full, scope, other)? && !runs_volatile(context, other)?,
+        )
+    };
     for conjunct in conjuncts(condition) {
         let served = match conjunct {
             Expr::BinaryOp {
@@ -202,8 +207,8 @@ fn servable<DB: DatabaseLike>(
                 op: BinaryOperator::Or,
                 right,
             } => {
-                servable(database, full, scope, instance, left)?
-                    && servable(database, full, scope, instance, right)?
+                servable(database, context, full, scope, instance, left)?
+                    && servable(database, context, full, scope, instance, right)?
             }
             Expr::IsNull { expr: side, .. } | Expr::IsNotNull { expr: side, .. } => {
                 serves(database, scope, instance, side)?
@@ -248,7 +253,7 @@ query_rule!(
     ///
     /// A condition counts when it compares a column, or an expression an
     /// expression index leads with, against a value free of the table's own
-    /// columns, bounds it with `BETWEEN`, or tests it `IS NULL` or
+    /// columns and of `VOLATILE` functions, bounds it with `BETWEEN`, or tests it `IS NULL` or
     /// `IS NOT NULL`, and an `OR` counts when every arm does. A subquery that
     /// reads the table's own row is no value. Measured on PostgreSQL 17.11 and
     /// 18.6, `team_id = 7` without an index ran a `Seq Scan` over 100,000
@@ -297,11 +302,15 @@ impl<DB: DatabaseLike> QueryRule for UnindexedFilter<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let Some(root) = root_query(statement) else {
+            return Ok(());
+        };
+        let context = ExpressionContext::new(&root, database, IdentifierCase::Folded)?;
         report(statement, reporter, |found| {
-            check_scoped_selects(database, statement, |full, scope, _, select| {
+            check_query_selects(database, &root, |full, scope, _, select| {
                 if let (Some(selection), Some([instance])) =
                     (&select.selection, instances(database, select).as_deref())
-                    && !servable(database, full, scope, instance, selection)?
+                    && !servable(database, &context, full, scope, instance, selection)?
                 {
                     found.push(Finding {
                         object: selection.to_string(),

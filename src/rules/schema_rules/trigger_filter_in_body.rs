@@ -4,15 +4,16 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::IdentifierCase,
+    structs::{ExpressionScope, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, FunctionLike, Relation, TableLike, TriggerLike},
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, Delete, Expr, FromTable, Function, FunctionBehavior, GroupByExpr, Ident,
-    ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement, TableFactor, TableObject,
-    TableWithJoins, TriggerEvent, TriggerPeriod, Update, Value, Visitor,
+    BinaryOperator, Delete, Expr, FromTable, Function, GroupByExpr, Ident, ObjectName,
+    ObjectNamePart, Query, Select, SetExpr, Statement, TableFactor, TableObject, TableWithJoins,
+    TriggerEvent, TriggerPeriod, Update, Value, Visitor,
 };
+use sqlparser_expr_eval::Volatility;
 use sqlparser_plpgsql::embedded::{DeclarationKind, Node, NodeKind};
 
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
         plpgsql_flow_support::plpgsql_block,
         policy_support::conjuncts,
         trigger_support::{evaluated, last_name, row, row_trigger, stored},
+        volatility_support::volatility_in,
         walk_support::canonical,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -106,15 +108,14 @@ CREATE TRIGGER record_note AFTER UPDATE ON notes FOR EACH ROW WHEN (OLD.body IS 
 );
 
 /// Which trigger rows a condition reads, stopping at anything a `WHEN`
-/// clause cannot hold in its place, and at a call that is not `IMMUTABLE`,
-/// which may answer differently when `WHEN` runs it at the row change.
-struct RowsRead<'db, DB: DatabaseLike> {
-    database: &'db DB,
+/// clause cannot hold in its place.
+#[derive(Default)]
+struct RowsRead {
     new: bool,
     old: bool,
 }
 
-impl<DB: DatabaseLike> RowsRead<'_, DB> {
+impl RowsRead {
     fn record(&mut self, ident: &Ident) -> ControlFlow<()> {
         match row(ident) {
             Some(true) => self.new = true,
@@ -123,36 +124,14 @@ impl<DB: DatabaseLike> RowsRead<'_, DB> {
         }
         ControlFlow::Continue(())
     }
-
-    fn immutable(&self, call: &Function) -> ControlFlow<()> {
-        let Ok(reached) = self
-            .database
-            .functions_reached_by(call, IdentifierCase::Folded)
-        else {
-            return ControlFlow::Break(());
-        };
-        let mut immutable = false;
-        for function in reached {
-            if function.volatility() != FunctionBehavior::Immutable {
-                return ControlFlow::Break(());
-            }
-            immutable = true;
-        }
-        if immutable {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    }
 }
 
-impl<DB: DatabaseLike> Visitor for RowsRead<'_, DB> {
+impl Visitor for RowsRead {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
         match expression {
             Expr::Identifier(ident) => self.record(ident),
-            Expr::Function(call) => self.immutable(call),
             Expr::CompoundIdentifier(parts) if parts.len() == 2 => self.record(&parts[0]),
             Expr::QualifiedWildcard(name, _) if name.0.len() == 1 => name
                 .0
@@ -185,10 +164,7 @@ fn negated(skip: &Expr) -> String {
 
 /// The condition a body returns at once on, as its first statement, with
 /// the trigger rows it reads.
-fn early_return<'b, 'db, DB: DatabaseLike>(
-    database: &'db DB,
-    nodes: &'b [Node],
-) -> Option<(&'b Expr, RowsRead<'db, DB>)> {
+fn early_return(nodes: &[Node]) -> Option<(&Expr, RowsRead)> {
     let Some(Node {
         kind: NodeKind::If(conditional),
         ..
@@ -211,11 +187,7 @@ fn early_return<'b, 'db, DB: DatabaseLike>(
         return None;
     }
     let condition = evaluated(&branch.condition)?;
-    let mut read = RowsRead {
-        database,
-        new: false,
-        old: false,
-    };
+    let mut read = RowsRead::default();
     if walk(condition, &mut read).is_break() || !(read.new || read.old) {
         return None;
     }
@@ -243,7 +215,7 @@ fn function_filters<DB: DatabaseLike>(
     database: &DB,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
-    for function in database.functions() {
+    'functions: for function in database.functions() {
         let Some(block) = plpgsql_block(function) else {
             continue;
         };
@@ -254,12 +226,11 @@ fn function_filters<DB: DatabaseLike>(
         if defaulted {
             continue;
         }
-        let Some((condition, read)) = early_return(database, &block.statements) else {
+        let Some((condition, read)) = early_return(&block.statements) else {
             continue;
         };
-        let triggers: Vec<&DB::Trigger> = function.triggers(database).collect();
-        let movable = |trigger: &&DB::Trigger| {
-            row_trigger(*trigger, TriggerPeriod::After)
+        let movable = |trigger: &DB::Trigger| {
+            row_trigger(trigger, TriggerPeriod::After)
                 && trigger.events().iter().all(|event| match event {
                     TriggerEvent::Insert => !read.old,
                     TriggerEvent::Delete => !read.new,
@@ -267,17 +238,36 @@ fn function_filters<DB: DatabaseLike>(
                     event => matches!(event, TriggerEvent::Update(_)),
                 })
         };
-        if triggers.is_empty() || !triggers.iter().all(movable) {
+        let mut targets = Vec::new();
+        for trigger in function.triggers(database) {
+            match trigger.relation(database)? {
+                Relation::Table(table) | Relation::ForeignTable(table) if movable(trigger) => {
+                    targets.push((trigger, table));
+                }
+                _ => continue 'functions,
+            }
+        }
+        // A condition that is not `IMMUTABLE` may answer differently when
+        // `WHEN` runs it at the row change, and one whose names do not bind
+        // may not be written there.
+        if targets.is_empty()
+            || !targets.iter().all(|&(_, table)| {
+                matches!(
+                    volatility_in(
+                        database,
+                        &ExpressionScope::Trigger(table),
+                        IdentifierCase::Folded,
+                        condition,
+                    ),
+                    Ok(Volatility::Immutable)
+                )
+            })
+        {
             continue;
         }
         let when = negated(condition);
         let called = signature(function, database);
-        for trigger in triggers {
-            let (Relation::Table(table) | Relation::ForeignTable(table)) =
-                trigger.relation(database)?
-            else {
-                continue;
-            };
+        for (trigger, table) in targets {
             reporter.table(
                 table,
                 format!(

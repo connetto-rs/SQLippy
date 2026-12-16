@@ -18,6 +18,9 @@ fn findings(function: &str, triggers: &[&str]) -> Vec<String> {
     let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
         "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
          CREATE TABLE audit (note_id INT);
+         CREATE SCHEMA app;
+         CREATE FUNCTION app.toss(a INT, b INT) RETURNS INT LANGUAGE sql STABLE AS 'SELECT a + b';
+         CREATE OPERATOR app.<?> (LEFTARG = INT, RIGHTARG = INT, FUNCTION = app.toss);
          CREATE FUNCTION on_note() RETURNS trigger LANGUAGE plpgsql AS $$ {function} $$;
          {created}"
     ))
@@ -104,6 +107,10 @@ fn filters_when_cannot_take_are_not_reported() {
             &["AFTER UPDATE"][..],
         ),
         (filtered("TG_OP = 'UPDATE'"), &["AFTER UPDATE"][..]),
+        (
+            filtered("NEW.id OPERATOR(app.<?>) 1 > 0"),
+            &["AFTER UPDATE"][..],
+        ),
         (filtered("no_such_function(NEW.body)"), &["AFTER UPDATE"][..]),
         (
             filtered("vault.public.lower(NEW.body) = 'x'"),
