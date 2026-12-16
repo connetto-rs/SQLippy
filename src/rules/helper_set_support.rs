@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// A helper a call reaches, with the query its body runs for the call.
-type HelperBody<'db, DB> = (&'db <DB as DatabaseLike>::Function, Cow<'db, Query>);
+pub(crate) type HelperBody<'db, DB> = (&'db <DB as DatabaseLike>::Function, Cow<'db, Query>);
 
 /// Reads which sets lie within which, caching what each helper body tells.
 pub(crate) struct HelperSets<'a, DB: DatabaseLike> {
@@ -213,7 +213,10 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     /// path what they reach on the schema's own, and the call passes an
     /// argument [`Self::is_invariant`] admits for each input parameter, which
     /// the query reads in place of every reference to the parameter.
-    fn helper_body(&self, set: &Expr) -> Result<Option<HelperBody<'a, DB>>, LookupError> {
+    pub(crate) fn helper_body(
+        &self,
+        set: &Expr,
+    ) -> Result<Option<HelperBody<'a, DB>>, LookupError> {
         let Expr::Function(call) = set else {
             return Ok(None);
         };
@@ -612,7 +615,7 @@ pub(crate) fn bound_body<DB: DatabaseLike>(
 /// The arms whose every row the query `query` returns: the arms seeding the
 /// walk [`recursive_walk`] reads, or the arms the body of a query declaring
 /// no `WITH` and limiting nothing joins by `UNION`, or that body alone.
-fn yielding_arms(query: &Query) -> Option<Vec<&SetExpr>> {
+pub(crate) fn yielding_arms(query: &Query) -> Option<Vec<&SetExpr>> {
     if let Some(walk) = recursive_walk(query) {
         return Some(walk.seeds);
     }

@@ -2420,7 +2420,8 @@ fn a_key_within_rows_declared_readable_is_clean() {
         CREATE FUNCTION organization_readers() RETURNS SETOF INT
           LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT organization_id FROM resources $$;
         CREATE FUNCTION residual_reads() RETURNS TABLE (namespace_id INT, id INT)
-          LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT namespace_id, id FROM resources $$;
+          LANGUAGE sql STABLE SECURITY DEFINER AS $$
+          SELECT namespace_id, id FROM resources WHERE kind <> 'organization' $$;
         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
         CREATE POLICY resources_select ON resources FOR SELECT TO app
           USING ((kind = 'ownable' AND organization_id IN (SELECT organization_readers()))
