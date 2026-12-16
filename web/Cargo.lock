@@ -3043,7 +3043,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#f6bfbbed1d5bfa85a899df991fd2212fa7550bac"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#cabae3d78bad33a979d2997e99b752cd425f112a"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3055,6 +3055,7 @@ dependencies = [
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
  "sqlparser-plpgsql-dataflow",
+ "sqlparser-walk",
  "sqlstate",
  "stacker",
  "thiserror 2.0.21",
@@ -3065,9 +3066,10 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#9f7607310fa5d2907c48bd2dfa8af51e3322de58"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#563e0d11808db9aad59198e519d14af0a67ddad2"
 dependencies = [
  "jiff",
+ "sqlstate",
  "thiserror 2.0.21",
 ]
 
@@ -3106,7 +3108,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "log",
  "recursive",
@@ -3116,7 +3118,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#5f5b8aec77316f6988245d10abf6167c3156b4b4"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#526e33209cdeae74926fde6c80fe211da01a97ac"
 dependencies = [
  "recursive",
  "seahash",
@@ -3129,13 +3131,15 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#406c35ea269c53afae73efbd4d44614a83b51341"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#c51722f3638f5b656bc81af8e672a6e65a8ae15c"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
  "sql-values",
  "sqlparser",
+ "sqlparser-walk",
+ "sqlstate",
 ]
 
 [[package]]
@@ -3151,19 +3155,28 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#9913b87e00906be8f52e3e0b334dd4dd2d0d902d"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#0e123a46428640beea8c3fe2a5a089692860e2b1"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
+ "sqlparser-walk",
  "sqlstate",
  "thiserror 2.0.21",
 ]
 
 [[package]]
+name = "sqlparser-walk"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
+dependencies = [
+ "sqlparser",
+]
+
+[[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "proc-macro2",
  "quote",
