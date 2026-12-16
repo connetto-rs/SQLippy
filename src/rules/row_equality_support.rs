@@ -16,6 +16,7 @@ use crate::{
         closed_set_support::same_identity,
         guarded_parent_support::Parent,
         key_support::{Key, checked_each_statement, equality_keys, key_pairs, no_inheritors},
+        null_support::checked_assumptions,
         policy_support::{acting, client_roles},
     },
 };
@@ -125,12 +126,7 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
     ) -> Result<bool, LookupError> {
         let database = self.database;
         let table = column.table(database);
-        let mut assumptions = Vec::new();
-        for check in table.check_constraints(database)? {
-            if check.is_enforced() && check.is_validated(database)? {
-                assumptions.push(Assumption::Check(check));
-            }
-        }
+        let mut assumptions = checked_assumptions(database, table)?;
         let mut valued = Vec::new();
         for other in checked {
             if !other.is_nullable(database)? || given.iter().any(|held| ptr::eq(*held, *other)) {

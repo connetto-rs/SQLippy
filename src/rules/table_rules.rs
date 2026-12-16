@@ -130,6 +130,8 @@ mod one_to_many_edge_table;
 pub use one_to_many_edge_table::OneToManyEdgeTable;
 mod mixed_multivalued_facts;
 pub use mixed_multivalued_facts::MixedMultivaluedFacts;
+mod nullable_attribute_group;
+pub use nullable_attribute_group::NullableAttributeGroup;
 mod unique_key_existence_oracle;
 pub use unique_key_existence_oracle::UniqueKeyExistenceOracle;
 mod sensitive_columns_exposed;

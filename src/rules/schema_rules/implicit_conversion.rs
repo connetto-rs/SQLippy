@@ -194,6 +194,19 @@ impl Literal {
     }
 }
 
+/// Whether `expression` is a parameter such as `$1`, through parentheses.
+/// PostgreSQL types a parameter no statement declares by its use, so the
+/// use converts nothing.
+fn is_parameter(mut expression: &Expr) -> bool {
+    while let Expr::Nested(inner) = expression {
+        expression = inner;
+    }
+    matches!(
+        expression,
+        Expr::Value(value) if matches!(value.value, ast::Value::Placeholder(_))
+    )
+}
+
 /// Whether the type named `name` holds text, `varchar` and `text` alike.
 fn is_textual(name: &str) -> bool {
     matches!(name, "text" | "varchar" | "bpchar" | "name")
@@ -594,6 +607,12 @@ impl<'db, DB: DatabaseLike, L> Conversions<'_, '_, 'db, DB, L> {
         target: &str,
         steps: &[CoercionStep<CastHandle<'db, DB>, CatalogType>],
     ) -> Result<Option<TypedFinding>, LookupError> {
+        if let Value::Node(node) = value
+            && is_parameter(node)
+            && matches!(self.context.type_of(node)?, OperandType::UntypedLiteral)
+        {
+            return Ok(None);
+        }
         let literal = value.literal();
         if let Some((literal, operand)) = &literal {
             if let Literal::String = literal {
