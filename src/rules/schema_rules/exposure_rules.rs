@@ -5,6 +5,7 @@
 use std::{borrow::Cow, cell::LazyCell};
 
 use sql_traits::{
+    errors::LookupError,
     structs::{DefaultGrantee, DefaultPrivilegeKind},
     traits::{
         ColumnGrantLike, DataStatementLike, DatabaseLike, ExtensionLike, FunctionLike, Relation,
@@ -18,8 +19,9 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::grant_support::{
-        ClientRoles, function_callers, grantee_list, grants_privilege, schema_of,
+    rules::{
+        grant_support::{ClientRoles, function_callers, grantee_list, grants_privilege, schema_of},
+        policy_support::{acting, client_roles, selects_every_column},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -476,6 +478,9 @@ rule_definition!(
     /// Struct defining a rule that reports a view a client role reaches that
     /// filters rows in its own `WHERE` without `security_barrier`.
     ///
+    /// A view is not reported when every client role that may select it reads
+    /// the same rows directly from each relation the view reads.
+    ///
     /// The rule does not run on SQLite, which has no `security_barrier` view option.
     ///
     /// # Example
@@ -539,7 +544,7 @@ impl<DB: DatabaseLike> SchemaRule for SecurityBarrierMissingOnFilteringView<DB> 
                 |relation| matches!(relation, Relation::View(granted) if *granted == view),
                 |action| matches!(action, Action::Select { .. }),
             );
-            if reasons.is_empty() {
+            if reasons.is_empty() || callers_read_beneath(database, deployment, view)? {
                 continue;
             }
             let name = view.view_name();
@@ -554,6 +559,77 @@ impl<DB: DatabaseLike> SchemaRule for SecurityBarrierMissingOnFilteringView<DB> 
         }
         Ok(())
     }
+}
+
+/// Whether some client role may select `view` and each that may reads
+/// directly the rows the view reads, so nothing its filter hides is secret.
+fn callers_read_beneath<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    view: &DB::View,
+) -> Result<bool, LookupError> {
+    let mut selecting = false;
+    for (_, caller) in client_roles(database, deployment) {
+        if !view
+            .privileges(acting(caller), database)?
+            .select
+            .on_any_column()
+        {
+            continue;
+        }
+        selecting = true;
+        if !reads_beneath(database, view, caller, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(selecting)
+}
+
+/// Whether `caller` reads directly the rows `view` reads from each relation
+/// it names, when the view is read with an owner's rights if `owner_rights`.
+fn reads_beneath<DB: DatabaseLike, V: ViewLike<DB = DB>>(
+    database: &DB,
+    view: &V,
+    caller: Option<&DB::Role>,
+    owner_rights: bool,
+) -> Result<bool, LookupError> {
+    // An invoker view reads its relations with the rights it is read with.
+    let owner_rights = owner_rights || !view.is_security_invoker();
+    for relation in DataStatementLike::<DB>::referenced_relations(view.definition(), database)? {
+        let readable = match relation {
+            Relation::Table(table) => {
+                selects_every_column(database, table, caller)?
+                    && !(owner_rights && table.has_row_level_security(database)?)
+            }
+            Relation::ForeignTable(table) => {
+                !owner_rights && selects_every_column(database, table, caller)?
+            }
+            Relation::View(inner) => {
+                (selects_every_output(database, inner, caller)?
+                    && !(owner_rights && inner.is_security_invoker()))
+                    || (owner_rights && reads_beneath(database, inner, caller, true)?)
+            }
+            Relation::MaterializedView(inner) => selects_every_output(database, inner, caller)?,
+            Relation::Sequence(_) => false,
+        };
+        if !readable {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `caller` may select every output column of `view`.
+fn selects_every_output<DB: DatabaseLike, V: ViewLike<DB = DB>>(
+    database: &DB,
+    view: &V,
+    caller: Option<&DB::Role>,
+) -> Result<bool, LookupError> {
+    let select = view.privileges(acting(caller), database)?.select;
+    Ok(select.on_table()
+        || view
+            .declared_output_names()
+            .is_some_and(|names| (0..names.len()).all(|position| select.on_column(position))))
 }
 
 rule_definition!(
