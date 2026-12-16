@@ -61,7 +61,7 @@ use crate::{
         RepeatedRecursionBound, RepeatedSettingRead, ReplacementWithoutTrustedCreation,
         ReservedKeywordIdentifier, RestrictiveWithoutPermissive, RoleDefinedInSchema,
         RoleKeyedPolicyWhenPooled, RowLevelSecurityWithoutPolicies, RustKeywordColumnName,
-        RustKeywordForeignKeyName, RustKeywordTableName, ScaledNumeric,
+        RustKeywordForeignKeyName, RustKeywordTableName, ScaledNumeric, SchemaChangeInFunction,
         SecurityBarrierMissingOnFilteringView, SecurityDefinerFunctionExposed,
         SelfAssertedClaimPolicy, SelfComparison, SelfGrantingWrite, SensitiveColumnsExposed,
         SerialColumn, SessionTimeZoneDependence, SetCallAsExists, SetCallSpelling,
@@ -171,7 +171,7 @@ impl<DB: DatabaseLike + 'static> Default for DefaultConstrainer<DB> {
             constrainer.register_foreign_key_rule_with_floor(rule, Level::Allow);
         }
         register_schema_rules(&mut constrainer);
-        let function_rules: [Box<dyn FunctionRule<Database = DB>>; 23] = [
+        let function_rules: [Box<dyn FunctionRule<Database = DB>>; 24] = [
             Box::new(ImpureImmutableFunction::default()),
             Box::new(WritingNonVolatileFunction::default()),
             Box::new(DefinerWithoutSearchPath::default()),
@@ -184,6 +184,7 @@ impl<DB: DatabaseLike + 'static> Default for DefaultConstrainer<DB> {
             Box::new(ExposedDefinerOverProtectedTable::default()),
             Box::new(GrantOptionToClientRole::default()),
             Box::new(DynamicSqlInjection::default()),
+            Box::new(SchemaChangeInFunction::default()),
             Box::new(TableNameDispatch::default()),
             Box::new(SnapshotBeforeLock::default()),
             Box::new(PlpgsqlAmbiguousName::default()),
