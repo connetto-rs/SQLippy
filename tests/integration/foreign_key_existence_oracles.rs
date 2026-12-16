@@ -3944,3 +3944,99 @@ fn a_key_into_another_table_held_to_the_written_rows_key_is_reported() {
         vec!["notes.notes_secret"]
     );
 }
+
+/// Whether the key of `templates` into itself is reported when the writer
+/// inserts rows meeting the policies `inserts` and reads the rows granted to
+/// it.
+fn reports_granted_first_version(inserts: &str) -> bool {
+    reported(&format!(
+        "CREATE TABLE grants (namespace_id INT NOT NULL, id INT NOT NULL, grantee TEXT NOT NULL);
+         GRANT SELECT ON grants TO app;
+         CREATE TABLE templates (
+           namespace_id INT NOT NULL,
+           id INT NOT NULL,
+           organization_id INT NOT NULL,
+           first_version_namespace_id INT NOT NULL,
+           first_version_id INT NOT NULL,
+           PRIMARY KEY (namespace_id, id),
+           UNIQUE (namespace_id, id, organization_id),
+           CONSTRAINT templates_first_version
+             FOREIGN KEY (first_version_namespace_id, first_version_id, organization_id)
+             REFERENCES templates (namespace_id, id, organization_id)
+         );
+         ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT ON templates TO app;
+         CREATE POLICY templates_select ON templates FOR SELECT TO app
+           USING ((namespace_id, id) IN (SELECT namespace_id, id FROM grants WHERE grantee = current_user));
+         {inserts}"
+    ))
+    .into_iter()
+    .any(|(object, _)| object == "templates.templates_first_version")
+}
+
+#[test]
+fn each_arm_of_a_check_may_be_excused_by_another_proof() {
+    let own = "(first_version_namespace_id, first_version_id) = (namespace_id, id)";
+    let granted = "(first_version_namespace_id, first_version_id)
+        IN (SELECT namespace_id, id FROM grants WHERE grantee = current_user)";
+    let hidden = "(first_version_namespace_id, first_version_id)
+        IN (SELECT namespace_id, id FROM grants)";
+    let insert = |check: &str| {
+        format!(
+            "CREATE POLICY templates_insert ON templates FOR INSERT TO app WITH CHECK ({check});"
+        )
+    };
+    let cases = [
+        (insert(&format!("{own} OR {granted}")), false),
+        (insert(&format!("{granted} OR {own}")), false),
+        (
+            insert(&format!("organization_id > 0 AND ({own} OR {granted}) AND id > 0")),
+            false,
+        ),
+        (
+            insert(&format!(
+                "first_version_namespace_id = namespace_id
+                 AND (first_version_id = id OR {granted})"
+            )),
+            false,
+        ),
+        (
+            insert(&format!("({own} OR {granted}) AND (id > 0 OR id < 0)")),
+            false,
+        ),
+        (
+            format!(
+                "CREATE POLICY templates_own ON templates FOR INSERT TO app WITH CHECK ({own});
+                 CREATE POLICY templates_granted ON templates FOR INSERT TO app WITH CHECK ({granted});"
+            ),
+            false,
+        ),
+        (insert(&format!("{own} OR {hidden}")), true),
+        (insert(&format!("{granted} OR {hidden}")), true),
+        (
+            insert(&format!("({own} OR {granted}) AND (id > 0 OR {hidden})")),
+            false,
+        ),
+        (
+            insert(&format!("({own} OR {hidden}) AND (id > 0 OR {granted})")),
+            true,
+        ),
+        (insert("first_version_id = id OR first_version_id > 0"), true),
+        (
+            format!(
+                "CREATE POLICY templates_own ON templates FOR INSERT TO app WITH CHECK ({own});
+                 CREATE POLICY templates_hidden ON templates FOR INSERT TO app WITH CHECK ({hidden});"
+            ),
+            true,
+        ),
+    ];
+    let outcomes: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(inserts, _)| (inserts.as_str(), reports_granted_first_version(inserts)))
+        .collect();
+    let expected: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(inserts, reported)| (inserts.as_str(), *reported))
+        .collect();
+    assert_eq!(outcomes, expected);
+}

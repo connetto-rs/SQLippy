@@ -46,11 +46,12 @@ rule_definition!(
     /// policy or of every permissive one, and every client role holding
     /// `INSERT` or `UPDATE` on that column pins it so in each check of that
     /// write. Only rows of the writer's own principal then hold the key it
-    /// writes. An update is also excused when the key holds every column of
-    /// another plain, `NOT DEFERRABLE` key of the table without a predicate
-    /// that the role may update no column of and no `BEFORE UPDATE` row
-    /// trigger writes, since every row keeps a value of that key no other row
-    /// holds. A write is also excused
+    /// writes. A check whose arms are each excused by one of these is
+    /// excused as it is for a foreign key. An update is also excused when
+    /// the key holds every column of another plain, `NOT DEFERRABLE` key of
+    /// the table without a predicate that the role may update no column of
+    /// and no `BEFORE UPDATE` row trigger writes, since every row keeps a
+    /// value of that key no other row holds. A write is also excused
     /// when its check draws a key column from a set-returning `LANGUAGE sql`
     /// helper, as `IN (SELECT helper())`, `= ANY (ARRAY(SELECT helper()))` or
     /// `IN (SELECT ... FROM helper())`, and every arm of the helper's body
