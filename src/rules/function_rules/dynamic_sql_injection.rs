@@ -1,27 +1,19 @@
 //! Submodule providing the `DynamicSqlInjection` rule.
 
-use sql_traits::{
-    errors::LookupError,
-    structs::{
-        CallResolution, ColumnDefinition, Definition, DefinitionId, DefinitionSource,
-        ExpressionContext, ExpressionScope, IdentifierCase, OperandType, Reaching, TypeCategory,
-        VariableKind, VariableRead,
-    },
-    traits::{DatabaseLike, FunctionLike},
-};
-use sqlparser::ast::{BinaryOperator, Expr, Value};
-use sqlparser_expr_eval::syntax::unnest;
+use std::rc::Rc;
+
+use sql_traits::traits::{DatabaseLike, FunctionLike};
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{function_reach_support::keyword_arguments, function_rules::unreadable_body},
+    rules::{
+        command_text_support::{CommandText, command_text},
+        function_rules::unreadable_body,
+    },
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
-
-/// The `pg_catalog` functions whose result is safe to splice into SQL text.
-const QUOTING: [&str; 3] = ["quote_ident", "quote_literal", "quote_nullable"];
 
 /// Struct defining a rule that reports a PL/pgSQL `EXECUTE`, `RETURN QUERY
 /// EXECUTE`, `OPEN ... FOR EXECUTE` or `FOR ... IN EXECUTE`, or a call of
@@ -121,311 +113,35 @@ CREATE FUNCTION named(p TEXT) RETURNS BIGINT LANGUAGE plpgsql AS $$ DECLARE r BI
     }
 }
 
-/// The text of a string constant.
-fn string_constant(expression: &Expr) -> Option<&str> {
-    let Expr::Value(value) = unnest(expression) else {
-        return None;
-    };
-    match &value.value {
-        Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => Some(text),
-        Value::DollarQuotedString(quoted) => Some(&quoted.value),
-        _ => None,
-    }
-}
-
-/// The digits at the head of `pattern`, and the rest.
-fn digits(pattern: &str) -> (&str, &str) {
-    let end = pattern
-        .find(|character: char| !character.is_ascii_digit())
-        .unwrap_or(pattern.len());
-    pattern.split_at(end)
-}
-
-/// The zero-based positions among `format`'s value arguments that a `%s`
-/// placeholder of `pattern` fills, following PostgreSQL's
-/// `%[position][flags][width]type` grammar.
-fn plain_positions(mut pattern: &str) -> Vec<usize> {
-    let mut plain = Vec::new();
-    let mut next = 0;
-    while let Some(start) = pattern.find('%') {
-        pattern = &pattern[start + 1..];
-        if let Some(rest) = pattern.strip_prefix('%') {
-            pattern = rest;
-            continue;
-        }
-        let (number, rest) = digits(pattern);
-        let mut position = None;
-        if let (false, Some(rest)) = (number.is_empty(), rest.strip_prefix('$')) {
-            position = number.parse::<usize>().ok();
-            pattern = rest;
-        }
-        pattern = pattern.trim_start_matches('-');
-        if let Some(rest) = pattern.strip_prefix('*') {
-            let (number, after) = digits(rest);
-            match after.strip_prefix('$') {
-                Some(after) if !number.is_empty() => {
-                    next = number.parse::<usize>().unwrap_or(next);
-                    pattern = after;
-                }
-                _ => {
-                    next += 1;
-                    pattern = rest;
-                }
+/// Appends to `found`, once each and in reading order, the string values
+/// `text` splices in without quoting, reading each shared definition once.
+fn spliced<'t>(
+    text: &'t CommandText,
+    read: &mut Vec<*const CommandText>,
+    found: &mut Vec<&'t str>,
+) {
+    match text {
+        CommandText::Constant(_) => {}
+        CommandText::Spliced(operand) => {
+            if !found.contains(&operand.as_str()) {
+                found.push(operand);
             }
-        } else {
-            pattern = digits(pattern).1;
         }
-        let mut characters = pattern.chars();
-        let Some(kind) = characters.next() else { break };
-        pattern = characters.as_str();
-        let index = match position {
-            Some(position) => position.checked_sub(1),
-            None => Some(next),
-        };
-        if let Some(index) = index {
-            next = index + 1;
-            if kind == 's' {
-                plain.push(index);
+        CommandText::Unread(parts)
+        | CommandText::Concatenation(parts)
+        | CommandText::Choice(parts) => {
+            for part in parts {
+                spliced(part, read, found);
+            }
+        }
+        CommandText::Definition(shared) => {
+            let pointer = Rc::as_ptr(shared);
+            if !read.contains(&pointer) {
+                read.push(pointer);
+                spliced(shared, read, found);
             }
         }
     }
-    plain
-}
-
-/// The SQL a [`Splices`] walk is in: the command of a site, or the value a
-/// definition reaching one of its variables assigns.
-struct Frame<'f, 'scope, 'r, 'db, DB: DatabaseLike> {
-    /// The context typing the SQL.
-    context: &'f ExpressionContext<'scope, 'db, DB>,
-    /// The variables the SQL reads, with the definitions reaching it.
-    reads: &'f [VariableRead<'r, 'db, DB>],
-}
-
-/// Collects the string operands a command splices in without quoting.
-struct Splices<'db, DB: DatabaseLike> {
-    database: &'db DB,
-    /// The definitions already followed, so a variable a loop builds from
-    /// itself is read once.
-    followed: Vec<DefinitionId>,
-    found: Vec<String>,
-}
-
-impl<'db, DB: DatabaseLike> Splices<'db, DB> {
-    /// Whether a value of type `operand` can carry a quote into SQL text.
-    fn string(&self, operand: &OperandType<'_>) -> bool {
-        let OperandType::Known { type_name, .. } = operand else {
-            return false;
-        };
-        self.database
-            .type_facts(type_name.clone())
-            .is_some_and(|facts| facts.category() == TypeCategory::STRING)
-    }
-
-    /// Visits what `expression` contributes to the command text.
-    fn visit(
-        &mut self,
-        expression: &Expr,
-        frame: &Frame<'_, '_, '_, 'db, DB>,
-    ) -> Result<(), LookupError> {
-        let expression = unnest(expression);
-        match expression {
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::StringConcat,
-                right,
-            } => {
-                self.visit(left, frame)?;
-                return self.visit(right, frame);
-            }
-            Expr::Value(value) if !matches!(value.value, Value::Placeholder(_)) => {
-                return Ok(());
-            }
-            Expr::TypedString(_) => return Ok(()),
-            Expr::Cast { expr, .. } => {
-                let target = frame.context.type_of(expression)?;
-                return if self.string(&target) {
-                    self.visit(expr, frame)
-                } else {
-                    Ok(())
-                };
-            }
-            Expr::Case {
-                conditions,
-                else_result,
-                ..
-            } => {
-                for result in conditions
-                    .iter()
-                    .map(|condition| &condition.result)
-                    .chain(else_result.as_deref())
-                {
-                    self.visit(result, frame)?;
-                }
-                return Ok(());
-            }
-            Expr::Function(call) => {
-                if let Some(arguments) = ["coalesce", "greatest", "least"]
-                    .into_iter()
-                    .find_map(|keyword| keyword_arguments(call, keyword))
-                {
-                    for argument in arguments {
-                        self.visit(argument, frame)?;
-                    }
-                    return Ok(());
-                }
-                if let Some(mut arguments) = keyword_arguments(call, "nullif") {
-                    return arguments
-                        .next()
-                        .map_or(Ok(()), |first| self.visit(first, frame));
-                }
-            }
-            _ => {}
-        }
-        if let Some(call) = frame.context.call(expression)?
-            && let CallResolution::Selected(selected) = call.resolution()
-            && selected.function().target_name().schema() == Some("pg_catalog")
-        {
-            let arguments = call.arguments();
-            match selected.function().name() {
-                name if QUOTING.contains(&name) => return Ok(()),
-                "format" => return self.formatted(arguments, frame),
-                "concat" | "concat_ws" => {
-                    for argument in arguments {
-                        self.visit(argument, frame)?;
-                    }
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        let operand = frame.context.type_of(expression)?;
-        let string = if operand == OperandType::Unknown {
-            // A trigger row field the trigger tables type differently.
-            frame
-                .context
-                .row_field_types(expression)?
-                .iter()
-                .any(|(_, field)| self.string(field))
-        } else {
-            self.string(&operand)
-        };
-        if !string {
-            return Ok(());
-        }
-        match read(expression, frame)?.map(VariableRead::reaching) {
-            Some(Reaching::Unreachable) => Ok(()),
-            Some(Reaching::Definitions(definitions)) => {
-                for definition in definitions {
-                    self.follow(definition, expression)?;
-                }
-                Ok(())
-            }
-            None => {
-                self.spliced(expression);
-                Ok(())
-            }
-        }
-    }
-
-    /// Visits the value `definition` assigns to the variable `operand`
-    /// reads whole, or records `operand` when the definition leaves a value
-    /// the body does not spell out, such as an argument or a query's output.
-    fn follow(
-        &mut self,
-        definition: &Definition<'_, 'db, DB>,
-        operand: &Expr,
-    ) -> Result<(), LookupError> {
-        if self.followed.contains(&definition.id()) {
-            return Ok(());
-        }
-        self.followed.push(definition.id());
-        match definition.source() {
-            DefinitionSource::Null => Ok(()),
-            DefinitionSource::Value(value)
-                if definition.part().is_empty()
-                    && let Some(scope) = definition.scope() =>
-            {
-                let scope = ExpressionScope::PlPgSql(&scope);
-                let context = ExpressionContext::for_expression(
-                    value,
-                    &scope,
-                    self.database,
-                    IdentifierCase::Folded,
-                )?;
-                let reads = definition.reads(IdentifierCase::Folded)?;
-                self.visit(
-                    value,
-                    &Frame {
-                        context: &context,
-                        reads: &reads,
-                    },
-                )
-            }
-            _ => {
-                self.spliced(operand);
-                Ok(())
-            }
-        }
-    }
-
-    /// Records `operand` as spliced in without quoting.
-    fn spliced(&mut self, operand: &Expr) {
-        let operand = operand.to_string();
-        if !self.found.contains(&operand) {
-            self.found.push(operand);
-        }
-    }
-
-    /// Visits the values a `format` call fills into `%s` placeholders, and
-    /// every value and the pattern itself when the pattern is not a constant.
-    fn formatted(
-        &mut self,
-        arguments: &[&Expr],
-        frame: &Frame<'_, '_, '_, 'db, DB>,
-    ) -> Result<(), LookupError> {
-        let Some((pattern, values)) = arguments.split_first() else {
-            return Ok(());
-        };
-        let Some(text) = string_constant(pattern) else {
-            self.visit(pattern, frame)?;
-            for value in values {
-                self.visit(value, frame)?;
-            }
-            return Ok(());
-        };
-        for position in plain_positions(text) {
-            if let Some(value) = values.get(position) {
-                self.visit(value, frame)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The read of the PL/pgSQL variable `expression` names whole, by name or
-/// as `$n`, among the reads of `frame`.
-fn read<'f, 'r, 'db, DB: DatabaseLike>(
-    expression: &Expr,
-    frame: &Frame<'f, '_, 'r, 'db, DB>,
-) -> Result<Option<&'f VariableRead<'r, 'db, DB>>, LookupError> {
-    if let Expr::Value(value) = expression
-        && let Value::Placeholder(placeholder) = &value.value
-    {
-        let position = placeholder
-            .strip_prefix('$')
-            .and_then(|digits| digits.parse::<usize>().ok());
-        return Ok(frame.reads.iter().find(|read| {
-            matches!(read.variable().kind(), VariableKind::Parameter { position: parameter, .. } if Some(*parameter) == position)
-        }));
-    }
-    let Some((ColumnDefinition::Variable(variable), _)) = frame.context.reference(expression)?
-    else {
-        return Ok(None);
-    };
-    Ok(frame
-        .reads
-        .iter()
-        .find(|read| read.variable().id() == variable.id()))
 }
 
 impl<DB: DatabaseLike> FunctionRule for DynamicSqlInjection<DB> {
@@ -451,26 +167,14 @@ impl<DB: DatabaseLike> FunctionRule for DynamicSqlInjection<DB> {
             Err(error) => return Err(error.into()),
         };
         for site in &sites {
-            let context = site.context(IdentifierCase::Folded)?;
-            let reads = site.reads(IdentifierCase::Folded)?;
-            let mut splices = Splices {
-                database,
-                followed: Vec::new(),
-                found: Vec::new(),
-            };
-            splices.visit(
-                site.command(),
-                &Frame {
-                    context: &context,
-                    reads: &reads,
-                },
-            )?;
-            if splices.found.is_empty() {
+            let text = command_text(database, site)?;
+            let mut found = Vec::new();
+            spliced(&text, &mut Vec::new(), &mut found);
+            if found.is_empty() {
                 continue;
             }
             let signature = signature(function, database);
-            let operands = splices
-                .found
+            let operands = found
                 .iter()
                 .map(|operand| format!("'{operand}'"))
                 .collect::<Vec<_>>()

@@ -114,6 +114,7 @@ mod boolean_form_support;
 mod clause_support;
 mod clock_support;
 mod closed_set_support;
+mod command_text_support;
 mod consumed_key_support;
 mod credential_support;
 mod cte_support;

@@ -69,6 +69,7 @@ rule_icons! {
     "leakproof_user_function" => FaFaucetDrip,
     "discarded_type_modifier" => FaEraser,
     "dynamic_sql_injection" => FaSyringe,
+    "schema_change_in_function" => FaWandMagicSparkles,
     "unsatisfiable_check" => FaCircleXmark,
     "null_only_check" => FaCircleXmark,
     "contradictory_checks" => FaCircleXmark,

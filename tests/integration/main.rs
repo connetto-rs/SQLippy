@@ -123,6 +123,7 @@ mod restrictive_without_permissive;
 mod role_memberships;
 mod row_level_security_without_policies;
 mod schema_allowances;
+mod schema_changes_in_functions;
 mod script_rules;
 mod self_asserted_claims;
 mod self_granting_writes;

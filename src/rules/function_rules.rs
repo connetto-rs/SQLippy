@@ -2,6 +2,8 @@
 
 mod dynamic_sql_injection;
 pub use dynamic_sql_injection::DynamicSqlInjection;
+mod schema_change_in_function;
+pub use schema_change_in_function::SchemaChangeInFunction;
 mod definer_without_search_path;
 pub use definer_without_search_path::DefinerWithoutSearchPath;
 mod definer_temporary_schema_not_last;
