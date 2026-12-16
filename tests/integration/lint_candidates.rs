@@ -124,6 +124,87 @@ fn filtering_views_clients_reach_without_a_barrier_are_reported() {
     );
 }
 
+const READ_SOURCES: &str = "CREATE ROLE readers; GRANT readers TO app;
+    CREATE TABLE private.open (id INT, kind TEXT);
+    CREATE TABLE private.guarded (id INT, kind TEXT);
+    ALTER TABLE private.guarded ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY guarded_read ON private.guarded FOR SELECT TO app USING (id = 1);";
+
+/// Objects the barrier rule reports for `sql` over `READ_SOURCES`.
+fn barrier_findings(sql: &str) -> Vec<String> {
+    objects(
+        SecurityBarrierMissingOnFilteringView::default(),
+        exposed(),
+        &format!("{ROLES} {READ_SOURCES} {sql}"),
+    )
+}
+
+#[test]
+fn filtering_views_whose_callers_read_the_hidden_rows_directly_are_not_reported() {
+    for sql in [
+        "CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.guarded WHERE kind LIKE 'ownable';
+         GRANT SELECT ON private.guarded, private.v TO app;",
+        "CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.guarded WHERE kind LIKE 'ownable';
+         GRANT SELECT (id, kind) ON private.guarded TO app; GRANT SELECT ON private.v TO app;",
+        "CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.guarded WHERE kind LIKE 'ownable';
+         GRANT SELECT ON private.guarded, private.v TO readers;",
+        "CREATE VIEW private.v AS SELECT * FROM private.open WHERE kind <> '';
+         GRANT SELECT ON private.open, private.v TO PUBLIC;",
+        "CREATE VIEW private.inner_view AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT ON private.inner_view, private.v TO app;",
+        "CREATE VIEW private.inner_view AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT ON private.inner_view, private.v TO app;",
+        "CREATE VIEW private.inner_view WITH (security_invoker = true) AS SELECT * FROM private.open;
+         CREATE VIEW private.v AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT ON private.open, private.v TO app;",
+        "CREATE VIEW private.inner_view (id, kind) AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT (id, kind) ON private.inner_view TO app; GRANT SELECT ON private.v TO app;",
+        "CREATE MATERIALIZED VIEW private.stored AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v AS SELECT * FROM private.stored WHERE kind <> '';
+         GRANT SELECT ON private.stored, private.v TO app;",
+        "CREATE FOREIGN TABLE private.remote (id INT, kind TEXT) SERVER archive;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.remote WHERE kind <> '';
+         GRANT SELECT ON private.remote, private.v TO app;",
+        "CREATE SEQUENCE private.counter;
+         CREATE VIEW private.v AS SELECT last_value FROM private.counter WHERE is_called;
+         GRANT SELECT ON private.counter, private.v TO app;",
+    ] {
+        assert_eq!(barrier_findings(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+#[test]
+fn filtering_views_hiding_rows_their_callers_cannot_read_directly_are_reported() {
+    for sql in [
+        "CREATE VIEW private.v AS SELECT * FROM private.guarded WHERE kind LIKE 'ownable';
+         GRANT SELECT ON private.guarded, private.v TO app;",
+        "CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.guarded WHERE kind LIKE 'ownable';
+         GRANT SELECT (id) ON private.guarded TO app; GRANT SELECT ON private.v TO app;",
+        "CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.guarded WHERE kind LIKE 'ownable';
+         GRANT SELECT ON private.guarded TO app; GRANT SELECT ON private.v TO PUBLIC;",
+        "CREATE VIEW private.v AS SELECT id, (SELECT kind FROM private.guarded AS g WHERE g.id = o.id) AS hidden
+           FROM private.open AS o WHERE kind <> '';
+         GRANT SELECT ON private.open, private.guarded, private.v TO app;",
+        "CREATE VIEW private.inner_view WITH (security_invoker = true) AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT ON private.guarded, private.inner_view, private.v TO app;",
+        "CREATE VIEW private.inner_view (id, kind) AS SELECT * FROM private.guarded;
+         CREATE VIEW private.v WITH (security_invoker = true) AS SELECT * FROM private.inner_view WHERE kind <> '';
+         GRANT SELECT (id) ON private.inner_view TO app; GRANT SELECT ON private.v TO app;",
+        "CREATE FOREIGN TABLE private.remote (id INT, kind TEXT) SERVER archive;
+         CREATE VIEW private.v AS SELECT * FROM private.remote WHERE kind <> '';
+         GRANT SELECT ON private.remote, private.v TO app;",
+        "CREATE SEQUENCE private.counter;
+         CREATE VIEW private.v AS SELECT last_value FROM private.counter WHERE is_called;
+         GRANT SELECT ON private.v TO app;",
+    ] {
+        assert_eq!(barrier_findings(sql), ["v"], "{sql}");
+    }
+}
+
 #[test]
 fn tables_with_row_level_security_and_no_policy_are_reported() {
     assert_eq!(
