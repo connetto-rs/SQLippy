@@ -178,7 +178,13 @@ use crate::{
 /// policy or of every permissive one, while the key compares that column by
 /// identity with a referenced column that every client role holding `INSERT`
 /// or `UPDATE` on it writes only so pinned. Only rows of the writer's own
-/// principal then hold the value the key looks up.
+/// principal then hold the value the key looks up. A check that none of
+/// these excuses whole is also excused when each of its arms is excused by
+/// one of them, an arm being one permissive policy beside the restrictive
+/// ones or one disjunct of an `OR` among their conjuncts, as
+/// `first_version_id = id OR first_version_id IN (SELECT id FROM grants
+/// WHERE grantee = current_user)` is when the `SELECT` policy of the table
+/// tests `id` against that set.
 ///
 /// An insert is also excused when every referenced row the key can match
 /// already holds a referencing row with the same values of a unique key of

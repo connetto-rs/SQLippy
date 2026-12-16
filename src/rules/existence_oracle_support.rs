@@ -883,6 +883,18 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         held
     }
 
+    /// Whether `conjunct` pins a principal column of the key to a declared
+    /// principal accessor.
+    fn pins_principal_key(&self, conjunct: &Expr) -> bool {
+        self.key_columns
+            .iter()
+            .enumerate()
+            .any(|(position, column)| {
+                self.principal_columns & 1 << position != 0
+                    && pins_to_principal(self.deployment, conjunct, column)
+            })
+    }
+
     /// Whether `gate` pins a principal column of the key to a declared
     /// principal accessor for every row it admits.
     fn pins_principal_column(&self, gate: &RowGate<'_, DB::Policy>) -> bool {
@@ -1332,20 +1344,84 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
             return Ok(confined);
         }
+        self.columns_confined_by_conjuncts(
+            conjuncts(clause)
+                .into_iter()
+                .map(|conjunct| (policy, conjunct)),
+        )
+    }
+
+    /// The key columns a row meeting every one of `held`, each with the
+    /// policy stating it, holds confined, which are those one of them
+    /// confines, or every one when together they hold the key to the
+    /// written row's own.
+    fn columns_confined_by_conjuncts<'e>(
+        &self,
+        held: impl IntoIterator<Item = (&'e DB::Policy, &'e Expr)>,
+    ) -> Result<u64, LookupError>
+    where
+        DB::Policy: 'e,
+    {
         let mut confined = 0;
-        let mut held = self.written_row.unwrap_or_default();
-        for conjunct in conjuncts(clause) {
-            held |= self.columns_held_to_written_row(conjunct);
+        let mut own = self.written_row.unwrap_or_default();
+        for (policy, conjunct) in held {
+            own |= self.columns_held_to_written_row(conjunct);
             confined |= if disjuncts(conjunct).len() > 1 {
                 self.columns_confined_by_clause(policy, conjunct)?
             } else {
                 self.columns_confined_by_conjunct(policy, conjunct)?
             };
         }
-        if self.written_row.is_some() && (held == self.whole_key() || self.covers_row_key(held)) {
+        if self.written_row.is_some() && (own == self.whole_key() || self.covers_row_key(own)) {
             return Ok(self.whole_key());
         }
         Ok(confined)
+    }
+
+    /// Whether every row meeting each of `held`, each with the policy
+    /// stating it, holds a key confined, a principal column of it pinned or
+    /// one matching only rows `read` passes for `role`, or each arm of a
+    /// disjunction among them does. Every such row meets each of `guards`.
+    fn excuses_conjunction(
+        &self,
+        held: &[(&DB::Policy, &Expr)],
+        read: Option<&RowSecurity<'_, DB::Policy>>,
+        role: Option<&'a DB::Role>,
+        guards: &[Expr],
+    ) -> Result<bool, LookupError> {
+        if self.columns_confined_by_conjuncts(held.iter().copied())? == self.whole_key()
+            || held
+                .iter()
+                .any(|(_, conjunct)| self.pins_principal_key(conjunct))
+        {
+            return Ok(true);
+        }
+        if let Some(read) = read {
+            let clauses: Vec<&Expr> = held.iter().map(|(_, conjunct)| *conjunct).collect();
+            if self.reads_matched_rows(&clauses, &[], read, role, guards)? {
+                return Ok(true);
+            }
+        }
+        let Some(index) = held
+            .iter()
+            .position(|(_, conjunct)| disjuncts(conjunct).len() > 1)
+        else {
+            return Ok(false);
+        };
+        let (policy, disjunction) = held[index];
+        for arm in disjuncts(disjunction) {
+            let mut split = held.to_vec();
+            split.splice(
+                index..=index,
+                conjuncts(arm)
+                    .into_iter()
+                    .map(|conjunct| (policy, conjunct)),
+            );
+            if !self.excuses_conjunction(&split, read, role, guards)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the gate confines every key column for every row it admits:
@@ -1365,13 +1441,15 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     }
 
     /// Whether every row of the referenced table the key can match passes
-    /// the `SELECT` policies `read`, for every row `written` admits, or every
-    /// row when no gate applies, meeting each of `guards`. A row meeting a
-    /// condition whose rows the permissive policies are declared to admit
-    /// passes them. Policies `role` may not evaluate pass no row.
+    /// the `SELECT` policies `read`, for every written row meeting each of
+    /// `restrictive` and `guards` and one of `permissive` when it holds any.
+    /// A row meeting a condition whose rows the permissive policies are
+    /// declared to admit passes them. Policies `role` may not evaluate pass
+    /// no row.
     fn reads_matched_rows(
         &self,
-        written: Option<&RowGate<'_, DB::Policy>>,
+        restrictive: &[&Expr],
+        permissive: &[&Expr],
         read: &RowSecurity<'_, DB::Policy>,
         role: Option<&'a DB::Role>,
         guards: &[Expr],
@@ -1392,7 +1470,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             &reading,
             &self.readable,
             |condition| is_tautology(self.database, self.parent, condition),
-            |condition| reading.gate_implies(written, condition),
+            |condition| reading.gate_implies(restrictive, permissive, condition),
         )
     }
 
@@ -3849,36 +3927,28 @@ struct Reading<'c, 'a, DB: DatabaseLike> {
 }
 
 impl<DB: DatabaseLike> Reading<'_, '_, DB> {
-    /// Whether every row `gate` admits meets `condition`, because a guard,
-    /// a restrictive term or every permissive one implies it, or each of its
-    /// conjuncts. A term may assume the guards and restrictive terms beside
-    /// it. Without a gate, only the guards hold the row.
+    /// Whether every written row meeting each of `restrictive` and one of
+    /// `permissive`, when it holds any, meets `condition`, because a guard,
+    /// a restrictive clause or every permissive one implies it, or each of
+    /// its conjuncts. A clause may assume the guards and restrictive clauses
+    /// beside it.
     fn gate_implies(
         &self,
-        gate: Option<&RowGate<'_, DB::Policy>>,
+        restrictive: &[&Expr],
+        permissive: &[&Expr],
         condition: &Condition<'_, u64>,
     ) -> Result<bool, LookupError> {
-        let restrictive: Vec<&Expr> = gate
-            .into_iter()
-            .flat_map(RowGate::restrictive)
-            .map(|term| term.expression().expression())
-            .chain(self.guards)
-            .collect();
-        let context: Vec<&Expr> = restrictive
-            .iter()
-            .flat_map(|clause| conjuncts(clause))
-            .collect();
-        for clause in &restrictive {
+        let held: Vec<&Expr> = restrictive.iter().copied().chain(self.guards).collect();
+        let context: Vec<&Expr> = held.iter().flat_map(|clause| conjuncts(clause)).collect();
+        for clause in &held {
             if clause_implies(self, clause, condition, &context)? {
                 return Ok(true);
             }
         }
-        if let Some(gate) = gate
-            && !gate.permissive().is_empty()
-        {
+        if !permissive.is_empty() {
             let mut every = true;
-            for term in gate.permissive() {
-                if !clause_implies(self, term.expression().expression(), condition, &context)? {
+            for clause in permissive {
+                if !clause_implies(self, clause, condition, &context)? {
                     every = false;
                     break;
                 }
@@ -3891,7 +3961,7 @@ impl<DB: DatabaseLike> Reading<'_, '_, DB> {
             return Ok(false);
         }
         for part in &condition.parts {
-            if !self.gate_implies(gate, part)? {
+            if !self.gate_implies(restrictive, permissive, part)? {
                 return Ok(false);
             }
         }
@@ -4570,8 +4640,10 @@ fn scalar(query: &Query) -> Option<&Expr> {
 /// Whether `role` may write a key of its choosing through `statement` on
 /// `child`, past its policies and unconfined by them, while `read` holds
 /// the `SELECT` policies it meets on the referenced table, when it may read
-/// it. Every written row whose key is checked also meets each of `guards`,
-/// and a guard settling the key as a check's conjunct would confines it.
+/// it. Each arm of a gate, a permissive term or a disjunct among its
+/// conjuncts, may be excused by a different proof. Every written row whose key
+/// is checked also meets each of `guards`, and a guard settling the key as
+/// a check's conjunct would confines it.
 pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
     confinement: &Confinement<'a, DB>,
     child: &'a DB::Table,
@@ -4589,12 +4661,12 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
             return Ok(false);
         }
     }
-    let reads_matched_rows = |gate| match read {
-        Some(read) => confinement.reads_matched_rows(gate, read, role, guards),
+    let reads_matched_rows = |restrictive: &[&Expr], permissive: &[&Expr]| match read {
+        Some(read) => confinement.reads_matched_rows(restrictive, permissive, read, role, guards),
         None => Ok(false),
     };
     let Some(gates) = security.gates() else {
-        return Ok(security.exemption().is_some() && !reads_matched_rows(None)?);
+        return Ok(security.exemption().is_some() && !reads_matched_rows(&[], &[])?);
     };
     for gate in gates {
         if admits_nothing(confinement.database, child, gate)? {
@@ -4604,12 +4676,46 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
     for gate in gates.iter().filter(|gate| gate.row() == written) {
         if confinement.confining_gate(gate)?
             || confinement.pins_principal_column(gate)
-            || reads_matched_rows(Some(gate))?
+            || reads_matched_rows(&clauses(gate.restrictive()), &clauses(gate.permissive()))?
         {
+            return Ok(false);
+        }
+        let mut held: Vec<(&DB::Policy, &Expr)> = gate
+            .restrictive()
+            .iter()
+            .flat_map(|term| {
+                conjuncts(term.expression().expression())
+                    .into_iter()
+                    .map(|conjunct| (term.policy(), conjunct))
+            })
+            .collect();
+        let restricted = held.len();
+        let mut every = true;
+        for term in gate.permissive() {
+            held.truncate(restricted);
+            held.extend(
+                conjuncts(term.expression().expression())
+                    .into_iter()
+                    .map(|conjunct| (term.policy(), conjunct)),
+            );
+            if !confinement.excuses_conjunction(&held, read, role, guards)? {
+                every = false;
+                break;
+            }
+        }
+        if every {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// The clause of each of `terms`.
+fn clauses<'t, P>(terms: &'t [GateTerm<'_, P>]) -> Vec<&'t Expr> {
+    terms
+        .iter()
+        .map(|term| term.expression().expression())
+        .collect()
 }
 
 /// The stored names of `columns` of `table` that every client role writes
