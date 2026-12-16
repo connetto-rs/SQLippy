@@ -69,7 +69,15 @@ use crate::{
 /// row, whether it tests the column `IS NULL` or the referencing table's
 /// enforced and validated checks force it, as `kind IN ('folder', 'project')`
 /// does under `CHECK ((kind = 'owned') = (created_by_id IS NOT NULL))` with
-/// `kind` `NOT NULL`. A write is also excused when the check makes every row
+/// `kind` `NOT NULL`. A check on a key of a table into itself confines the
+/// key when it equates each key column, or those the key maps onto a unique
+/// key of the table that is not deferrable, with the column the key maps it
+/// onto in the written row, as `first_version_id = id`, each a plain column
+/// reference. The key then matches the written row or no row, and a hidden
+/// row holding the written row's unique key refuses the write with `23505`
+/// first, as
+/// [`UniqueKeyExistenceOracle`](crate::prelude::UniqueKeyExistenceOracle)
+/// reports. A write is also excused when the check makes every row
 /// the key can match readable, which holds when every restrictive and at
 /// least one permissive `SELECT` policy of the referenced table tests the
 /// columns the
@@ -699,7 +707,8 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
 /// The confinement of the key columns of `foreign_key` into `parent`, also
 /// settling a key pinned to a principal accessor in a column the key
 /// compares by identity with a column of `parent` holding each value only in
-/// rows of one principal, as [`principal_columns`] decides.
+/// rows of one principal, as [`principal_columns`] decides, and a key into
+/// its own table held to the written row's values.
 fn confinement<'db, DB: DatabaseLike>(
     database: &'db DB,
     deployment: &'db Deployment,
@@ -717,10 +726,11 @@ fn confinement<'db, DB: DatabaseLike>(
             principal.push(column.stored_column_name());
         }
     }
-    Ok(Confinement::new(
+    let child = foreign_key.host_table(database);
+    let confinement = Confinement::new(
         database,
         deployment,
-        foreign_key.host_table(database),
+        child,
         key_columns
             .iter()
             .copied()
@@ -733,7 +743,12 @@ fn confinement<'db, DB: DatabaseLike>(
             .collect(),
         true,
     )?
-    .with_principal_columns(principal))
+    .with_principal_columns(principal);
+    Ok(if child == parent {
+        confinement.matching_written_row()
+    } else {
+        confinement
+    })
 }
 
 /// The columns of a unique key of the referencing table that every row of
