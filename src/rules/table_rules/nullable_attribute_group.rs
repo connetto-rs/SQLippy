@@ -5,7 +5,7 @@ use std::{convert::Infallible, iter, ops::ControlFlow};
 use sql_traits::{
     errors::LookupError,
     structs::{Assumption, IdentifierCase, Outcomes, TruthMemo},
-    traits::{CheckConstraintLike, ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike},
+    traits::{CheckConstraintLike, ColumnLike, DatabaseLike, TableLike},
     utils::walk::walk_expressions,
 };
 use sqlparser::ast::{BinaryOperator, Expr, Ident};
@@ -17,8 +17,8 @@ use crate::{
         authority_support::is_literal,
         closed_set_support::stored_name,
         external_key_support::table_references,
-        key_support::Reference,
-        null_support::{checked_assumptions, null_test},
+        key_support::{Reference, indexed_keys},
+        null_support::{checked_constraints, null_test},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
@@ -109,7 +109,7 @@ CREATE TABLE submission_decisions (submission_id bigint PRIMARY KEY REFERENCES s
 struct Rows<'a, DB: DatabaseLike> {
     database: &'a DB,
     table: &'a DB::Table,
-    checks: Vec<Assumption<'a, DB>>,
+    checks: Vec<&'a DB::CheckConstraint>,
     memo: TruthMemo<'a>,
 }
 
@@ -121,15 +121,19 @@ impl<DB: DatabaseLike> Rows<'_, DB> {
         expression: &Expr,
         assumed: &[(&Expr, Outcomes)],
     ) -> Result<Outcomes, LookupError> {
-        let mut assumptions = self.checks.clone();
-        assumptions.extend(
-            assumed
-                .iter()
-                .map(|&(expression, outcomes)| Assumption::Expression {
-                    expression,
-                    outcomes,
-                }),
-        );
+        let assumptions: Vec<Assumption<'_, DB>> = self
+            .checks
+            .iter()
+            .map(|check| Assumption::Check(*check))
+            .chain(
+                assumed
+                    .iter()
+                    .map(|&(expression, outcomes)| Assumption::Expression {
+                        expression,
+                        outcomes,
+                    }),
+            )
+            .collect();
         Ok(self
             .table
             .truth_under_memoized(
@@ -149,7 +153,7 @@ impl<DB: DatabaseLike> Rows<'_, DB> {
 /// apart, so only columns sharing an index may be kept `NULL` together.
 fn linked<DB: DatabaseLike>(
     database: &DB,
-    checks: &[Assumption<'_, DB>],
+    checks: &[&DB::CheckConstraint],
     columns: &[&DB::Column],
 ) -> Result<Vec<Option<usize>>, LookupError> {
     fn root(parent: &mut [usize], mut node: usize) -> usize {
@@ -161,10 +165,7 @@ fn linked<DB: DatabaseLike>(
     }
     let mut parent: Vec<usize> = (0..columns.len()).collect();
     let mut beside = vec![false; columns.len()];
-    for assumption in checks {
-        let Assumption::Check(check) = assumption else {
-            continue;
-        };
+    for check in checks {
         let read: Vec<usize> = check
             .columns(database)?
             .filter_map(|read| columns.iter().position(|column| *column == read))
@@ -290,34 +291,19 @@ fn is_identifier<DB: DatabaseLike>(
             stripped.push(rest);
         }
     }
-    let matches_key = |key: &[&DB::Column]| {
-        key.len() == group.len()
-            && stripped.iter().any(|rest| {
-                group.iter().zip(rest).all(|(column, name)| {
-                    key.iter().any(|key_column| {
-                        key_column.stored_column_name() == *name
-                            && ColumnLike::is_compatible_with(*column, database, *key_column)
+    for table in database.tables() {
+        if indexed_keys(database, table)?.iter().any(|key| {
+            key.len() == group.len()
+                && stripped.iter().any(|rest| {
+                    group.iter().zip(rest).all(|(column, name)| {
+                        key.iter().any(|key_column| {
+                            key_column.stored_column_name() == *name
+                                && ColumnLike::is_compatible_with(*column, database, *key_column)
+                        })
                     })
                 })
-            })
-    };
-    for table in database.tables() {
-        if matches_key(&table.primary_key_columns(database)?.collect::<Vec<_>>()) {
+        }) {
             return Ok(true);
-        }
-        for index in table.unique_indices(database)? {
-            if index.predicate().is_none()
-                && matches_key(&index.columns(database)?.collect::<Vec<_>>())
-            {
-                return Ok(true);
-            }
-        }
-        for index in table.indices(database)?.filter(|index| index.is_unique()) {
-            if index.predicate().is_none()
-                && matches_key(&index.columns(database)?.collect::<Vec<_>>())
-            {
-                return Ok(true);
-            }
         }
     }
     Ok(false)
@@ -354,12 +340,12 @@ struct Comparison {
 
 /// The comparisons of a column no row holds `NULL` in with a literal that
 /// the checks of `rows` write, with `=` or `<>`, each once.
-fn comparisons<DB: DatabaseLike>(rows: &Rows<'_, DB>) -> Result<Vec<Comparison>, LookupError> {
-    let mut written: Vec<(String, Expr)> = Vec::new();
-    for assumption in &rows.checks {
-        let Assumption::Check(check) = assumption else {
-            continue;
-        };
+fn comparisons<DB: DatabaseLike>(
+    rows: &Rows<'_, DB>,
+    columns: &[&DB::Column],
+) -> Result<Vec<Comparison>, LookupError> {
+    let mut written: Vec<(&DB::Column, Expr)> = Vec::new();
+    for check in &rows.checks {
         let ControlFlow::Continue(()) =
             walk_expressions(check.expression(rows.database), |expression| {
                 if let Expr::BinaryOp {
@@ -371,8 +357,11 @@ fn comparisons<DB: DatabaseLike>(rows: &Rows<'_, DB>) -> Result<Vec<Comparison>,
                     for (column, value) in [(left, right), (right, left)] {
                         if is_literal(value)
                             && let Some(name) = stored_name(column)
+                            && let Some(column) = columns
+                                .iter()
+                                .find(|column| column.stored_column_name() == name)
                         {
-                            written.push((name.into_owned(), (**value).clone()));
+                            written.push((*column, (**value).clone()));
                         }
                     }
                 }
@@ -380,14 +369,7 @@ fn comparisons<DB: DatabaseLike>(rows: &Rows<'_, DB>) -> Result<Vec<Comparison>,
             });
     }
     let mut comparisons: Vec<Comparison> = Vec::new();
-    for (name, value) in written {
-        let Some(column) = rows
-            .table
-            .columns(rows.database)?
-            .find(|column| column.stored_column_name() == name)
-        else {
-            continue;
-        };
+    for (column, value) in written {
         let rendered = format!("{} = {value}", column.column_name());
         if comparisons
             .iter()
@@ -398,7 +380,10 @@ fn comparisons<DB: DatabaseLike>(rows: &Rows<'_, DB>) -> Result<Vec<Comparison>,
         }
         comparisons.push(Comparison {
             expression: Expr::BinaryOp {
-                left: Box::new(Expr::Identifier(Ident::with_quote('"', name))),
+                left: Box::new(Expr::Identifier(Ident::with_quote(
+                    '"',
+                    column.stored_column_name().into_owned(),
+                ))),
                 op: BinaryOperator::Eq,
                 right: Box::new(value),
             },
@@ -438,7 +423,7 @@ impl<DB: DatabaseLike> TableRule for NullableAttributeGroup<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        let checks = checked_assumptions(database, table)?;
+        let checks = checked_constraints(database, table)?;
         if checks.is_empty() {
             return Ok(());
         }
@@ -474,7 +459,7 @@ impl<DB: DatabaseLike> TableRule for NullableAttributeGroup<DB> {
             return Ok(());
         }
         let references = table_references(database, reporter.deployment(), table)?;
-        let comparisons = comparisons(&rows)?;
+        let comparisons = comparisons(&rows, &columns)?;
         let name = table.table_name();
         for group in groups {
             let first = group[0];

@@ -92,6 +92,38 @@ fn columns_kept_together_without_a_state_are_reported_as_together() {
 }
 
 #[test]
+fn a_state_the_checks_do_not_tie_the_columns_to_is_not_named() {
+    let messages = reported(&submissions(
+        "CHECK (state = 0 OR state = 1),
+         CHECK ((decision_code IS NULL) = (decision_weight IS NULL))",
+    ));
+    assert_eq!(
+        messages,
+        [
+            "The columns (decision_code, decision_weight) of 'submissions' are NULL together, so they store an optional fact in nullable columns of its rows."
+        ]
+    );
+}
+
+#[test]
+fn interleaved_groups_one_check_links_are_reported_apart() {
+    let messages = reported(
+        "CREATE TABLE shipments (id UUID PRIMARY KEY, delivered_at TIMESTAMPTZ,
+            refunded_at TIMESTAMPTZ, signed_by TEXT, refund_reason TEXT,
+            CHECK ((delivered_at IS NULL) = (signed_by IS NULL)),
+            CHECK ((refunded_at IS NULL) = (refund_reason IS NULL)),
+            CHECK (refunded_at IS NULL OR delivered_at IS NOT NULL));",
+    );
+    assert_eq!(
+        messages,
+        [
+            "The columns (delivered_at, signed_by) of 'shipments' are NULL together, so they store an optional fact in nullable columns of its rows.",
+            "The columns (refunded_at, refund_reason) of 'shipments' are NULL together, so they store an optional fact in nullable columns of its rows.",
+        ]
+    );
+}
+
+#[test]
 fn columns_the_checks_do_not_prove_together_are_left_alone() {
     for checks in [
         // A NULL state satisfies both checks whatever the columns hold.
@@ -230,6 +262,15 @@ fn an_identifier_naming_a_key_without_a_foreign_key_is_left_alone() {
         );
         assert_eq!(reported(&sql), Vec::<String>::new(), "{table} {prefix}");
     }
+}
+
+#[test]
+fn an_identifier_naming_a_unique_key_is_left_alone() {
+    let sql = "CREATE TABLE apps (namespace_id UUID NOT NULL, id UUID NOT NULL,
+            UNIQUE (namespace_id, id));
+        CREATE TABLE events (id UUID PRIMARY KEY, app_namespace_id UUID, app_id UUID,
+            CHECK ((app_namespace_id IS NULL) = (app_id IS NULL)));";
+    assert_eq!(reported(sql), Vec::<String>::new());
 }
 
 #[test]

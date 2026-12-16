@@ -121,6 +121,25 @@ pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
         .truth)
 }
 
+/// The enforced and validated checks of `table`, which every stored row
+/// satisfies.
+///
+/// # Errors
+///
+/// Returns the lookup error reading the checks of `table` raised.
+pub(crate) fn checked_constraints<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    table: &'db DB::Table,
+) -> Result<Vec<&'db DB::CheckConstraint>, LookupError> {
+    let mut checks = Vec::new();
+    for check in table.check_constraints(database)? {
+        if check.is_enforced() && check.is_validated(database)? {
+            checks.push(check);
+        }
+    }
+    Ok(checks)
+}
+
 /// The enforced and validated checks of `table`, each an assumption every
 /// stored row satisfies.
 ///
@@ -131,13 +150,10 @@ pub(crate) fn checked_assumptions<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
 ) -> Result<Vec<Assumption<'db, DB>>, LookupError> {
-    let mut assumptions = Vec::new();
-    for check in table.check_constraints(database)? {
-        if check.is_enforced() && check.is_validated(database)? {
-            assumptions.push(Assumption::Check(check));
-        }
-    }
-    Ok(assumptions)
+    Ok(checked_constraints(database, table)?
+        .into_iter()
+        .map(Assumption::Check)
+        .collect())
 }
 
 /// `column IS NULL`, or `column IS NOT NULL` when `null` is unset.
