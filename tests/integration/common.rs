@@ -434,3 +434,66 @@ pub fn kinded_source_leaving_open() -> [(&'static str, &'static str); 5] {
         ),
     ]
 }
+
+/// The deployment declaring `authz.caller_org()` the principal accessor of
+/// [`organization_grants`].
+pub fn organization_principal() -> Deployment {
+    Deployment::default()
+        .with_principal_accessor("authz.caller_org()")
+        .unwrap()
+}
+
+/// Grants on resources of an organization keyed by `key`, whose policies
+/// let `app` read and insert only grants of its own organization while the
+/// rest of the key stays free, with `extra` appended. The caller creates
+/// `app`.
+pub fn organization_grants(key: &str, extra: &str) -> String {
+    format!(
+        "CREATE SCHEMA authz;
+         CREATE FUNCTION authz.caller_org() RETURNS UUID LANGUAGE sql STABLE AS $$
+             SELECT current_setting('app.org')::uuid
+         $$;
+         CREATE TABLE resources (org_id UUID NOT NULL, id UUID PRIMARY KEY, UNIQUE (org_id, id));
+         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY resources_select ON resources FOR SELECT TO app
+             USING (org_id = (SELECT authz.caller_org()));
+         GRANT SELECT ON resources TO app;
+         CREATE TABLE grants (
+             resource_id UUID NOT NULL,
+             org_id UUID NOT NULL,
+             grantee UUID NOT NULL,
+             CONSTRAINT grants_pkey PRIMARY KEY ({key}),
+             FOREIGN KEY (org_id, resource_id) REFERENCES resources (org_id, id)
+         );
+         ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY grants_select ON grants FOR SELECT TO app
+             USING (org_id = (SELECT authz.caller_org()));
+         CREATE POLICY grants_insert ON grants FOR INSERT TO app
+             WITH CHECK (org_id = (SELECT authz.caller_org()));
+         GRANT SELECT, INSERT ON grants TO app;
+         {extra}"
+    )
+}
+
+/// The query of [`resource_check`] finding the resource a grant names in
+/// the grant's organization.
+pub const MATCHING_RESOURCE: &str = "SELECT 1 FROM public.resources resource
+    WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id";
+
+/// A `BEFORE` row trigger of [`organization_grants`] firing on `events`
+/// that raises unless `query` yields a row, its function declared with
+/// `security`.
+pub fn resource_check(security: &str, events: &str, query: &str) -> String {
+    format!(
+        "CREATE FUNCTION authz.grant_matches_resource() RETURNS TRIGGER LANGUAGE plpgsql {security} AS $$
+         BEGIN
+             IF NOT EXISTS ({query}) THEN
+                 RAISE EXCEPTION 'grant organization differs from its resource' USING ERRCODE = '23503';
+             END IF;
+             RETURN NEW;
+         END
+         $$;
+         CREATE TRIGGER grants_match_resource BEFORE {events} ON grants
+             FOR EACH ROW EXECUTE FUNCTION authz.grant_matches_resource();"
+    )
+}

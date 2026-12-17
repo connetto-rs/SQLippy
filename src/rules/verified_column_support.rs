@@ -1,0 +1,271 @@
+//! Columns outside a unique key that every row colliding with a written row
+//! on the key holds the written row's values of.
+//!
+//! A foreign key from key columns onto a unique key of another table fixes
+//! the rest of its columns in every stored row, but in the written row only
+//! once PostgreSQL checks the foreign key, after it checks unique keys. A
+//! `BEFORE` row trigger raising unless the written row matches the row its
+//! key columns reference fixes them before the unique check.
+
+use sql_traits::{
+    errors::LookupError,
+    structs::ColumnPrivilege,
+    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
+};
+use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
+
+use crate::{
+    deployment::Deployment,
+    rules::{
+        closed_set_support::same_identity,
+        cte_support::{stored_column, stored_table},
+        key_check_guard_support::{KeyCheck, KeyWrite, key_check, rewritten_key_columns},
+        key_support::{
+            KeyPairs, checked_each_statement, identifying_keys, key_pairs, no_inheritors,
+        },
+        null_support::may_hold_null,
+        policy_support::{conjuncts, equated, is_column_reference, unwrapped},
+        trigger_support::stored,
+    },
+};
+
+/// The command writing the rows whose columns are verified.
+pub(crate) enum Writing<'p, 'db, DB: DatabaseLike> {
+    Insert,
+    /// An `UPDATE` by a role holding this privilege on the table.
+    Update(&'p ColumnPrivilege<&'db DB::Column>),
+}
+
+/// The columns of `table` outside `key` that every stored row holding the
+/// values `writing` writes into `key` also holds the written row's values
+/// of.
+///
+/// A column counts when a foreign key of `table` maps it and key columns
+/// onto one row of a table nothing inherits from, its key columns reaching
+/// every column of a unique key there that leaves out the column's own
+/// target, each pair comparing only identical values as equal. The foreign
+/// key must be enforced, validated and not deferrable, and none of its
+/// columns may hold `NULL`, so that every stored row meets it. Every row
+/// the command writes must reach the unique check matching that row, which
+/// holds when it leaves the foreign key's columns as stored, or when the
+/// `BEFORE` row triggers that
+/// [`key_check`] reads
+/// hold it to `EXISTS` over the referenced table equating, in a top-level
+/// `AND` term of its `WHERE`, the referenced columns of these pairs with
+/// `NEW`'s. That query reads the referenced table alone, without joins,
+/// grouping or aggregates, so that a row it yields is one row of the table
+/// holding those values.
+pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    deployment: &Deployment,
+    table: &'db DB::Table,
+    key: &[&'db DB::Column],
+    writing: &Writing<'_, 'db, DB>,
+) -> Result<Vec<&'db DB::Column>, LookupError> {
+    let mut verified = Vec::new();
+    for foreign_key in table.foreign_keys(database)? {
+        let parent = foreign_key.referenced_table(database)?;
+        if !checked_each_statement(database, foreign_key)? || !no_inheritors(database, parent)? {
+            continue;
+        }
+        let hosts: Vec<&DB::Column> = foreign_key.host_columns(database)?.collect();
+        if hosts.iter().all(|host| key.contains(host))
+            || !hosts.iter().any(|host| key.contains(host))
+        {
+            continue;
+        }
+        let mut nullable = false;
+        for host in &hosts {
+            nullable |= may_hold_null(database, *host)?;
+        }
+        if nullable {
+            continue;
+        }
+        let write = match writing {
+            Writing::Insert => KeyWrite::Insert,
+            Writing::Update(privilege) => KeyWrite::update(
+                &hosts,
+                privilege,
+                rewritten_key_columns(database, deployment, foreign_key)?,
+            ),
+        };
+        let mut pairs = Vec::new();
+        for (host, referenced) in key_pairs(database, foreign_key)? {
+            if same_identity(database, host, referenced)? {
+                pairs.push((host, referenced));
+            }
+        }
+        let matched = match write {
+            KeyWrite::Update(0) => vec![hosts],
+            write => match key_check(database, foreign_key, write)? {
+                KeyCheck::Skipped => vec![hosts],
+                KeyCheck::Meeting(facts) => {
+                    let mut matched = Vec::with_capacity(facts.len());
+                    for fact in &facts {
+                        matched.push(matched_columns(database, table, parent, &pairs, fact)?);
+                    }
+                    matched
+                }
+            },
+        };
+        let unique_keys = identifying_keys(database, parent)?;
+        for matched in &matched {
+            for &(column, target) in &pairs {
+                if key.contains(&column) || verified.contains(&column) || !matched.contains(&column)
+                {
+                    continue;
+                }
+                let pinned = unique_keys.iter().any(|unique| {
+                    !unique.contains(&target)
+                        && unique.iter().all(|referenced| {
+                            pairs.iter().any(|&(host, paired)| {
+                                paired == *referenced
+                                    && key.contains(&host)
+                                    && matched.contains(&host)
+                            })
+                        })
+                });
+                if pinned {
+                    verified.push(column);
+                }
+            }
+        }
+    }
+    Ok(verified)
+}
+
+/// The host columns of `pairs` whose referenced column of `parent` the
+/// `EXISTS` of `fact` equates with the column of `table` holding `NEW`'s
+/// value, as
+/// [`key_check`] writes
+/// it, in a top-level `AND` term of its `WHERE`.
+fn matched_columns<'db, DB: DatabaseLike>(
+    database: &'db DB,
+    table: &DB::Table,
+    parent: &'db DB::Table,
+    pairs: &KeyPairs<'db, DB>,
+    fact: &Expr,
+) -> Result<Vec<&'db DB::Column>, LookupError> {
+    let mut matched = Vec::new();
+    let Expr::Exists {
+        subquery,
+        negated: false,
+    } = unwrapped(fact)
+    else {
+        return Ok(matched);
+    };
+    let SetExpr::Select(select) = subquery.body.as_ref() else {
+        return Ok(matched);
+    };
+    let ([from], Some(selection), None) = (
+        select.from.as_slice(),
+        select.selection.as_ref(),
+        select.having.as_ref(),
+    ) else {
+        return Ok(matched);
+    };
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &from.relation
+    else {
+        return Ok(matched);
+    };
+    let ungrouped =
+        matches!(&select.group_by, GroupByExpr::Expressions(items, _) if items.is_empty());
+    if subquery.with.is_some()
+        || !from.joins.is_empty()
+        || !ungrouped
+        || !select.projection.iter().all(aggregates_nothing)
+        || stored_table(database, name, None)? != Some(parent)
+    {
+        return Ok(matched);
+    }
+    let exposed = match alias {
+        Some(alias) => stored(&alias.name),
+        None => match name.0.last().and_then(|part| part.as_ident()) {
+            Some(ident) => stored(ident),
+            None => return Ok(matched),
+        },
+    };
+    let table_name = table.stored_table_name();
+    if exposed == table_name {
+        return Ok(matched);
+    }
+    for conjunct in conjuncts(selection) {
+        for (left, right) in equated(conjunct) {
+            for (referenced, written) in [(left, right), (right, left)] {
+                let Some(field) = written_field(written, &table_name) else {
+                    continue;
+                };
+                let ident = match unwrapped_reference(referenced) {
+                    Some(Expr::Identifier(ident)) => ident,
+                    Some(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
+                        [qualifier, ident] if stored(qualifier) == exposed => ident,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let Some(column) = stored_column(database, parent, alias.as_ref(), ident)? else {
+                    continue;
+                };
+                for &(host, paired) in pairs {
+                    if paired == column
+                        && host.stored_column_name() == field
+                        && !matched.contains(&host)
+                    {
+                        matched.push(host);
+                    }
+                }
+            }
+        }
+    }
+    Ok(matched)
+}
+
+/// `expression` under parentheses when it is a column reference.
+fn unwrapped_reference(expression: &Expr) -> Option<&Expr> {
+    match expression {
+        Expr::Nested(inner) => unwrapped_reference(inner),
+        reference if is_column_reference(reference) => Some(reference),
+        _ => None,
+    }
+}
+
+/// The field of `NEW` that `expression` names as the column of the table
+/// whose stored name is `table`, the quoted qualifier
+/// [`key_check`] writes.
+fn written_field<'e>(expression: &'e Expr, table: &str) -> Option<std::borrow::Cow<'e, str>> {
+    match unwrapped_reference(expression)? {
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [qualifier, field]
+                if qualifier.quote_style == Some('"') && qualifier.value == table =>
+            {
+                Some(stored(field))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `item` yields a column or a literal, so that the query yields a
+/// row only for a row its `FROM` and `WHERE` keep, which an aggregate would
+/// yield over none.
+fn aggregates_nothing(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        }
+        | SelectItem::ExprWithAliases {
+            expr: expression, ..
+        } => {
+            matches!(unwrapped(expression), Expr::Value(_))
+                || unwrapped_reference(expression).is_some()
+        }
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
+    }
+}
