@@ -13,7 +13,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
 use sqlparser::ast::{Expr, GroupByExpr, Ident, ObjectNamePart, SelectItem, SetExpr, TableFactor};
-use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference, unwrapped};
+use sqlparser_expr_eval::predicate::{conjuncts, unwrapped};
 
 use crate::{
     deployment::Deployment,
@@ -218,38 +218,31 @@ fn matched_columns<'db, DB: DatabaseLike>(
 /// The column name `expression` reads from the relation exposed as
 /// `exposed`, bare or qualified by that name.
 fn referenced_ident<'e>(expression: &'e Expr, exposed: &str) -> Option<&'e Ident> {
-    match unwrapped_reference(expression)? {
-        Expr::Identifier(ident) => Some(ident),
-        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [.., qualifier, ident] if stored(qualifier) == exposed => Some(ident),
-            _ => None,
-        },
+    match reference_parts(expression)? {
+        [ident] => Some(ident),
+        [.., qualifier, ident] if stored(qualifier) == exposed => Some(ident),
         _ => None,
     }
 }
 
-/// `expression` under parentheses when it is a column reference.
-fn unwrapped_reference(expression: &Expr) -> Option<&Expr> {
+/// The parts of the name `expression` reads under parentheses when it is a
+/// column reference.
+fn reference_parts(expression: &Expr) -> Option<&[Ident]> {
     match expression {
-        Expr::Nested(inner) => unwrapped_reference(inner),
-        reference if is_column_reference(reference) => Some(reference),
+        Expr::Nested(inner) => reference_parts(inner),
+        Expr::Identifier(ident) => Some(std::slice::from_ref(ident)),
+        Expr::CompoundIdentifier(parts) => Some(parts),
         _ => None,
     }
 }
 
 /// The field of `NEW` that `expression` names as the column of the table
-/// whose stored name is `table`, the quoted qualifier
-/// [`key_check`] writes.
+/// whose stored name is `table`, the quoted qualifier [`key_check`] writes.
 fn written_field<'e>(expression: &'e Expr, table: &str) -> Option<std::borrow::Cow<'e, str>> {
-    match unwrapped_reference(expression)? {
-        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [qualifier, field]
-                if qualifier.quote_style == Some('"') && qualifier.value == table =>
-            {
-                Some(stored(field))
-            }
-            _ => None,
-        },
+    match reference_parts(expression)? {
+        [qualifier, field] if qualifier.quote_style == Some('"') && qualifier.value == table => {
+            Some(stored(field))
+        }
         _ => None,
     }
 }
@@ -266,8 +259,7 @@ fn aggregates_nothing(item: &SelectItem) -> bool {
         | SelectItem::ExprWithAliases {
             expr: expression, ..
         } => {
-            matches!(unwrapped(expression), Expr::Value(_))
-                || unwrapped_reference(expression).is_some()
+            matches!(unwrapped(expression), Expr::Value(_)) || reference_parts(expression).is_some()
         }
         SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
     }

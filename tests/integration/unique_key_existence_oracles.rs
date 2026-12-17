@@ -4186,6 +4186,17 @@ fn a_key_whose_confined_column_no_trigger_matches_to_the_referenced_row_is_repor
             "SELECT 1 FROM (VALUES (NEW.resource_id, NEW.org_id)) resource (id, org_id)
              WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
         ),
+        format!(
+            "CREATE FUNCTION authz.claimed_resources() RETURNS TABLE (org_id UUID, id UUID)
+                 LANGUAGE sql STABLE AS $$ SELECT org_id, id FROM grants $$;
+             {}",
+            resource_check(
+                "",
+                "INSERT",
+                "SELECT 1 FROM authz.claimed_resources() resource
+                 WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
+            )
+        ),
         // An aggregate yields a row whether or not one matches.
         resource_check(
             "",
@@ -4288,6 +4299,30 @@ fn a_trigger_admitting_only_matched_rows_or_none_clears_the_key() {
              {}",
             resource_check("", "INSERT", MATCHING_RESOURCE)
         )),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_unique_index_whose_confined_column_a_trigger_matches_is_clean() {
+    let schema = |trigger: &str| {
+        organization_grants(
+            "resource_id, org_id, grantee",
+            &format!(
+                "CREATE UNIQUE INDEX grants_resource_grantee ON grants (resource_id, grantee);
+                 {trigger}"
+            ),
+        )
+    };
+    assert_eq!(
+        objects_under(organization_principal(), &schema("")),
+        ["grants.grants_resource_grantee"]
+    );
+    assert_eq!(
+        objects_under(
+            organization_principal(),
+            &schema(&resource_check("", "INSERT", MATCHING_RESOURCE))
+        ),
         Vec::<String>::new()
     );
 }
