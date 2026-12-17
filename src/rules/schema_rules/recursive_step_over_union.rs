@@ -107,9 +107,9 @@ impl ExpressionFinder for UnionSteps {
 /// CREATE VIEW reachable_view AS WITH RECURSIVE reachable(id) AS (SELECT 1 UNION
 /// SELECT edge.child_id FROM reachable JOIN (SELECT * FROM first_edges UNION SELECT * FROM second_edges) edge
 /// ON edge.parent_id = reachable.id) SELECT id FROM reachable;";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&schema.replace("first_edges UNION", "first_edges UNION ALL")).unwrap();
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &schema.replace("first_edges UNION", "first_edges UNION ALL")).unwrap();
 /// assert!(constrainer.validate_schema(&good).is_ok());
 /// ```
 pub struct RecursiveStepOverUnion<DB>(std::marker::PhantomData<DB>);

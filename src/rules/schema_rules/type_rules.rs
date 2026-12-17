@@ -173,9 +173,9 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TimestampWithoutTimeZone::default().into();
-    /// let naive = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMP);").unwrap();
+    /// let naive = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMP);").unwrap();
     /// assert!(constrainer.validate_schema(&naive).is_err());
-    /// let zoned = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
+    /// let zoned = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
     /// assert!(constrainer.validate_schema(&zoned).is_ok());
     /// ```
     TimestampWithoutTimeZone,
@@ -208,9 +208,9 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TimeWithTimeZone::default().into();
-    /// let zoned = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMETZ);").unwrap();
+    /// let zoned = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMETZ);").unwrap();
     /// assert!(constrainer.validate_schema(&zoned).is_err());
-    /// let plain = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIME);").unwrap();
+    /// let plain = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIME);").unwrap();
     /// assert!(constrainer.validate_schema(&plain).is_ok());
     /// ```
     TimeWithTimeZone,
@@ -243,9 +243,9 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ZeroPrecisionTimestamp::default().into();
-    /// let rounded = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMPTZ(0));").unwrap();
+    /// let rounded = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMPTZ(0));").unwrap();
     /// assert!(constrainer.validate_schema(&rounded).is_err());
-    /// let exact = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
+    /// let exact = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
     /// assert!(constrainer.validate_schema(&exact).is_ok());
     /// ```
     ZeroPrecisionTimestamp,
@@ -279,9 +279,9 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = BlankPaddedCharacter::default().into();
-    /// let padded = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (code CHAR(5));").unwrap();
+    /// let padded = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (code CHAR(5));").unwrap();
     /// assert!(constrainer.validate_schema(&padded).is_err());
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (code VARCHAR(5));").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (code VARCHAR(5));").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_ok());
     /// ```
     BlankPaddedCharacter,
@@ -315,9 +315,9 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MoneyType::default().into();
-    /// let money = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (price MONEY);").unwrap();
+    /// let money = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (price MONEY);").unwrap();
     /// assert!(constrainer.validate_schema(&money).is_err());
-    /// let numeric = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (price NUMERIC);").unwrap();
+    /// let numeric = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (price NUMERIC);").unwrap();
     /// assert!(constrainer.validate_schema(&numeric).is_ok());
     /// ```
     MoneyType,
@@ -349,9 +349,9 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = JsonType::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (doc JSON);").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (doc JSON);").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let binary = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (doc JSONB);").unwrap();
+    /// let binary = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (doc JSONB);").unwrap();
     /// assert!(constrainer.validate_schema(&binary).is_ok());
     /// ```
     JsonType,
@@ -386,9 +386,10 @@ type_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ScaledNumeric::default().into();
-    /// let scaled = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (x NUMERIC(10, 2));").unwrap();
+    /// let scaled = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (x NUMERIC(10, 2));").unwrap();
     /// assert!(constrainer.validate_schema(&scaled).is_err());
-    /// let checked = ParserDB::parse::<PostgreSqlDialect>(
+    /// let checked = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE t (x NUMERIC CHECK (x = round(x, 2)) CHECK (abs(x) < 10 ^ 8));",
     /// )
     /// .unwrap();
@@ -425,9 +426,9 @@ type_rule!(
     ///
     /// let mut constrainer: GenericConstrainer<ParserDB> = ClientWrittenScaledNumeric::default().into();
     /// constrainer.set_deployment(Deployment::default().with_client_written_table("public", "t"));
-    /// let scaled = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (x NUMERIC(10, 2));").unwrap();
+    /// let scaled = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (x NUMERIC(10, 2));").unwrap();
     /// assert!(constrainer.validate_schema(&scaled).is_err());
-    /// let other = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE u (x NUMERIC(10, 2));").unwrap();
+    /// let other = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE u (x NUMERIC(10, 2));").unwrap();
     /// assert!(constrainer.validate_schema(&other).is_ok());
     /// ```
     ClientWrittenScaledNumeric,

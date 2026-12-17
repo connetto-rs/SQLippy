@@ -70,12 +70,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ImplicitConversion::default().into();
-/// let mixed = ParserDB::parse::<PostgreSqlDialect>(
+/// let mixed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT4, big INT8); CREATE VIEW v AS SELECT id FROM t WHERE id = big;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&mixed).is_err());
-/// let cast = ParserDB::parse::<PostgreSqlDialect>(
+/// let cast = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT4, big INT8); CREATE VIEW v AS SELECT id FROM t WHERE id::INT8 = big;",
 /// )
 /// .unwrap();

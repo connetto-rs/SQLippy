@@ -68,13 +68,13 @@ rule_definition!(
     /// );
     /// let projects = "CREATE TABLE projects (id INT PRIMARY KEY, organization_id INT NOT NULL,
     ///     UNIQUE (organization_id, id));";
-    /// let any_tenant = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let any_tenant = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{projects} CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT NOT NULL,
     ///        project_id INT NOT NULL REFERENCES projects (id));"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&any_tenant).is_err());
-    /// let same_tenant = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let same_tenant = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{projects} CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT NOT NULL,
     ///        project_id INT NOT NULL,
     ///        FOREIGN KEY (organization_id, project_id) REFERENCES projects (organization_id, id));"

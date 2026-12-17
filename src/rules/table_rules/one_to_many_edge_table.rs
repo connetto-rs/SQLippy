@@ -38,7 +38,8 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = OneToManyEdgeTable::default().into();
-    /// let edge = ParserDB::parse::<PostgreSqlDialect>(
+    /// let edge = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE parents (id INT PRIMARY KEY);
     ///      CREATE TABLE children (id INT PRIMARY KEY);
     ///      CREATE TABLE child_parents (
@@ -48,7 +49,8 @@ rule_definition!(
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&edge).is_err());
-    /// let many_to_many = ParserDB::parse::<PostgreSqlDialect>(
+    /// let many_to_many = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE parents (id INT PRIMARY KEY);
     ///      CREATE TABLE children (id INT PRIMARY KEY);
     ///      CREATE TABLE child_parents (

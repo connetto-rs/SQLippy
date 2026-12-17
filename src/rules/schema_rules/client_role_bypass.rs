@@ -29,7 +29,7 @@ const SOURCE: Option<&str> = Some("https://www.postgresql.org/docs/current/ddl-r
 ///     ClientRoleBypassesRowLevelSecurity::default().into();
 /// constrainer.set_deployment(Deployment::default().with_app_role("app_user"));
 ///
-/// let bypassing = ParserDB::parse::<PostgreSqlDialect>("CREATE ROLE app_user BYPASSRLS;").unwrap();
+/// let bypassing = ParserDB::parse(&PostgreSqlDialect {}, "CREATE ROLE app_user BYPASSRLS;").unwrap();
 /// assert!(constrainer.validate_schema(&bypassing).is_err());
 /// ```
 pub struct ClientRoleBypassesRowLevelSecurity<DB>(std::marker::PhantomData<DB>);
@@ -54,7 +54,8 @@ pub struct ClientRoleBypassesRowLevelSecurity<DB>(std::marker::PhantomData<DB>);
 ///     SettableMembershipInBypassingRole::default().into();
 /// constrainer.set_deployment(Deployment::default().with_app_role("app_user"));
 ///
-/// let settable = ParserDB::parse::<PostgreSqlDialect>(
+/// let settable = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE bypasser BYPASSRLS; CREATE ROLE app_user IN ROLE bypasser;",
 /// )
 /// .unwrap();

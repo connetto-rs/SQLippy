@@ -24,7 +24,8 @@ rule_definition!(
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE grants (items aclitem[]);",
     /// ).unwrap();
     /// let mut constrainer = DefaultConstrainer::<ParserDB>::default();

@@ -4,9 +4,11 @@ use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
 
 fn findings(function: &str) -> Vec<String> {
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("CREATE TABLE audit (n INT); {function}"))
-            .expect("schema parses");
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("CREATE TABLE audit (n INT); {function}"),
+    )
+    .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = WritingNonVolatileFunction::default().into();
     constrainer
         .diagnostics(&database)
@@ -275,7 +277,8 @@ fn permitted_and_unreadable_bodies_are_skipped() {
 
 #[test]
 fn default_constrainer_reports_non_volatile_writes() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE audit (n INT); CREATE FUNCTION f() RETURNS VOID LANGUAGE sql STABLE AS 'INSERT INTO audit VALUES (5)';",
     ).expect("schema parses");
     assert!(DefaultConstrainer::<ParserDB>::default().diagnostics(&database).iter().any(|error| matches!(error, Error::Violation(violation) if violation.rule().name == "writing_non_volatile_function" && violation.rule().group == LintGroup::Correctness)));

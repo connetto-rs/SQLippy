@@ -100,7 +100,8 @@ pub trait Constrainer: Default {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE grantees (id INT); ALTER TABLE grantees ENABLE ROW LEVEL SECURITY;",
     /// )
     /// .unwrap();
@@ -130,7 +131,8 @@ pub trait Constrainer: Default {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE entries (id INT, body TEXT);
     ///      CREATE VIEW visible AS SELECT * FROM entries;",
     /// )
@@ -170,7 +172,8 @@ pub trait Constrainer: Default {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE users (id INT PRIMARY KEY);
     ///      CREATE TABLE posts (author_id INT, CONSTRAINT \"PostsAuthor\" FOREIGN KEY (author_id) REFERENCES users (id));",
     /// )
@@ -205,7 +208,8 @@ pub trait Constrainer: Default {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE ROLE app;
     ///      CREATE TABLE users (id INT PRIMARY KEY);
     ///      GRANT DELETE ON users TO app;
@@ -278,7 +282,8 @@ pub trait Constrainer: Default {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE epoch (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton));",
     /// )
     /// .unwrap();
@@ -302,7 +307,8 @@ pub trait Constrainer: Default {
     /// ```
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE memberships (id INT, parent_id INT);
     ///      CREATE TABLE resources (id INT);
     ///      CREATE FUNCTION global_ids() RETURNS SETOF INT LANGUAGE sql AS $$
@@ -420,7 +426,8 @@ pub trait Constrainer: Default {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::GenericDialect;
     ///
-    /// let database = ParserDB::parse::<GenericDialect>(
+    /// let database = ParserDB::parse(
+    ///     &GenericDialect {},
     ///     "CREATE TABLE Users (Id INT PRIMARY KEY); CREATE TABLE Teams (Id INT PRIMARY KEY);",
     /// )
     /// .unwrap();
@@ -483,7 +490,7 @@ pub trait Constrainer: Default {
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE a (id INT); CREATE TABLE b (a_id INT);")
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE a (id INT); CREATE TABLE b (a_id INT);")
     ///         .unwrap();
     /// let constrainer = DefaultConstrainer::<ParserDB>::default();
     /// let statement = &Parser::parse_sql(
@@ -550,7 +557,7 @@ pub trait Constrainer: Default {
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let sql = "SET search_path = \"pg_catalog, pg_temp\";";
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(sql).unwrap();
+    /// let database = ParserDB::parse(&PostgreSqlDialect {}, sql).unwrap();
     /// let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
     /// let constrainer = DefaultConstrainer::<ParserDB>::default();
     /// assert_eq!(constrainer.script_diagnostics(&database, &statements).len(), 1);

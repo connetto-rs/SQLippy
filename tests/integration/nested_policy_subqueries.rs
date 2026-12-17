@@ -24,7 +24,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     sql: &str,
 ) -> Vec<(Level, String)> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{sql}")).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

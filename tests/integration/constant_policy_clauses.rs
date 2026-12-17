@@ -14,7 +14,7 @@ const DOCS: &str = "
 fn findings(constrainer: &GenericConstrainer<ParserDB>, policies: &str) -> Vec<(String, String)> {
     constrainer
         .diagnostics(
-            &ParserDB::parse::<PostgreSqlDialect>(&format!("{DOCS} {policies}"))
+            &ParserDB::parse(&PostgreSqlDialect {}, &format!("{DOCS} {policies}"))
                 .expect("schema parses"),
         )
         .into_iter()

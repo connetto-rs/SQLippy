@@ -21,7 +21,7 @@ const SCHEMA: &str = "
 /// Level and object of every finding of the rule.
 fn findings<C: Constrainer<Database = ParserDB>>(constrainer: &C, sql: &str) -> Vec<String> {
     let sql = format!("{SCHEMA}{sql}").replace("CRED", CREDENTIAL);
-    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -642,7 +642,7 @@ fn a_plpgsql_helper_returning_a_relation_in_another_database_fails_the_lookup() 
          END $$;";
     let sql = format!("{SCHEMA}{}", administered_through(caller, ADMINISTERED_FOR))
         .replace("CRED", CREDENTIAL);
-    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).expect("schema parses");
     let diagnostics = constrainer.diagnostics(&database);
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(

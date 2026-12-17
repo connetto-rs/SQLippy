@@ -19,7 +19,7 @@ const EVENTS: &str = "
     CREATE TABLE events_2027 PARTITION OF events FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');";
 
 fn findings(rule: impl Into<GenericConstrainer<ParserDB>>, sql: &str) -> Vec<String> {
-    raised::<PostgreSqlDialect>(&rule.into(), sql)
+    raised(&PostgreSqlDialect {}, &rule.into(), sql)
 }
 
 #[test]
@@ -165,7 +165,8 @@ fn sqlite_comment_blocks_document_tables_and_columns() {
     let mut constrainer: GenericConstrainer<ParserDB> = MissingTableDoc::default().into();
     constrainer.register_column_rule(Box::new(MissingColumnDoc::default()));
     assert_eq!(
-        raised::<SQLiteDialect>(
+        raised(
+            &SQLiteDialect {},
             &constrainer,
             "-- Notes users write.
              CREATE TABLE notes (
@@ -232,7 +233,8 @@ fn sqlite_triggers_on_views_are_documented_by_comment_blocks() {
     let mut constrainer: GenericConstrainer<ParserDB> = MissingTriggerDoc::default().into();
     constrainer.register_schema_rule(Box::new(DuplicateTriggerDoc::default()));
     assert_eq!(
-        raised::<SQLiteDialect>(
+        raised(
+            &SQLiteDialect {},
             &constrainer,
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
              CREATE VIEW recent AS SELECT id, body FROM notes;
@@ -320,7 +322,8 @@ fn undocumented_views_and_materialized_views_are_reported() {
 #[test]
 fn sqlite_comment_blocks_document_views() {
     assert_eq!(
-        raised::<SQLiteDialect>(
+        raised(
+            &SQLiteDialect {},
             &MissingViewDoc::default().into(),
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
              -- Notes nobody has written yet.

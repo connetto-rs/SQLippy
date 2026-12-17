@@ -32,7 +32,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = PolicyTargetsBypassRole::default().into();
 ///
-/// let bypassing = ParserDB::parse::<PostgreSqlDialect>(
+/// let bypassing = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE byp BYPASSRLS;
 ///      CREATE TABLE docs (id INT);
 ///      CREATE POLICY visible ON docs TO byp USING (true);",
@@ -40,7 +41,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&bypassing).is_err());
 ///
-/// let subject = ParserDB::parse::<PostgreSqlDialect>(
+/// let subject = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE app;
 ///      CREATE TABLE docs (id INT);
 ///      CREATE POLICY visible ON docs TO app USING (true);",

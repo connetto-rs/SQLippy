@@ -30,12 +30,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = FloatEquality::default().into();
-/// let stored = ParserDB::parse::<PostgreSqlDialect>(
+/// let stored = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE m (id INT, d FLOAT8); CREATE VIEW v AS SELECT id FROM m WHERE d = 0.3;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&stored).is_err());
-/// let exact = ParserDB::parse::<PostgreSqlDialect>(
+/// let exact = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE m (id INT, n NUMERIC); CREATE VIEW v AS SELECT id FROM m WHERE n = 0.3;",
 /// )
 /// .unwrap();

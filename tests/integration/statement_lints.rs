@@ -12,7 +12,7 @@ const PAIRS: &str = "CREATE TABLE a (id INT NOT NULL, team INT);
     CREATE TABLE b (a_id INT, team INT NOT NULL);";
 
 fn schema() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(PAIRS).expect("schema parses")
+    ParserDB::parse(&PostgreSqlDialect {}, PAIRS).expect("schema parses")
 }
 
 fn statement_findings<C: Constrainer<Database = ParserDB>>(
@@ -333,7 +333,8 @@ const NOT_IN_OUTPUTS: &[(&str, bool)] = &[
 
 #[test]
 fn not_in_measured_output_nullability() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE a (id INT PRIMARY KEY);
          CREATE TABLE b (a_id INT);
          CREATE TABLE c (id INT PRIMARY KEY, a_id INT NOT NULL);
@@ -546,9 +547,11 @@ fn not_in_with_a_self_named_item_terminates() {
 
 #[test]
 fn not_in_with_items_obey_postgresql_visibility() {
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{PAIRS} CREATE TABLE t (a_id INT);"))
-            .expect("schema parses");
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{PAIRS} CREATE TABLE t (a_id INT);"),
+    )
+    .expect("schema parses");
     let constrainer = not_in_rules();
     // PostgreSQL 18 returns no rows when the visible source contains a NULL.
     for (sql, expected) in [

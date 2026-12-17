@@ -75,12 +75,12 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = InnerJoinNullableForeignKey::default().into();
 /// let schema = "CREATE TABLE d (id INT PRIMARY KEY); CREATE TABLE e (d_id INT REFERENCES d (id));";
-/// let inner = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let inner = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT d.id FROM e JOIN d ON e.d_id = d.id;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&inner).is_err());
-/// let left = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let left = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT d.id FROM e LEFT JOIN d ON e.d_id = d.id;"
 /// ))
 /// .unwrap();

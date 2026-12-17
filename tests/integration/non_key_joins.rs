@@ -18,7 +18,7 @@ fn constrainer() -> GenericConstrainer<ParserDB> {
 
 /// The objects the rule reports on `sql` run against `SCHEMA`.
 fn joins(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     statement_findings(&constrainer(), &database, sql)
         .into_iter()
         .map(|(rule, _, object)| {
@@ -275,7 +275,7 @@ fn a_join_meeting_at_the_row_a_foreign_key_references_is_offered_no_other_key() 
 
 #[test]
 fn an_ambiguous_column_fails_the_lookup() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     for sql in [
         "SELECT e.id FROM employees e JOIN projects p ON location = p.code",
         "UPDATE employees SET project_id = p.id FROM projects p WHERE location = p.code",

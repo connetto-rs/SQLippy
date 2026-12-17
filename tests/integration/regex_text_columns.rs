@@ -13,12 +13,20 @@ use crate::common::raised;
 
 /// Objects of every `empty_text_allowed` finding over `sql`, sorted.
 fn empty_allowed(sql: &str) -> Vec<String> {
-    raised::<PostgreSqlDialect>(&EmptyTextAllowed::default().into(), sql)
+    raised(
+        &PostgreSqlDialect {},
+        &EmptyTextAllowed::default().into(),
+        sql,
+    )
 }
 
 /// Objects of every `unbounded_text_column` finding over `sql`, sorted.
 fn unbounded(sql: &str) -> Vec<String> {
-    raised::<PostgreSqlDialect>(&UnboundedTextColumn::default().into(), sql)
+    raised(
+        &PostgreSqlDialect {},
+        &UnboundedTextColumn::default().into(),
+        sql,
+    )
 }
 
 /// Objects of every finding of `rule` over the SQLite replica `sql`, sorted,
@@ -33,7 +41,7 @@ fn raised_on_replica(
     if declared {
         constrainer.set_deployment(Deployment::default().with_regex_function("pg_regex_match"));
     }
-    raised::<SQLiteDialect>(&constrainer, sql)
+    raised(&SQLiteDialect {}, &constrainer, sql)
 }
 
 const REPLICA_REJECTING_EMPTY: &str = r"CREATE TABLE app_list_entries (

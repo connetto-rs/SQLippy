@@ -41,12 +41,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = BooleanStateWithoutTime::default().into();
-    /// let flag = ParserDB::parse::<PostgreSqlDialect>(
+    /// let flag = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE tokens (id INT PRIMARY KEY, revoked BOOLEAN NOT NULL DEFAULT false);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&flag).is_err());
-    /// let moment = ParserDB::parse::<PostgreSqlDialect>(
+    /// let moment = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE tokens (id INT PRIMARY KEY, revoked_at TIMESTAMPTZ);",
     /// )
     /// .unwrap();

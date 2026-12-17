@@ -5,12 +5,15 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// The schema `sql` after a table of notes and an ownership helper.
 fn schema(sql: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE TABLE notes (id INT PRIMARY KEY, owner_id UUID NOT NULL, body TEXT NOT NULL);
+    ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "CREATE TABLE notes (id INT PRIMARY KEY, owner_id UUID NOT NULL, body TEXT NOT NULL);
          CREATE FUNCTION owns_note(subject UUID) RETURNS BOOLEAN LANGUAGE sql STABLE AS
            $$ SELECT subject = current_setting('app.user_id')::uuid $$;
          {sql}"
-    ))
+        ),
+    )
     .expect("schema parses")
 }
 

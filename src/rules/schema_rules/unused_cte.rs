@@ -128,12 +128,14 @@ impl ExpressionFinder for UnusedItems {
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = UnusedCte::default().into();
-/// let unread = ParserDB::parse::<PostgreSqlDialect>(
+/// let unread = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE VIEW v AS WITH u AS (SELECT 1 AS x) SELECT 2 AS x;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&unread).is_err());
-/// let read = ParserDB::parse::<PostgreSqlDialect>(
+/// let read = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE VIEW v AS WITH u AS (SELECT 1 AS x) SELECT x FROM u;",
 /// )
 /// .unwrap();

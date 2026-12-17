@@ -145,14 +145,14 @@ impl<DB: DatabaseLike> Visitor for Calls<'_, '_, '_, DB> {
 ///     CREATE FUNCTION can_read(owner_id INT) RETURNS BOOLEAN
 ///       LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN owner_id > 0; END $$;";
 ///
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY own ON docs
 ///        USING(can_read(owner_id) AND can_read(owner_id));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
 ///
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY own ON docs USING(can_read(owner_id));"
 /// ))
 /// .unwrap();

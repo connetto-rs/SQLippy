@@ -5,7 +5,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// Functions `rule` reports, through the public constrainer API.
 fn reported(rule: impl Into<GenericConstrainer<ParserDB>>, sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = rule.into();
     let mut found: Vec<_> = constrainer
         .diagnostics(&database)

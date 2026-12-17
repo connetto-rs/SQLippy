@@ -38,11 +38,13 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = AlwaysRaisingExpression::default().into();
-/// let broken = ParserDB::parse::<PostgreSqlDialect>(
+/// let broken = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (amount INT CHECK (1 / 0 = 1));",
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&broken).is_err());
-/// let valid = ParserDB::parse::<PostgreSqlDialect>(
+/// let valid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (amount INT CHECK (10 / amount > 0));",
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&valid).is_ok());

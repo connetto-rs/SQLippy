@@ -34,12 +34,12 @@ const SOURCE: Option<&str> = Some("https://www.postgresql.org/docs/current/ddl-r
 /// let schema = "CREATE TABLE docs (id INT); ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
 ///
 /// let truncatable =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} GRANT TRUNCATE ON docs TO PUBLIC;"))
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} GRANT TRUNCATE ON docs TO PUBLIC;"))
 ///         .unwrap();
 /// assert!(constrainer.validate_schema(&truncatable).is_err());
 ///
 /// let deletable =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} GRANT DELETE ON docs TO PUBLIC;"))
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} GRANT DELETE ON docs TO PUBLIC;"))
 ///         .unwrap();
 /// assert!(constrainer.validate_schema(&deletable).is_ok());
 /// ```
@@ -60,7 +60,8 @@ pub struct TruncateGrantedToAnonymousRole<DB>(std::marker::PhantomData<DB>);
 /// let mut constrainer: GenericConstrainer<ParserDB> = TruncateGrantedToAppRole::default().into();
 /// constrainer.set_deployment(Deployment::default().with_app_role("authenticated"));
 ///
-/// let truncatable = ParserDB::parse::<PostgreSqlDialect>(
+/// let truncatable = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE authenticated;
 ///      CREATE TABLE docs (id INT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;

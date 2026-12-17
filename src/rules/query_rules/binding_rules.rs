@@ -102,7 +102,7 @@ query_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = AliasShadowedByColumn::default().into();
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE people (id INT, name TEXT);").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE people (id INT, name TEXT);").unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
     ///     constrainer.validate_statement(&database, statement)
@@ -191,7 +191,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = SelfComparison::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE people (id INT, name TEXT, team INT);",
     /// )
     /// .unwrap();

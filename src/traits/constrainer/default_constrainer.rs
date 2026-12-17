@@ -102,7 +102,7 @@ use crate::{
 /// use sqlippy::prelude::*;
 /// use sqlparser::dialect::GenericDialect;
 ///
-/// let database = ParserDB::parse::<GenericDialect>("CREATE TABLE t (type INT);").unwrap();
+/// let database = ParserDB::parse(&GenericDialect {}, "CREATE TABLE t (type INT);").unwrap();
 /// let mut constrainer = DefaultConstrainer::<ParserDB>::default();
 /// let raised_by = |constrainer: &DefaultConstrainer<ParserDB>, rule: &str| {
 ///     constrainer.diagnostics(&database).iter().any(|error| {

@@ -27,13 +27,15 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MissingFunctionDoc::default().into();
     ///
-    /// let undocumented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let undocumented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Doubles its argument.
     ///      CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';",
     /// )

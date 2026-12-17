@@ -79,9 +79,9 @@ rule_definition!(
     /// constrainer.set_deployment(Deployment::default().with_exposed_schema("public"));
     /// let schema = "CREATE FUNCTION bump() RETURNS INT LANGUAGE sql SECURITY DEFINER
     ///     SET search_path = pg_catalog, pg_temp AS 'SELECT 1';";
-    /// let open = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    /// let open = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
-    /// let closed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let closed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} REVOKE EXECUTE ON FUNCTION bump() FROM PUBLIC;"
     /// ))
     /// .unwrap();
@@ -165,9 +165,9 @@ rule_definition!(
     ///     CREATE FUNCTION private.answer() RETURNS INT LANGUAGE sql SECURITY DEFINER
     ///     SET search_path = pg_catalog, pg_temp AS 'SELECT 42';
     ///     REVOKE EXECUTE ON FUNCTION private.answer() FROM PUBLIC;";
-    /// let revoked_once = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    /// let revoked_once = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     /// assert!(constrainer.validate_schema(&revoked_once).is_err());
-    /// let revoked_by_default = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let revoked_by_default = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC; {schema}"
     /// ))
     /// .unwrap();
@@ -246,12 +246,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = PublicDefaultPrivilege::default().into();
-    /// let open = ParserDB::parse::<PostgreSqlDialect>(
+    /// let open = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO PUBLIC;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
-    /// let explicit = ParserDB::parse::<PostgreSqlDialect>(
+    /// let explicit = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY);
     ///      ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
     ///      CREATE POLICY notes_read ON notes FOR SELECT USING (true);
@@ -348,9 +350,10 @@ rule_definition!(
     /// let mut constrainer: GenericConstrainer<ParserDB> = ExtensionInExposedSchema::default().into();
     /// constrainer.set_deployment(Deployment::default().with_exposed_schema("public"));
     /// let exposed =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE EXTENSION pgcrypto WITH SCHEMA public;").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE EXTENSION pgcrypto WITH SCHEMA public;").unwrap();
     /// assert!(constrainer.validate_schema(&exposed).is_err());
-    /// let private = ParserDB::parse::<PostgreSqlDialect>(
+    /// let private = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE SCHEMA extensions; CREATE EXTENSION pgcrypto WITH SCHEMA extensions;",
     /// )
     /// .unwrap();
@@ -410,12 +413,13 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ReachableSequence::default().into();
-    /// let granted = ParserDB::parse::<PostgreSqlDialect>(
+    /// let granted = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE SEQUENCE ticket_seq; GRANT USAGE ON SEQUENCE ticket_seq TO PUBLIC;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&granted).is_err());
-    /// let kept = ParserDB::parse::<PostgreSqlDialect>("CREATE SEQUENCE ticket_seq;").unwrap();
+    /// let kept = ParserDB::parse(&PostgreSqlDialect {}, "CREATE SEQUENCE ticket_seq;").unwrap();
     /// assert!(constrainer.validate_schema(&kept).is_ok());
     /// ```
     ReachableSequence,
@@ -492,13 +496,13 @@ rule_definition!(
     /// let constrainer: GenericConstrainer<ParserDB> =
     ///     SecurityBarrierMissingOnFilteringView::default().into();
     /// let schema = "CREATE TABLE phones (person TEXT, phone TEXT);";
-    /// let leaky = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let leaky = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE VIEW visible AS SELECT person FROM phones WHERE phone NOT LIKE '412%';
     ///      GRANT SELECT ON visible TO PUBLIC;"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&leaky).is_err());
-    /// let barrier = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let barrier = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE VIEW visible WITH (security_barrier = true)
     ///        AS SELECT person FROM phones WHERE phone NOT LIKE '412%';
     ///      GRANT SELECT ON visible TO PUBLIC;"
@@ -651,14 +655,16 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = OwnerRightsViewExposed::default().into();
-    /// let owner_rights = ParserDB::parse::<PostgreSqlDialect>(
+    /// let owner_rights = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE docs (id INT);
     ///      CREATE VIEW doc_ids AS SELECT id FROM docs;
     ///      GRANT SELECT ON doc_ids TO PUBLIC;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&owner_rights).is_err());
-    /// let invoker = ParserDB::parse::<PostgreSqlDialect>(
+    /// let invoker = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE docs (id INT);
     ///      CREATE VIEW doc_ids WITH (security_invoker = true) AS SELECT id FROM docs;
     ///      GRANT SELECT ON doc_ids TO PUBLIC;",
@@ -744,14 +750,16 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MaterializedViewExposed::default().into();
-    /// let granted = ParserDB::parse::<PostgreSqlDialect>(
+    /// let granted = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE docs (id INT);
     ///      CREATE MATERIALIZED VIEW doc_ids AS SELECT id FROM docs;
     ///      GRANT SELECT ON doc_ids TO PUBLIC;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&granted).is_err());
-    /// let kept = ParserDB::parse::<PostgreSqlDialect>(
+    /// let kept = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE docs (id INT); CREATE MATERIALIZED VIEW doc_ids AS SELECT id FROM docs;",
     /// )
     /// .unwrap();

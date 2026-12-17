@@ -39,7 +39,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DuplicatePolicy::default().into();
 ///
-/// let repeated = ParserDB::parse::<PostgreSqlDialect>(
+/// let repeated = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (tenant INT);
 ///      CREATE POLICY floor ON docs AS RESTRICTIVE USING (tenant = 1);
 ///      CREATE POLICY guard ON docs AS RESTRICTIVE USING (tenant = 1);",
@@ -47,7 +48,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&repeated).is_err());
 ///
-/// let single = ParserDB::parse::<PostgreSqlDialect>(
+/// let single = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (tenant INT);
 ///      CREATE POLICY floor ON docs AS RESTRICTIVE USING (tenant = 1);",
 /// )

@@ -6,8 +6,10 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// Each finding the rule raises, as its view, message and resolution.
 fn findings(sql: &str) -> Vec<(String, String, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE ROLE bob;
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "CREATE ROLE bob;
          CREATE ROLE vo;
          CREATE ROLE tbl_owner;
          CREATE ROLE vb BYPASSRLS;
@@ -15,7 +17,8 @@ fn findings(sql: &str) -> Vec<(String, String, String)> {
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
          CREATE TABLE open_notes (id INT);
          {sql}"
-    ))
+        ),
+    )
     .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = OwnerRightsView::default().into();
     constrainer

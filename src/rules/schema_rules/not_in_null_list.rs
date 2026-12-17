@@ -39,12 +39,14 @@ const CHECK: NotInCheck = NotInCheck {
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NotInNullList::default().into();
-/// let null = ParserDB::parse::<PostgreSqlDialect>(
+/// let null = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT, x INT); CREATE VIEW v AS SELECT id FROM t WHERE x NOT IN (1, NULL);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&null).is_err());
-/// let values = ParserDB::parse::<PostgreSqlDialect>(
+/// let values = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT, x INT); CREATE VIEW v AS SELECT id FROM t WHERE x NOT IN (1, 2);",
 /// )
 /// .unwrap();

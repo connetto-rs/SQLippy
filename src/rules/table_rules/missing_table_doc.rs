@@ -22,10 +22,11 @@ rule_definition!(
     /// let constrainer: GenericConstrainer<ParserDB> = MissingTableDoc::default().into();
     ///
     /// let undocumented =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE notes (id INT PRIMARY KEY);").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE notes (id INT PRIMARY KEY);").unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Notes users write.
     ///      CREATE TABLE notes (id INT PRIMARY KEY);",
     /// )

@@ -14,7 +14,7 @@ fn long_table_schema() -> String {
 fn sqlite(sql: &str) -> ParserDB {
     ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(sql)
+        .parse(&SQLiteDialect {}, sql)
         .expect("schema parses")
 }
 
@@ -37,8 +37,8 @@ fn violations(
 fn the_engine_is_sqlite_only_for_a_schema_parsed_as_sqlite() {
     assert_eq!(Engine::of(&sqlite("")), Engine::Sqlite);
     for database in [
-        ParserDB::parse::<PostgreSqlDialect>("").expect("schema parses"),
-        ParserDB::parse::<GenericDialect>("").expect("schema parses"),
+        ParserDB::parse(&PostgreSqlDialect {}, "").expect("schema parses"),
+        ParserDB::parse(&GenericDialect {}, "").expect("schema parses"),
     ] {
         assert_eq!(Engine::of(&database), Engine::PostgreSql);
     }
@@ -51,7 +51,7 @@ fn a_long_identifier_is_reported_on_postgresql_and_not_on_sqlite() {
     assert_eq!(
         violations(
             &constrainer,
-            &ParserDB::parse::<PostgreSqlDialect>(&schema).expect("schema parses")
+            &ParserDB::parse(&PostgreSqlDialect {}, &schema).expect("schema parses")
         ),
         [("truncated_identifier", LONG_TABLE.to_owned())]
     );
@@ -154,7 +154,7 @@ fn unbounded_text_advice_names_only_a_length_check_on_sqlite() {
 #[test]
 fn unbounded_text_advice_names_a_declared_length_on_postgresql() {
     let resolution = unbounded_text_resolution(
-        &ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE users (name TEXT);")
+        &ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE users (name TEXT);")
             .expect("schema parses"),
     );
     assert!(resolution.contains("VARCHAR(n)"), "{resolution}");
@@ -165,7 +165,7 @@ fn unbounded_text_advice_names_a_declared_length_on_postgresql() {
 }
 
 fn postgresql(sql: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses")
+    ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses")
 }
 
 #[test]

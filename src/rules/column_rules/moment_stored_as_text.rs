@@ -36,9 +36,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MomentStoredAsText::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (start_date TEXT);").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (start_date TEXT);").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let date = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (start_date DATE);").unwrap();
+    /// let date = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (start_date DATE);").unwrap();
     /// assert!(constrainer.validate_schema(&date).is_ok());
     /// ```
     MomentStoredAsText,

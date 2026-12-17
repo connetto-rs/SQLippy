@@ -24,10 +24,10 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = RustKeywordTableName::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE struct (id INT);").unwrap();
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE struct (id INT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE my_struct (id INT);").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE my_struct (id INT);").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 /// ```
 pub struct RustKeywordTableName<DB>(std::marker::PhantomData<DB>);

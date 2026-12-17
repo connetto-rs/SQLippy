@@ -36,7 +36,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = CaseWithoutMatch::default().into();
     /// let schema = |last: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE FUNCTION sign_of(n INT) RETURNS TEXT LANGUAGE plpgsql AS $$
     ///          BEGIN
     ///              CASE WHEN n > 0 THEN RETURN 'positive';

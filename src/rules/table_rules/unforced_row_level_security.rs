@@ -22,7 +22,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = UnforcedRowLevelSecurity::default().into();
 ///
-/// let unforced = ParserDB::parse::<PostgreSqlDialect>(
+/// let unforced = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      CREATE POLICY p ON docs USING (id > 0);",
@@ -30,7 +31,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&unforced).is_err());
 ///
-/// let forced = ParserDB::parse::<PostgreSqlDialect>(
+/// let forced = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      ALTER TABLE docs FORCE ROW LEVEL SECURITY;

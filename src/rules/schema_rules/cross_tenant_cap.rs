@@ -384,8 +384,8 @@ impl<DB: DatabaseLike> Visitor for TenantJoins<'_, '_, DB> {
 /// CREATE TABLE caps (id INT PRIMARY KEY, organization_id INT, rank INT);
 /// CREATE FUNCTION capped_rank(cap_id INT) RETURNS INT LANGUAGE sql AS $$
 /// SELECT LEAST(resources.rank, caps.rank) FROM resources JOIN caps ON caps.id = cap_id $$;";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&schema.replace("caps.id = cap_id", "caps.id = cap_id AND caps.organization_id = resources.organization_id")).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &schema.replace("caps.id = cap_id", "caps.id = cap_id AND caps.organization_id = resources.organization_id")).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
 /// assert!(constrainer.validate_schema(&good).is_ok());
 /// ```

@@ -29,7 +29,8 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> =
 ///     SurrogatePrimaryKeyInExtension::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE root_entities (id INT PRIMARY KEY);
 /// CREATE TABLE child_entities (
@@ -40,7 +41,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let invalid_default_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_default_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE root_entities (id INT PRIMARY KEY);
 /// CREATE TABLE child_entities (
@@ -51,7 +53,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_default_schema).is_err());
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE root_entities (id SERIAL PRIMARY KEY);
 /// CREATE TABLE child_entities (

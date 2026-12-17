@@ -392,7 +392,8 @@ impl<'db, DB: DatabaseLike> Analysis<'db, DB> {
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = PolicyReadCycle::default().into();
 ///
-/// let recursive = ParserDB::parse::<PostgreSqlDialect>(
+/// let recursive = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE memberships (owner_id INT, member_id TEXT);
 ///      ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
 ///      CREATE POLICY admins ON memberships FOR ALL USING (
@@ -401,7 +402,8 @@ impl<'db, DB: DatabaseLike> Analysis<'db, DB> {
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&recursive).is_err());
 ///
-/// let direct = ParserDB::parse::<PostgreSqlDialect>(
+/// let direct = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE memberships (owner_id INT, member_id TEXT);
 ///      ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
 ///      CREATE POLICY own ON memberships FOR ALL USING (member_id = current_user);",
@@ -497,7 +499,8 @@ impl<DB: DatabaseLike> SchemaRule for PolicyReadCycle<DB> {
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = LatentPolicyReadCycle::default().into();
-/// let database = ParserDB::parse::<PostgreSqlDialect>(
+/// let database = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE admin;
 ///      CREATE ROLE reader;
 ///      CREATE TABLE members (owner INT);
@@ -615,7 +618,7 @@ impl<DB: DatabaseLike> SchemaRule for LatentPolicyReadCycle<DB> {
 ///     ALTER TABLE a ENABLE ROW LEVEL SECURITY; ALTER TABLE b ENABLE ROW LEVEL SECURITY;
 ///     CREATE POLICY pb ON b USING (id IN (SELECT id FROM a));";
 ///
-/// let invoker = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let invoker = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION in_b(x INT) RETURNS BOOLEAN LANGUAGE sql STABLE
 ///        AS 'SELECT EXISTS (SELECT 1 FROM public.b WHERE b.id = x)';
 ///      CREATE POLICY pa ON a USING (in_b(id));"
@@ -623,7 +626,7 @@ impl<DB: DatabaseLike> SchemaRule for LatentPolicyReadCycle<DB> {
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invoker).is_err());
 ///
-/// let bypassing = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let bypassing = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "CREATE ROLE helper BYPASSRLS; {schema}
 ///      CREATE FUNCTION in_b(x INT) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
 ///        AS 'SELECT EXISTS (SELECT 1 FROM public.b WHERE b.id = x)';

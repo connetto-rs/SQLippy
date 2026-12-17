@@ -23,7 +23,7 @@ const SCHEMA: &str = "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
 
 fn duplicating(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = DuplicatingRecursiveCte::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     statement_findings(&constrainer, &database, sql)
         .into_iter()
         .map(|(rule, level, object)| {
@@ -133,9 +133,10 @@ fn a_walk_holding_part_of_a_composite_key_is_reported() {
 #[test]
 fn a_keyed_tree_behind_a_derived_table_or_view_is_not_reported() {
     let constrainer: GenericConstrainer<ParserDB> = DuplicatingRecursiveCte::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{SCHEMA} CREATE VIEW group_view AS SELECT id, parent_id FROM groups;"
-    ))
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{SCHEMA} CREATE VIEW group_view AS SELECT id, parent_id FROM groups;"),
+    )
     .expect("schema parses");
     for sql in [
         "WITH RECURSIVE r(id) AS (SELECT 1 UNION ALL SELECT g.id FROM (SELECT id, parent_id FROM groups) g JOIN r ON g.parent_id = r.id) SELECT id FROM r",
@@ -303,7 +304,7 @@ fn a_walk_over_a_relation_whose_rows_keep_a_key_passes() {
 #[test]
 fn a_call_postgresql_cannot_resolve_in_a_walked_body_fails_the_lookup() {
     let constrainer: GenericConstrainer<ParserDB> = DuplicatingRecursiveCte::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     // PostgreSQL refuses it as a cross-database reference.
     let diagnostics = constrainer.statement_diagnostics(
         &database,

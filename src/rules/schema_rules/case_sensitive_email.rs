@@ -69,14 +69,16 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = CaseSensitiveEmail::default().into();
-    /// let exact = ParserDB::parse::<PostgreSqlDialect>(
+    /// let exact = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE invitations (id INT PRIMARY KEY, email TEXT NOT NULL);
     ///      CREATE VIEW invited AS SELECT id FROM invitations
     ///        WHERE email = current_setting('app.verified_email', true);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&exact).is_err());
-    /// let folded = ParserDB::parse::<PostgreSqlDialect>(
+    /// let folded = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE invitations (id INT PRIMARY KEY, email TEXT NOT NULL CHECK (email = lower(email)));
     ///      CREATE VIEW invited AS SELECT id FROM invitations
     ///        WHERE email = lower(current_setting('app.verified_email', true));",

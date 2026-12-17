@@ -25,10 +25,10 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = MixedCaseColumnName::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (Id INT);").unwrap();
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (Id INT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (id INT);").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (id INT);").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 /// ```
 pub struct MixedCaseColumnName<DB>(std::marker::PhantomData<DB>);

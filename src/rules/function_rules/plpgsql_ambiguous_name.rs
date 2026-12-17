@@ -49,7 +49,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = PlpgsqlAmbiguousName::default().into();
     /// let schema = |argument: &str, read: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE notes (id INT PRIMARY KEY);
     ///          CREATE FUNCTION find_note({argument} INT) RETURNS INT LANGUAGE plpgsql AS $$
     ///          DECLARE result INT;

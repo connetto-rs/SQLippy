@@ -73,7 +73,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ForeignKeyBrokenBeforeRepair::default().into();
     /// let schema = |body: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE p (id INT PRIMARY KEY);
     ///          CREATE TABLE t (id INT PRIMARY KEY, parent INT REFERENCES p (id));
     ///          CREATE FUNCTION drop_parent() RETURNS trigger LANGUAGE plpgsql AS $$

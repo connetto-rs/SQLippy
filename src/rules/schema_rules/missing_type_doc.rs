@@ -24,13 +24,15 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MissingTypeDoc::default().into();
     ///
-    /// let undocumented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let undocumented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TYPE mood AS ENUM ('happy', 'sad');",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- How a user feels when writing a note.
     ///      CREATE TYPE mood AS ENUM ('happy', 'sad');",
     /// )

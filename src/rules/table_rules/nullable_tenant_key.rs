@@ -33,12 +33,14 @@ use crate::{
 ///     "documents",
 ///     ["organization_id"],
 /// ));
-/// let nullable = ParserDB::parse::<PostgreSqlDialect>(
+/// let nullable = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&nullable).is_err());
-/// let required = ParserDB::parse::<PostgreSqlDialect>(
+/// let required = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT NOT NULL);",
 /// )
 /// .unwrap();

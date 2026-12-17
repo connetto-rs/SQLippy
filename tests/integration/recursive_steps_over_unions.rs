@@ -16,7 +16,7 @@ fn query(relation: &str) -> String {
 
 /// Counts this rule's statement findings.
 fn reported(query: &str) -> usize {
-    let database = ParserDB::parse::<PostgreSqlDialect>(TABLES).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, TABLES).unwrap();
     statement_findings(&DefaultConstrainer::default(), &database, query)
         .iter()
         .filter(|(rule, _, _)| *rule == "recursive_step_over_union")
@@ -94,7 +94,7 @@ fn union_views_are_not_followed() {
 #[test]
 fn isolated_rule_checks_nested_joins_and_values() {
     let constrainer: GenericConstrainer<ParserDB> = RecursiveStepOverUnion::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(TABLES).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, TABLES).unwrap();
     for (relation, expected) in [
         (
             "(first_edges JOIN (SELECT * FROM first_edges UNION SELECT * FROM second_edges) edge ON true)",

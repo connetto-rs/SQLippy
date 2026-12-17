@@ -8,7 +8,7 @@ const TABLE: &str = "CREATE TABLE items (name TEXT, n INT);";
 /// Functions reported through the public constrainer API.
 fn reported(sql: &str) -> Vec<String> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLE} {sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLE} {sql}")).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = DynamicSqlInjection::default().into();
     let mut found: Vec<_> = constrainer
         .diagnostics(&database)

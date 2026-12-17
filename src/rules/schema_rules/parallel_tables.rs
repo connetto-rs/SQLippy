@@ -40,7 +40,8 @@ schema_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ParallelTables::default().into();
-    /// let parallel = ParserDB::parse::<PostgreSqlDialect>(
+    /// let parallel = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE teams (id INT PRIMARY KEY);
     ///      CREATE TABLE people (id INT PRIMARY KEY);
     ///      CREATE TABLE team_grants (subject_id INT REFERENCES teams (id), permission TEXT);
@@ -48,7 +49,8 @@ schema_rule!(
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&parallel).is_err());
-    /// let shared = ParserDB::parse::<PostgreSqlDialect>(
+    /// let shared = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE subjects (id INT PRIMARY KEY);
     ///      CREATE TABLE grants (subject_id INT REFERENCES subjects (id), permission TEXT);",
     /// )

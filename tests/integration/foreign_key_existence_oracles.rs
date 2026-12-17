@@ -1986,14 +1986,17 @@ fn a_before_trigger_query_naming_an_unresolvable_relation_or_column_fails_the_lo
         let mut constrainer: GenericConstrainer<ParserDB> =
             ForeignKeyExistenceOracle::default().into();
         constrainer.set_deployment(Deployment::default().with_app_role("app"));
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "{SECRETS} {PERFORMED_RUNS}
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "{SECRETS} {PERFORMED_RUNS}
              CREATE FUNCTION require_performer() RETURNS TRIGGER LANGUAGE plpgsql AS $$
              BEGIN {} RETURN NEW; END $$;
              CREATE TRIGGER runs_performer BEFORE UPDATE OF performed_by_id ON runs FOR EACH ROW
                {PERFORMER_SET} EXECUTE FUNCTION require_performer();",
-            requiring(test)
-        ))
+                requiring(test)
+            ),
+        )
         .expect("schema parses");
         let diagnostics = constrainer.diagnostics(&database);
         assert!(

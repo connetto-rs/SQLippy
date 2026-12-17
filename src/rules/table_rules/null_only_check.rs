@@ -24,12 +24,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NullOnlyCheck::default().into();
-/// let null_only = ParserDB::parse::<PostgreSqlDialect>(
+/// let null_only = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (id INT PRIMARY KEY, amount INT CHECK (amount > 10 AND amount < 5));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&null_only).is_err());
-/// let bounded = ParserDB::parse::<PostgreSqlDialect>(
+/// let bounded = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (id INT PRIMARY KEY, amount INT CHECK (amount > 5 AND amount < 10));",
 /// )
 /// .unwrap();

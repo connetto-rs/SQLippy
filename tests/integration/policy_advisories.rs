@@ -10,7 +10,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     rule: &str,
     sql: &str,
 ) -> Vec<(Level, String, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -429,7 +429,7 @@ fn an_ambiguous_filtered_column_is_a_lookup_failure() {
         ),
     ];
     for (constrainer, filter) in rules {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+        let database = ParserDB::parse(&PostgreSqlDialect {}, &format!(
             "{DOCS} {INDEXED}
              CREATE POLICY p ON docs USING (EXISTS (SELECT 1 FROM members a, members b WHERE {filter}));"
         ))

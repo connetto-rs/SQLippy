@@ -28,13 +28,15 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NeedlessIndexPredicate::default().into();
-/// let needless = ParserDB::parse::<PostgreSqlDialect>(
+/// let needless = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (id INT PRIMARY KEY, amount INT NOT NULL CHECK (amount > 0));
 ///      CREATE INDEX paid ON payments (id) WHERE amount > 0;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&needless).is_err());
-/// let large = ParserDB::parse::<PostgreSqlDialect>(
+/// let large = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (id INT PRIMARY KEY, amount INT NOT NULL CHECK (amount > 0));
 ///      CREATE INDEX large ON payments (id) WHERE amount > 1000;",
 /// )

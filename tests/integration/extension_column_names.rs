@@ -10,7 +10,7 @@ fn findings(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> =
         DuplicateColumnNameInExtensionGraph::default().into();
     constrainer
-        .diagnostics(&ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses"))
+        .diagnostics(&ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses"))
         .into_iter()
         .filter(|error| !matches!(error, Error::Inactive(_)))
         .map(|error| match error {

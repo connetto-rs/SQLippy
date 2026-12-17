@@ -253,12 +253,12 @@ fn label<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 /// let schema = "CREATE TABLE users (id INT PRIMARY KEY, email TEXT, tenant_id INT);
 ///     ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ///     CREATE POLICY users_rls ON users USING (tenant_id = current_setting('app.tenant', true)::int);";
-/// let global = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let global = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE UNIQUE INDEX users_email ON users (email);"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&global).is_err());
-/// let scoped = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let scoped = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE UNIQUE INDEX users_email ON users (tenant_id, lower(email));"
 /// ))
 /// .unwrap();

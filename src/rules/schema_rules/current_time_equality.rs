@@ -58,7 +58,7 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = CurrentTimeEquality::default().into();
 /// let database =
-///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMPTZ);").unwrap();
 /// let check = |sql: &str| {
 ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
 ///     constrainer.validate_statement(&database, statement)

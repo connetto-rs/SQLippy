@@ -89,13 +89,13 @@ fn granted_to_everyone<DB: DatabaseLike>(
 ///     CREATE POLICY not_blocked ON docs AS RESTRICTIVE FOR SELECT USING (NOT EXISTS (
 ///       SELECT 1 FROM blocks b WHERE b.doc_id = docs.id AND b.member = current_user));";
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let open = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY everyone ON docs FOR SELECT USING (true);"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let closed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let closed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY own ON docs FOR SELECT USING (owner = current_user);"
 /// ))
 /// .unwrap();

@@ -223,7 +223,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = AssignmentConjunction::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE t (flag BOOLEAN, b INT);",
     /// ).unwrap();
     /// let check = |sql: &str| {

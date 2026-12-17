@@ -15,7 +15,7 @@ const SCHEMA: &str = "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
 
 fn shadowing(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = CteShadowsRelation::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     statement_findings(&constrainer, &database, sql)
         .into_iter()
         .map(|(rule, level, object)| {
@@ -103,9 +103,10 @@ fn a_shadowing_item_in_a_policy_is_reported_on_the_policy() {
 
 #[test]
 fn the_default_constrainer_warns_about_shadowing_items() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{SCHEMA} CREATE VIEW v AS WITH docs AS (SELECT 1 AS id) SELECT id FROM docs;"
-    ))
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{SCHEMA} CREATE VIEW v AS WITH docs AS (SELECT 1 AS id) SELECT id FROM docs;"),
+    )
     .expect("schema parses");
     assert!(
         DefaultConstrainer::<ParserDB>::default()

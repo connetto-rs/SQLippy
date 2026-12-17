@@ -30,7 +30,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     constrainer: &C,
     policies: &str,
 ) -> Vec<(Level, String, bool)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{policies}"))
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{policies}"))
         .expect("schema parses");
     let mut found: Vec<_> = constrainer
         .diagnostics(&database)

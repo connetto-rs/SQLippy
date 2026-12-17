@@ -37,14 +37,16 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = UnsatisfiablePolicy::default().into();
 ///
-/// let dead = ParserDB::parse::<PostgreSqlDialect>(
+/// let dead = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR SELECT USING (owner = current_user AND false);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&dead).is_err());
 ///
-/// let own = ParserDB::parse::<PostgreSqlDialect>(
+/// let own = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR SELECT USING (owner = current_user);",
 /// )

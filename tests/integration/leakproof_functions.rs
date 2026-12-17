@@ -5,7 +5,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// Functions reported through the public constrainer API.
 fn reported(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = LeakproofUserFunction::default().into();
     let mut found: Vec<_> = constrainer
         .diagnostics(&database)

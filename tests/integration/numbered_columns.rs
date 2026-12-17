@@ -102,7 +102,8 @@ fn the_finding_sits_on_the_table_and_names_every_slot() {
 
 #[test]
 fn sqlite_is_judged() {
-    let database = ParserDB::parse::<SQLiteDialect>(
+    let database = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE contacts (id INTEGER PRIMARY KEY, phone1 TEXT, phone2 TEXT);",
     )
     .expect("schema parses");

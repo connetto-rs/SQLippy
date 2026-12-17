@@ -7,9 +7,10 @@ use sqlparser::dialect::PostgreSqlDialect;
 /// Messages of every finding for the PL/pgSQL `body` of a function taking
 /// `x INT` and returning `INT`.
 fn findings(body: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE FUNCTION pick(x INT) RETURNS INT LANGUAGE plpgsql AS $$ {body} $$;"
-    ))
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("CREATE FUNCTION pick(x INT) RETURNS INT LANGUAGE plpgsql AS $$ {body} $$;"),
+    )
     .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = FailingAssert::default().into();
     constrainer

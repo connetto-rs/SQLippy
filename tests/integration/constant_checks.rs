@@ -11,10 +11,13 @@ fn tautological(check: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = TautologicalCheck::default().into();
     constrainer
         .diagnostics(
-            &ParserDB::parse::<PostgreSqlDialect>(&format!(
-                "CREATE TABLE t (icu TEXT COLLATE \"und-x-icu\" NOT NULL, \
+            &ParserDB::parse(
+                &PostgreSqlDialect {},
+                &format!(
+                    "CREATE TABLE t (icu TEXT COLLATE \"und-x-icu\" NOT NULL, \
                  bytes TEXT COLLATE \"C\" NOT NULL, CHECK ({check}));"
-            ))
+                ),
+            )
             .expect("schema parses"),
         )
         .into_iter()

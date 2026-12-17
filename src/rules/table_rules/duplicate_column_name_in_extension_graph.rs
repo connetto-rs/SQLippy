@@ -41,7 +41,8 @@ use crate::{
 ///     DuplicateColumnNameInExtensionGraph::default().into();
 ///
 /// // Invalid: child_table has 'name' column, which also exists in parent_table
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE child_table (
@@ -55,7 +56,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Valid: child_table has unique column names
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE child_table (
@@ -69,7 +71,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 ///
 /// // Valid: non-extension tables can have any column names
-/// let valid_non_extension = ParserDB::parse::<GenericDialect>(
+/// let valid_non_extension = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE table1 (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE table2 (id INT PRIMARY KEY, name TEXT);
@@ -79,7 +82,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&valid_non_extension).is_ok());
 ///
 /// // Valid: primary key column (id) can be shared in extension
-/// let valid_shared_pk = ParserDB::parse::<GenericDialect>(
+/// let valid_shared_pk = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE child_table (
@@ -93,7 +97,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&valid_shared_pk).is_ok());
 ///
 /// // Invalid: transitive extension - grandchild cannot have column from grandparent
-/// let invalid_transitive = ParserDB::parse::<GenericDialect>(
+/// let invalid_transitive = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE grandparent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE parent_table (
@@ -112,7 +117,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_transitive).is_err());
 ///
 /// // Valid: a foreign key keeps the tenant column equal to the parent's
-/// let valid_tenant = ParserDB::parse::<GenericDialect>(
+/// let valid_tenant = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, tenant_id INT NOT NULL, UNIQUE (tenant_id, id));
 /// CREATE TABLE child_table (

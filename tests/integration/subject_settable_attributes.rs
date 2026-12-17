@@ -23,7 +23,7 @@ const ADMIN_READ: &str = "CREATE POLICY docs_admin ON docs FOR SELECT USING (
 /// Level and object of every finding of the rule.
 fn findings<C: Constrainer<Database = ParserDB>>(constrainer: &C, sql: &str) -> Vec<String> {
     let sql = format!("{SCHEMA}{sql}").replace("CRED", CREDENTIAL);
-    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -521,7 +521,7 @@ fn the_finding_names_every_free_attribute_and_command_once() {
          CREATE POLICY w ON profiles FOR ALL USING (id = CRED);"
     )
     .replace("CRED", CREDENTIAL);
-    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).expect("schema parses");
     let messages: Vec<String> = constrainer
         .diagnostics(&database)
         .into_iter()
@@ -544,7 +544,7 @@ fn the_finding_names_every_free_attribute_and_command_once() {
 fn the_rule_needs_declared_credentials() {
     let constrainer: GenericConstrainer<ParserDB> = SubjectSettableAttribute::default().into();
     let sql = format!("{SCHEMA}{ADMIN_READ} {OPEN_UPDATE}").replace("CRED", CREDENTIAL);
-    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).expect("schema parses");
     assert!(constrainer.validate_schema(&database).is_ok());
     assert_eq!(
         constrainer

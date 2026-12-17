@@ -3,10 +3,10 @@ use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 
 fn advice(constrainer: &GenericConstrainer<ParserDB>, schema: &str, engine: Engine) -> String {
     let database = match engine {
-        Engine::PostgreSql => ParserDB::parse::<PostgreSqlDialect>(schema).unwrap(),
+        Engine::PostgreSql => ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap(),
         Engine::Sqlite => ParseOptions::default()
             .with_identifier_case(IdentifierCase::Folded)
-            .parse::<SQLiteDialect>(schema)
+            .parse(&SQLiteDialect {}, schema)
             .unwrap(),
     };
     let diagnostics = constrainer.diagnostics(&database);
@@ -60,7 +60,7 @@ fn data_modifying_cte_is_reported_as_unsupported_on_sqlite() {
     let constrainer: GenericConstrainer<ParserDB> = UnusedCte::default().into();
     let database = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>("CREATE TABLE docs (id TEXT);")
+        .parse(&SQLiteDialect {}, "CREATE TABLE docs (id TEXT);")
         .unwrap();
     let statement = sqlparser::parser::Parser::parse_sql(
         &SQLiteDialect {},
@@ -102,7 +102,10 @@ fn email_advice_names_ascii_nocase_on_sqlite() {
     assert!(!sqlite.contains("citext"));
     let followed = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(&schema.replace("email TEXT", "email TEXT COLLATE NOCASE"))
+        .parse(
+            &SQLiteDialect {},
+            &schema.replace("email TEXT", "email TEXT COLLATE NOCASE"),
+        )
         .unwrap();
     assert!(constrainer.diagnostics(&followed).is_empty());
 }
@@ -154,7 +157,8 @@ fn recursive_union_advice_does_not_promise_postgresql_plans_on_sqlite() {
 fn sqlite_statement_advice_uses_sqlite_remedies() {
     let database = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(
+        .parse(
+            &SQLiteDialect {},
             "CREATE TABLE docs (id TEXT);
              CREATE TABLE first_edges (parent_id INT, child_id INT);
              CREATE TABLE second_edges (parent_id INT, child_id INT);",

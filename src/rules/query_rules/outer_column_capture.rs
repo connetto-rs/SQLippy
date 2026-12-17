@@ -165,7 +165,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = OuterColumnCapture::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE teams (id INT); CREATE TABLE banned (team_id INT);",
     /// )
     /// .unwrap();

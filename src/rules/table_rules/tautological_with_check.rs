@@ -28,14 +28,16 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = TautologicalWithCheck::default().into();
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(
+/// let open = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR UPDATE USING (owner = current_user) WITH CHECK (true);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let checked = ParserDB::parse::<PostgreSqlDialect>(
+/// let checked = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR UPDATE USING (owner = current_user);",
 /// )

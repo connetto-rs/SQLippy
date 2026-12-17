@@ -11,7 +11,7 @@ CREATE FUNCTION record_authority() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN 
 
 /// Counts authority audit findings through the public API.
 fn findings(suffix: &str) -> usize {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{suffix}")).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{suffix}")).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
     constrainer.set_deployment(Deployment::example());
     constrainer.set_rule_level("unaudited_authority_table", Level::Warn);
@@ -66,7 +66,7 @@ CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON memberships FOR 
 #[test]
 fn function_names_follow_postgresql_folding() {
     let schema = SCHEMA.replace("record_authority()", "PUBLIC.RECORD_AUTHORITY()");
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{schema}
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema}
 CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON memberships FOR EACH ROW EXECUTE FUNCTION PUBLIC.RECORD_AUTHORITY();")).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
     constrainer.set_deployment(Deployment::example());
@@ -76,7 +76,7 @@ CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON memberships FOR 
 
 #[test]
 fn authority_reached_through_sql_helper_is_reported() {
-    let database = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE memberships (user_id TEXT, doc_id INT);
+    let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE memberships (user_id TEXT, doc_id INT);
 CREATE TABLE docs (id INT);
 CREATE FUNCTION allowed_docs() RETURNS SETOF INT LANGUAGE sql STABLE AS $$ SELECT doc_id FROM memberships WHERE user_id = current_setting('app.user_id', true) $$;
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -98,7 +98,7 @@ fn separate_triggers_cover_declared_events() {
 
 #[test]
 fn audit_function_uses_creation_search_path() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "CREATE SCHEMA audit; SET search_path = audit; {SCHEMA}
          CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON memberships EXECUTE FUNCTION record_authority();"
     )).unwrap();
@@ -114,7 +114,7 @@ fn audit_function_uses_creation_search_path() {
 
 #[test]
 fn inline_trigger_does_not_execute_declared_audit_function() {
-    let database = ParserDB::parse::<sqlparser::dialect::GenericDialect>(&format!("{SCHEMA} CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON memberships FOR EACH ROW BEGIN SELECT 1; END;")).unwrap();
+    let database = ParserDB::parse(&sqlparser::dialect::GenericDialect {}, &format!("{SCHEMA} CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON memberships FOR EACH ROW BEGIN SELECT 1; END;")).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
     constrainer.set_deployment(Deployment::example());
     constrainer.set_rule_level("unaudited_authority_table", Level::Deny);
@@ -126,7 +126,7 @@ fn inline_trigger_does_not_execute_declared_audit_function() {
 
 #[test]
 fn missing_audit_declaration_identifies_inactive_rule() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
     constrainer.set_deployment(
         Deployment::default()
@@ -163,7 +163,7 @@ fn trail_findings_with(
     declared: bool,
     configure: impl FnOnce(&mut GenericConstrainer<ParserDB>),
 ) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
     let deployment = Deployment::example();
     constrainer.set_deployment(if declared {
@@ -292,7 +292,7 @@ fn allowed_referential_action_of_declared_trail_is_excused() {
 
 #[test]
 fn trail_declared_in_another_schema_is_still_audited() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(TRAIL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, TRAIL).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnauditedAuthorityTable::default().into();
     constrainer.set_deployment(Deployment::example().with_audit_trail("audit", "account_events"));
     constrainer.set_rule_level("unaudited_authority_table", Level::Deny);

@@ -60,7 +60,7 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = TimestampDateEquality::default().into();
 /// let database =
-///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMP, day DATE);").unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMP, day DATE);").unwrap();
 /// let check = |sql: &str| {
 ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
 ///     constrainer.validate_statement(&database, statement)

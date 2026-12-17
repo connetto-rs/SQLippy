@@ -224,9 +224,9 @@ use crate::{
 ///     ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;
 ///     CREATE TABLE notes (id INT PRIMARY KEY, secret_id INT REFERENCES secrets (id));
 ///     GRANT INSERT ON notes TO app;";
-/// let probing = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let probing = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&probing).is_err());
-/// let confined = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let confined = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
 ///      CREATE POLICY notes_insert ON notes FOR INSERT TO app
 ///        WITH CHECK (secret_id IN (SELECT id FROM secrets));"

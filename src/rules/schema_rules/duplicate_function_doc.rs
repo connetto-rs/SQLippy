@@ -28,7 +28,8 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DuplicateFunctionDoc::default().into();
     ///
-    /// let copied = ParserDB::parse::<PostgreSqlDialect>(
+    /// let copied = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Doubles its argument.
     ///      CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';
     ///      -- Doubles its argument.
@@ -37,7 +38,8 @@ rule_definition!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&copied).is_err());
     ///
-    /// let overloads = ParserDB::parse::<PostgreSqlDialect>(
+    /// let overloads = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Doubles its argument.
     ///      CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';
     ///      -- Doubles its argument.

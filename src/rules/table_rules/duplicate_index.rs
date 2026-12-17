@@ -146,12 +146,12 @@ fn folded(name: &ObjectName) -> String {
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DuplicateIndex::default().into();
 /// let schema = "CREATE TABLE t (a TEXT); CREATE INDEX t_lower ON t ((lower(a))) WHERE a IS NOT NULL;";
-/// let duplicate = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let duplicate = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE INDEX t_lower_again ON t ((lower(a))) WHERE a IS NOT NULL;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&duplicate).is_err());
-/// let other = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let other = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE INDEX t_lower_all ON t ((lower(a)));"
 /// ))
 /// .unwrap();

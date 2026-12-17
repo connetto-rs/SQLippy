@@ -13,7 +13,7 @@ fn findings(
     let mut constrainer = constrainer.into();
     constrainer.set_deployment(deployment);
     constrainer
-        .diagnostics(&ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses"))
+        .diagnostics(&ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses"))
         .into_iter()
         .map(|error| match error {
             Error::Violation(violation) => (

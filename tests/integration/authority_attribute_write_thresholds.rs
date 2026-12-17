@@ -24,7 +24,7 @@ GRANT INSERT ON doc_grants TO authenticated;
 
 /// Counts threshold findings through the public constrainer.
 fn findings(schema: &str) -> usize {
-    let database = ParserDB::parse::<PostgreSqlDialect>(schema).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, schema).expect("schema parses");
     let mut constrainer: GenericConstrainer<ParserDB> =
         AuthorityAttributeWritableBelowThreshold::default().into();
     constrainer.set_deployment(Deployment::example());

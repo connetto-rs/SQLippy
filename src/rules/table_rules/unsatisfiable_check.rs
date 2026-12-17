@@ -28,7 +28,8 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = UnsatisfiableCheck::default().into();
 ///
 /// // Invalid: has negation check constraint CHECK (false)
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE my_table (
 ///         id INT PRIMARY KEY,
 ///         age INT CHECK (false)
@@ -38,7 +39,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Invalid: has negation check constraint CHECK (1 = 0)
-/// let invalid_schema2 = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema2 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE my_table (
 ///         id INT PRIMARY KEY,
 ///         age INT CHECK (1 = 0)
@@ -48,7 +50,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_schema2).is_err());
 ///
 /// // Valid: has meaningful check constraint
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE my_table (
 ///         id INT PRIMARY KEY,
 ///         age INT CHECK (age > 0)

@@ -33,13 +33,15 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = GrantOptionToClientRole::default().into();
 ///
-/// let passable = ParserDB::parse::<PostgreSqlDialect>(
+/// let passable = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT); GRANT SELECT ON docs TO PUBLIC WITH GRANT OPTION;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&passable).is_err());
 ///
-/// let kept = ParserDB::parse::<PostgreSqlDialect>(
+/// let kept = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT); GRANT SELECT ON docs TO PUBLIC;",
 /// )
 /// .unwrap();

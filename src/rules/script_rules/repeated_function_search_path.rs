@@ -34,7 +34,7 @@ rule_definition!(
     ///     ("CREATE FUNCTION f() RETURNS INT LANGUAGE sql SET search_path = pg_catalog, pg_temp
     ///       AS 'SELECT 1';", 0),
     /// ] {
-    ///     let database = ParserDB::parse::<PostgreSqlDialect>(sql).unwrap();
+    ///     let database = ParserDB::parse(&PostgreSqlDialect {}, sql).unwrap();
     ///     let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
     ///     assert_eq!(constrainer.script_diagnostics(&database, &statements).len(), findings);
     /// }

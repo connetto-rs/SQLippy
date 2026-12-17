@@ -191,9 +191,11 @@ fn immutable_user_clocks_do_not_make_checks_time_dependent() {
 fn sqlite_clocks_are_found_under_quoted_names_in_any_case() {
     let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
     let violations = |check: &str| {
-        let database =
-            ParserDB::parse::<SQLiteDialect>(&format!("CREATE TABLE t (x TEXT CHECK ({check}));"))
-                .expect("schema parses");
+        let database = ParserDB::parse(
+            &SQLiteDialect {},
+            &format!("CREATE TABLE t (x TEXT CHECK ({check}));"),
+        )
+        .expect("schema parses");
         constrainer.diagnostics(&database).len()
     };
     for clock in [
@@ -242,7 +244,7 @@ fn immutable_functions_reading_what_can_change_are_reported() {
 fn past_time_resolutions(deployment: Deployment, sql: &str) -> Vec<String> {
     let mut constrainer: GenericConstrainer<ParserDB> = ClientChosenTimestamp::default().into();
     constrainer.set_deployment(deployment);
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

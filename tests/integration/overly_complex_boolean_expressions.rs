@@ -166,9 +166,11 @@ fn a_generated_column_is_reported() {
 fn a_script_where_clause_is_reported() {
     let constrainer: GenericConstrainer<ParserDB> =
         OverlyComplexBooleanExpression::default().into();
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (a BOOLEAN, b BOOLEAN NOT NULL);")
-            .unwrap();
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE t (a BOOLEAN, b BOOLEAN NOT NULL);",
+    )
+    .unwrap();
     let found = statement_findings(
         &constrainer,
         &database,

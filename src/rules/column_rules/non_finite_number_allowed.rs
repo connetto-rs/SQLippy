@@ -354,12 +354,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = NonFiniteNumberAllowed::default().into();
-    /// let positive = ParserDB::parse::<PostgreSqlDialect>(
+    /// let positive = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE containers (volume_l DOUBLE PRECISION CHECK (volume_l > 0.0));",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&positive).is_err());
-    /// let finite = ParserDB::parse::<PostgreSqlDialect>(
+    /// let finite = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE containers (volume_l DOUBLE PRECISION
     ///          CHECK (volume_l > 0.0 AND volume_l < 'Infinity'::double precision));",
     /// )

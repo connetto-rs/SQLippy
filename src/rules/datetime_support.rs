@@ -20,7 +20,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser_expr_eval::{
-    ClockReading as Reading, DateTimeText as SqliteText, EvalDialect,
+    ClockReading as Reading, ContextFreeDialect, DateTimeText as SqliteText,
     clock::is_coarse_unit as is_coarse, syntax::argument_expression,
 };
 

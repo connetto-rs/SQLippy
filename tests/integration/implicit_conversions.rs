@@ -368,9 +368,10 @@ const SQLITE_SCHEMA: &str =
 
 /// Messages of the findings of a SQLite view filtering `s` by `condition`.
 fn sqlite_messages(condition: &str) -> Vec<String> {
-    let database = ParserDB::parse::<SQLiteDialect>(&format!(
-        "{SQLITE_SCHEMA} CREATE VIEW v AS SELECT id FROM s WHERE {condition};"
-    ))
+    let database = ParserDB::parse(
+        &SQLiteDialect {},
+        &format!("{SQLITE_SCHEMA} CREATE VIEW v AS SELECT id FROM s WHERE {condition};"),
+    )
     .unwrap();
     messages(constrainer().diagnostics(&database))
 }
@@ -438,7 +439,7 @@ fn sqlite_values_of_the_class_read_pass() {
 
 /// Messages of the findings in the statement `sql` over `SQLITE_SCHEMA`.
 fn sqlite_statement_messages(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<SQLiteDialect>(SQLITE_SCHEMA).unwrap();
+    let database = ParserDB::parse(&SQLiteDialect {}, SQLITE_SCHEMA).unwrap();
     messages(constrainer().statement_diagnostics(&database, &statement(sql)))
 }
 

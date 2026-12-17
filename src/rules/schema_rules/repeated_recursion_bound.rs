@@ -45,12 +45,12 @@ schema_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = RepeatedRecursionBound::default().into();
     /// let walk = "WITH RECURSIVE walk(depth) AS (SELECT 0 UNION ALL SELECT depth + 1 FROM walk WHERE depth < 32) SELECT max(depth) FROM walk";
-    /// let repeated = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let repeated = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "CREATE VIEW first_depth AS {walk}; CREATE VIEW second_depth AS {walk};"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&repeated).is_err());
-    /// let named = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let named = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "CREATE FUNCTION depth_limit() RETURNS INT LANGUAGE sql IMMUTABLE AS $$ SELECT 32 $$;
     ///      CREATE VIEW first_depth AS {0}; CREATE VIEW second_depth AS {0};",
     ///     walk.replace("32", "depth_limit()")

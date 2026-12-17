@@ -46,7 +46,7 @@ use crate::{
 /// let schema = "CREATE TABLE posts (id INT, owner TEXT);
 ///               ALTER TABLE posts ENABLE ROW LEVEL SECURITY;";
 ///
-/// let inverted = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let inverted = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY r ON posts FOR SELECT USING (
 ///        current_setting('app.user_id', true) IS NULL
 ///        OR owner = current_setting('app.user_id', true));"
@@ -54,7 +54,7 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&inverted).is_err());
 ///
-/// let owned = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let owned = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY r ON posts FOR SELECT USING (
 ///        owner = current_setting('app.user_id', true));"
 /// ))

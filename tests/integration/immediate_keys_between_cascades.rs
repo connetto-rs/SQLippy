@@ -181,7 +181,7 @@ fn keys_no_check_can_reach_between_two_actions_are_not_reported() {
 
 #[test]
 fn the_finding_names_the_root_the_rounds_and_the_earlier_write() {
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&chain(1, ""))
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &chain(1, ""))
         .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = ImmediateKeyBetweenCascades::default().into();
     let [Error::Violation(violation)] = &constrainer.diagnostics(&database)[..] else {
@@ -192,7 +192,7 @@ fn the_finding_names_the_root_the_rounds_and_the_earlier_write() {
         violation.message(),
         "An update of 'roots' rewrites rows of 'runs' through referential actions in the same round as it rewrites the rows of 'templates' they reference, so on a row of 'runs' the transaction wrote before, the immediate check of this foreign key may run before its action from 'templates' reaches the row and raise a foreign key violation, depending on the order the rows are stored in."
     );
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&chain(2, ""))
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &chain(2, ""))
         .expect("schema parses");
     let [Error::Violation(violation)] = &constrainer.diagnostics(&database)[..] else {
         panic!("one violation expected");
@@ -204,8 +204,11 @@ fn the_finding_names_the_root_the_rounds_and_the_earlier_write() {
         "{}",
         violation.message()
     );
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&deleting("SET NULL"))
-        .expect("schema parses");
+    let database = ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &deleting("SET NULL"),
+    )
+    .expect("schema parses");
     let [Error::Violation(violation)] = &constrainer.diagnostics(&database)[..] else {
         panic!("one violation expected");
     };

@@ -48,7 +48,7 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DynamicSqlInjection::default().into();
 /// let schema = "CREATE TABLE items (name TEXT);";
-/// let spliced = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let spliced = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION named(p TEXT) RETURNS BIGINT LANGUAGE plpgsql AS $$
 ///        DECLARE r BIGINT;
 ///        BEGIN
@@ -58,7 +58,7 @@ use crate::{
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&spliced).is_err());
-/// let bound = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let bound = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION named(p TEXT) RETURNS BIGINT LANGUAGE plpgsql AS $$
 ///        DECLARE r BIGINT;
 ///        BEGIN

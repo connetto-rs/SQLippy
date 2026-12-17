@@ -39,12 +39,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = GeometricMeasureComparison::default().into();
-/// let by_area = ParserDB::parse::<PostgreSqlDialect>(
+/// let by_area = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (b BOX); CREATE VIEW v AS SELECT b FROM t WHERE b = box '(1,1),(0,0)';",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&by_area).is_err());
-/// let explicit = ParserDB::parse::<PostgreSqlDialect>(
+/// let explicit = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (b BOX); CREATE VIEW v AS SELECT b FROM t WHERE area(b) = 1;",
 /// )
 /// .unwrap();
@@ -111,12 +113,14 @@ SELECT id FROM zones WHERE bounds ~= box '(1,1),(0,0)';",
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = FuzzyGeometricEquality::default().into();
-/// let fuzzy = ParserDB::parse::<PostgreSqlDialect>(
+/// let fuzzy = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (pt POINT); CREATE VIEW v AS SELECT pt FROM t WHERE pt ~= point '(0,0)';",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&fuzzy).is_err());
-/// let distance = ParserDB::parse::<PostgreSqlDialect>(
+/// let distance = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (pt POINT); CREATE VIEW v AS SELECT pt FROM t WHERE pt <-> point '(0,0)' < 0.001;",
 /// )
 /// .unwrap();

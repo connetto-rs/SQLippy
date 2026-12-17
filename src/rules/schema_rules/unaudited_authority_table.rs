@@ -39,9 +39,9 @@ use crate::{
 /// let schema = "CREATE TABLE grants (user_id TEXT);
 /// CREATE TABLE docs (id INT);
 /// CREATE POLICY own ON docs USING (EXISTS (SELECT 1 FROM grants WHERE user_id = current_setting('app.user_id', true)));";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&format!("{schema}
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema}
 /// CREATE FUNCTION record_authority() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
 /// CREATE TRIGGER audit_grants AFTER INSERT OR UPDATE OR DELETE ON grants EXECUTE FUNCTION record_authority();")).unwrap();
 /// assert!(constrainer.validate_schema(&good).is_ok());

@@ -77,13 +77,15 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = MixedIntervalUnitComparison::default().into();
-/// let mixed = ParserDB::parse::<PostgreSqlDialect>(
+/// let mixed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE plans (id INT, period INTERVAL YEAR TO MONTH);
 ///      CREATE VIEW monthly AS SELECT id FROM plans WHERE period = INTERVAL '30 days';",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&mixed).is_err());
-/// let months = ParserDB::parse::<PostgreSqlDialect>(
+/// let months = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE plans (id INT, period INTERVAL YEAR TO MONTH);
 ///      CREATE VIEW monthly AS SELECT id FROM plans WHERE period = INTERVAL '1 month';",
 /// )

@@ -106,12 +106,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = HomogeneousColumn::default().into();
-    /// let generated = ParserDB::parse::<PostgreSqlDialect>(
+    /// let generated = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE entries (id INT PRIMARY KEY, kind TEXT GENERATED ALWAYS AS ('entry') STORED NOT NULL);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&generated).is_err());
-    /// let subtype = ParserDB::parse::<PostgreSqlDialect>(
+    /// let subtype = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE grantees (id INT PRIMARY KEY, kind TEXT NOT NULL, UNIQUE (id, kind));
     ///      CREATE TABLE users (
     ///          id INT PRIMARY KEY,

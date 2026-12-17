@@ -4,7 +4,7 @@ use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 fn sqlite(sql: &str) -> ParserDB {
     ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(sql)
+        .parse(&SQLiteDialect {}, sql)
         .expect("schema parses")
 }
 
@@ -21,7 +21,7 @@ macro_rules! postgres_only {
         fn $test() {
             let mut constrainer: GenericConstrainer<ParserDB> = $rule::default().into();
             constrainer.set_deployment(Deployment::default().with_binary_replication_all_tables());
-            let postgres = ParserDB::parse::<PostgreSqlDialect>($sql).expect("schema parses");
+            let postgres = ParserDB::parse(&PostgreSqlDialect {}, $sql).expect("schema parses");
             assert!(matches!(
                 constrainer.validate_schema(&postgres),
                 Err(Error::Violation(_))
@@ -73,7 +73,7 @@ macro_rules! engine_advice {
         #[test]
         fn $test() {
             let constrainer: GenericConstrainer<ParserDB> = $rule::default().into();
-            let postgres = ParserDB::parse::<PostgreSqlDialect>($sql).expect("schema parses");
+            let postgres = ParserDB::parse(&PostgreSqlDialect {}, $sql).expect("schema parses");
             assert!(resolution(&constrainer, &postgres).contains($postgres));
             let advice = resolution(&constrainer, &sqlite($sql));
             assert!(advice.contains($sqlite), "{advice}");
@@ -182,7 +182,7 @@ fn sqlite_numeric_scale_does_not_make_counts_integral() {
     let sql = "CREATE TABLE t (item_count NUMERIC(10, 0));";
     assert!(
         constrainer
-            .validate_schema(&ParserDB::parse::<PostgreSqlDialect>(sql).unwrap())
+            .validate_schema(&ParserDB::parse(&PostgreSqlDialect {}, sql).unwrap())
             .is_ok()
     );
     assert!(resolution(&constrainer, &sqlite(sql)).contains("typeof(col)"));
@@ -200,7 +200,7 @@ fn counter_key_advice_names_a_uuid_form_the_engine_has() {
     let advice = resolution(&constrainer, &sqlite(sql));
     assert!(advice.contains("CHECK (length(id) = 36)"), "{advice}");
     assert!(!advice.contains("gen_random_uuid"), "{advice}");
-    let postgres = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let postgres = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     assert!(resolution(&constrainer, &postgres).contains("gen_random_uuid()"));
 }
 

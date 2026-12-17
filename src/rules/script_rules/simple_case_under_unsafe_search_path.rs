@@ -38,7 +38,7 @@ rule_definition!(
     ///     (format!("SET search_path = public; {case}"), 1),
     ///     (format!("SET search_path = pg_catalog, pg_temp; {case}"), 0),
     /// ] {
-    ///     let database = ParserDB::parse::<PostgreSqlDialect>(&sql).unwrap();
+    ///     let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).unwrap();
     ///     let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap();
     ///     assert_eq!(constrainer.script_diagnostics(&database, &statements).len(), findings);
     /// }

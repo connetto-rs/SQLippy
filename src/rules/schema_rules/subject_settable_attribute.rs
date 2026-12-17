@@ -252,10 +252,10 @@ fn fixed_in_every<DB: DatabaseLike>(
 ///       WHERE p.id = current_setting('app.user_id', true) AND p.is_admin));
 ///     CREATE POLICY own ON profiles FOR UPDATE USING (id = current_setting('app.user_id', true));";
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let open = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let withheld = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let withheld = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} REVOKE UPDATE ON profiles FROM app_user;
 ///      GRANT UPDATE (display_name) ON profiles TO app_user;"
 /// ))

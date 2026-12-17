@@ -29,7 +29,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ChildWithoutRowLevelSecurity::default().into();
 ///
-/// let open_partition = ParserDB::parse::<PostgreSqlDialect>(
+/// let open_partition = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE events (at DATE) PARTITION BY RANGE (at);
 ///      ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 ///      CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",

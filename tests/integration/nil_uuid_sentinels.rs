@@ -258,7 +258,7 @@ fn a_nullif_postgresql_reads_as_another_function_is_not_a_test() {
         let sql = format!("SELECT id FROM docs WHERE {call}(installation_id, {NIL}) IS NULL");
         assert_eq!(statement_messages(&sql), Vec::<String>::new(), "{sql}");
     }
-    let sqlite = ParserDB::parse::<SQLiteDialect>(&format!(
+    let sqlite = ParserDB::parse(&SQLiteDialect {}, &format!(
         "CREATE TABLE docs (id TEXT, installation_id TEXT);
          CREATE VIEW absent AS SELECT id FROM docs WHERE \"nullif\"(installation_id, {NIL}) IS NULL;"
     ))

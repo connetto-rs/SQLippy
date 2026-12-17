@@ -29,13 +29,15 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = LeakproofUserFunction::default().into();
-/// let marked = ParserDB::parse::<PostgreSqlDialect>(
+/// let marked = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE FUNCTION same(a TEXT, b TEXT) RETURNS BOOLEAN LANGUAGE sql LEAKPROOF
 ///        AS 'SELECT a = b';",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&marked).is_err());
-/// let unmarked = ParserDB::parse::<PostgreSqlDialect>(
+/// let unmarked = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE FUNCTION same(a TEXT, b TEXT) RETURNS BOOLEAN LANGUAGE sql
 ///        AS 'SELECT a = b';",
 /// )

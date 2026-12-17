@@ -28,7 +28,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DefinerWithoutSearchPath::default().into();
 ///
-/// let unpinned = ParserDB::parse::<PostgreSqlDialect>(
+/// let unpinned = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      CREATE FUNCTION doc_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
 ///        AS 'SELECT count(*) FROM docs';",
@@ -36,7 +37,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&unpinned).is_err());
 ///
-/// let pinned = ParserDB::parse::<PostgreSqlDialect>(
+/// let pinned = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      CREATE FUNCTION doc_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
 ///        SET search_path = pg_catalog, pg_temp AS 'SELECT count(*) FROM public.docs';",

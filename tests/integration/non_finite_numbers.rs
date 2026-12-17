@@ -280,7 +280,7 @@ fn the_fix_spells_the_bound_the_column_misses() {
 #[test]
 fn a_sqlite_schema_is_not_checked() {
     let constrainer: GenericConstrainer<ParserDB> = NonFiniteNumberAllowed::default().into();
-    let database = ParserDB::parse::<SQLiteDialect>("CREATE TABLE t (x REAL CHECK (x > 0));")
+    let database = ParserDB::parse(&SQLiteDialect {}, "CREATE TABLE t (x REAL CHECK (x > 0));")
         .expect("schema parses");
     assert!(constrainer.diagnostics(&database).is_empty());
 }

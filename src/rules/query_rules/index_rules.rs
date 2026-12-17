@@ -86,7 +86,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ExpressionDefeatsIndex::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE t (email TEXT); CREATE INDEX t_email ON t (email);",
     /// )
     /// .unwrap();
@@ -269,7 +270,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnindexedFilter::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE t (id INT PRIMARY KEY, score INT);",
     /// )
     /// .unwrap();
@@ -380,7 +382,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnindexedCorrelatedSelect::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE teams (id INT PRIMARY KEY); CREATE TABLE users (team_id INT);",
     /// )
     /// .unwrap();

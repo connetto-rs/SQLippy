@@ -39,12 +39,14 @@ use crate::{
 /// use sqlippy::prelude::*;
 /// use sqlparser::dialect::PostgreSqlDialect;
 /// let constrainer: GenericConstrainer<ParserDB> = PolicyWithoutRowReference::default().into();
-/// let database = ParserDB::parse::<PostgreSqlDialect>(
+/// let database = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR UPDATE USING (current_user = 'app');"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&database).is_err());
-/// let database = ParserDB::parse::<PostgreSqlDialect>(
+/// let database = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR UPDATE USING (owner = current_user);"
 /// ).unwrap();

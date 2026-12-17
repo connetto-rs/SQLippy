@@ -17,7 +17,7 @@ fn findings(privileges: &str) -> Vec<String> {
         RowLevelSecurityWithoutPolicies::default().into();
     constrainer
         .diagnostics(
-            &ParserDB::parse::<PostgreSqlDialect>(&format!("{AUDIT} {privileges}"))
+            &ParserDB::parse(&PostgreSqlDialect {}, &format!("{AUDIT} {privileges}"))
                 .expect("schema parses"),
         )
         .into_iter()

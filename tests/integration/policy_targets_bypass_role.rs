@@ -8,10 +8,13 @@ use sqlparser::dialect::PostgreSqlDialect;
 fn messages(roles: &str, policies: &str) -> Vec<String> {
     let database = ParseOptions::default()
         .with_access_resolution(AccessResolution::OpenWorld)
-        .parse::<PostgreSqlDialect>(&format!(
-            "{roles} CREATE TABLE docs (id INT PRIMARY KEY); \
+        .parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "{roles} CREATE TABLE docs (id INT PRIMARY KEY); \
              ALTER TABLE docs ENABLE ROW LEVEL SECURITY; {policies}"
-        ))
+            ),
+        )
         .expect("schema parses");
     DefaultConstrainer::default()
         .diagnostics(&database)

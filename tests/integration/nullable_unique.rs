@@ -10,7 +10,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     constrainer: &C,
     sql: &str,
 ) -> Vec<(Level, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -243,7 +243,7 @@ fn checked_elsewhere(table: &str) -> Deployment {
 
 /// Every diagnostic of the rule on the SQLite `schema` under `deployment`.
 fn replica_diagnostics(deployment: Deployment, schema: &str) -> Vec<Error<ParserDB>> {
-    let database = ParserDB::parse::<SQLiteDialect>(schema).expect("schema parses");
+    let database = ParserDB::parse(&SQLiteDialect {}, schema).expect("schema parses");
     let mut constrainer = GenericConstrainer::from(NullableUniqueColumn::default());
     constrainer.set_deployment(deployment);
     constrainer.diagnostics(&database)

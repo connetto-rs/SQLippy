@@ -11,7 +11,7 @@ const ROLES: &str = "CREATE ROLE admin; CREATE ROLE mallory; CREATE ROLE app_use
 /// Messages of the findings for `sql` after the roles.
 fn messages(sql: &str) -> Vec<String> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{ROLES}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{ROLES}{sql}")).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = DefinerPathCreatableSchema::default().into();
     constrainer
         .diagnostics(&database)

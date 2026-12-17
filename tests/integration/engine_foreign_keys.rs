@@ -4,7 +4,7 @@ use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 fn sqlite(sql: &str) -> ParserDB {
     ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(sql)
+        .parse(&SQLiteDialect {}, sql)
         .expect("schema parses")
 }
 
@@ -13,7 +13,7 @@ fn mixed_case_foreign_key_names_only_warn_on_postgresql() {
     let schema = "CREATE TABLE parents (id INT PRIMARY KEY); CREATE TABLE children (parent_id INT, CONSTRAINT \"ParentKey\" FOREIGN KEY (parent_id) REFERENCES parents(id));";
     let constrainer: GenericConstrainer<ParserDB> = MixedCaseForeignKeyName::default().into();
     assert!(matches!(
-        constrainer.validate_schema(&ParserDB::parse::<PostgreSqlDialect>(schema).unwrap()),
+        constrainer.validate_schema(&ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap()),
         Err(Error::Violation(_))
     ));
     assert!(constrainer.validate_schema(&sqlite(schema)).is_ok());
@@ -26,7 +26,7 @@ fn extension_cascade_advice_applies_to_both_engines() {
     let constrainer: GenericConstrainer<ParserDB> = rule.into();
     let schema = "CREATE TABLE parents (id INT PRIMARY KEY); CREATE TABLE children (id INT PRIMARY KEY REFERENCES parents(id));";
     for database in [
-        ParserDB::parse::<PostgreSqlDialect>(schema).unwrap(),
+        ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap(),
         sqlite(schema),
     ] {
         match constrainer.validate_schema(&database) {
@@ -52,7 +52,7 @@ fn nullable_composite_keys_require_enforced_nullness_on_sqlite() {
             }
             other => panic!("expected a partial-key finding, got {other:?}"),
         }
-        let database = ParserDB::parse::<PostgreSqlDialect>(&schema).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, &schema).unwrap();
         if matching.is_empty() {
             match constrainer.validate_schema(&database) {
                 Err(Error::Violation(violation)) => {

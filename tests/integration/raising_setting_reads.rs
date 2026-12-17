@@ -36,8 +36,8 @@ const DOCS: &str = "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT, is_public
 /// The clause and site of every finding the rule raises on `policies`.
 fn reads(policies: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = RaisingSettingRead::default().into();
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{DOCS} {policies}")).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{DOCS} {policies}"))
+        .expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

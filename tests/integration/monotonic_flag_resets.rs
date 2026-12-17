@@ -10,7 +10,7 @@ const GUARD: &str = "CREATE FUNCTION preserve_revocation() RETURNS trigger LANGU
 
 /// Counts irreversible-column findings through the public API.
 fn findings(column: &str, suffix: &str) -> usize {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{suffix}")).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{suffix}")).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = MonotonicFlagReset::default().into();
     constrainer.set_deployment(
         Deployment::default()
@@ -208,7 +208,8 @@ fn unrelated_policies_do_not_open_updates() {
 
 #[test]
 fn public_grants_reach_clients_without_role_declarations() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE tokens (id INT, revoked_at TIMESTAMPTZ); GRANT UPDATE ON tokens TO PUBLIC;",
     )
     .unwrap();
@@ -243,7 +244,8 @@ fn restrictive_initial_state_blocks_resets() {
 
 #[test]
 fn null_initial_state_applies_to_uuid_columns() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE ROLE authenticated; CREATE TABLE tokens (id INT, revoked_by UUID);
          GRANT UPDATE ON tokens TO authenticated; ALTER TABLE tokens ENABLE ROW LEVEL SECURITY;
          CREATE POLICY initial ON tokens FOR UPDATE TO authenticated USING (revoked_by IS NULL);",
@@ -289,7 +291,7 @@ fn unrelated_record_does_not_guard_transitions() {
 
 #[test]
 fn inline_trigger_without_transition_reads_does_not_guard_resets() {
-    let database = ParserDB::parse::<sqlparser::dialect::GenericDialect>(&format!(
+    let database = ParserDB::parse(&sqlparser::dialect::GenericDialect {}, &format!(
         "{SCHEMA} CREATE TRIGGER preserve BEFORE UPDATE ON tokens FOR EACH ROW BEGIN SELECT 1; END;"
     ))
     .unwrap();
@@ -303,7 +305,7 @@ fn inline_trigger_without_transition_reads_does_not_guard_resets() {
 
 #[test]
 fn missing_irreversible_declaration_identifies_inactive_rule() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = MonotonicFlagReset::default().into();
     constrainer.set_deployment(Deployment::default().with_app_role("authenticated"));
     let diagnostics = constrainer.diagnostics(&database);

@@ -12,8 +12,8 @@ const TABLES: &str = "
 /// Level, clause and subquery of every violation.
 fn correlated(policy: &str) -> Vec<(Level, PolicyClause, String)> {
     let constrainer: GenericConstrainer<ParserDB> = CorrelatedPolicySubquery::default().into();
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLES}{policy}")).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLES}{policy}"))
+        .expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -144,10 +144,13 @@ fn every_correlated_subquery_of_every_clause_is_reported() {
 
 #[test]
 fn the_default_constrainer_warns_about_correlated_policy_subqueries() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{TABLES} CREATE POLICY p ON test_table USING (
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "{TABLES} CREATE POLICY p ON test_table USING (
            EXISTS (SELECT 1 FROM team_user u WHERE u.team_id = test_table.team_id));"
-    ))
+        ),
+    )
     .expect("schema parses");
     assert!(
         DefaultConstrainer::<ParserDB>::default()

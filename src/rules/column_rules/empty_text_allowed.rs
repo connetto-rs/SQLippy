@@ -57,15 +57,16 @@ fn rejects_empty<DB: DatabaseLike>(
 /// let constrainer: GenericConstrainer<ParserDB> = EmptyTextAllowed::default().into();
 ///
 /// // Invalid: textual column without a not-empty check
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE users (name TEXT);").unwrap();
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE users (name TEXT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Valid: textual column with a not-empty check
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE users (name TEXT CHECK (name <> ''));").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE users (name TEXT CHECK (name <> ''));").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 ///
 /// // Valid: a reference to a non-empty key
-/// let referencing = ParserDB::parse::<GenericDialect>(
+/// let referencing = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE statuses (id TEXT PRIMARY KEY CHECK (id <> ''));
 ///      CREATE TABLE runs (id INT PRIMARY KEY, status_id TEXT NOT NULL REFERENCES statuses (id));",
 /// )
@@ -73,11 +74,11 @@ fn rejects_empty<DB: DatabaseLike>(
 /// assert!(constrainer.validate_schema(&referencing).is_ok());
 ///
 /// // Valid: a JSON document, as SQLite stores one
-/// let document = ParserDB::parse::<GenericDialect>("CREATE TABLE events (payload TEXT CHECK (json_valid(payload)));").unwrap();
+/// let document = ParserDB::parse(&GenericDialect {}, "CREATE TABLE events (payload TEXT CHECK (json_valid(payload)));").unwrap();
 /// assert!(constrainer.validate_schema(&document).is_ok());
 ///
 /// // Valid: a regular expression the empty string fails
-/// let pattern = ParserDB::parse::<GenericDialect>("CREATE TABLE tables (name TEXT CHECK (name ~ '^[a-z_][a-z0-9_]*$'));").unwrap();
+/// let pattern = ParserDB::parse(&GenericDialect {}, "CREATE TABLE tables (name TEXT CHECK (name ~ '^[a-z_][a-z0-9_]*$'));").unwrap();
 /// assert!(constrainer.validate_schema(&pattern).is_ok());
 /// ```
 pub struct EmptyTextAllowed<DB>(std::marker::PhantomData<DB>);

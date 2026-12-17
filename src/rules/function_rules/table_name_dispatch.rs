@@ -39,7 +39,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TableNameDispatch::default().into();
     /// let schema = |body: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE events (kind TEXT);
     ///          CREATE FUNCTION record() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NEW; END $$;"
     ///     ))

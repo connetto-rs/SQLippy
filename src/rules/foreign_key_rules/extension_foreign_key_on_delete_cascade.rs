@@ -60,7 +60,8 @@ use crate::{
 ///     ExtensionForeignKeyOnDeleteCascade::default().into();
 ///
 /// // Extension FK without ON DELETE CASCADE - should fail
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY);
 /// CREATE TABLE extension_table (
@@ -73,7 +74,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // A named extension FK is reported by its name and keeps it in the fix
-/// let invalid_named = ParserDB::parse::<GenericDialect>(
+/// let invalid_named = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY);
 /// CREATE TABLE extension_table (
@@ -90,7 +92,8 @@ use crate::{
 /// assert!(violation.resolution().contains("CONSTRAINT extension_parent FOREIGN KEY (id)"));
 ///
 /// // Extension FK with ON DELETE CASCADE - should pass
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY);
 /// CREATE TABLE extension_table (
@@ -103,7 +106,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 ///
 /// // Non-extension FK without ON DELETE CASCADE - should pass (not an extension FK)
-/// let valid_schema2 = ParserDB::parse::<GenericDialect>(
+/// let valid_schema2 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY);
 /// CREATE TABLE reference_table (

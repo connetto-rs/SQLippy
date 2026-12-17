@@ -168,10 +168,10 @@ pub(crate) enum Ending {
 ///     .with_ratio_term("aliquota");
 /// let mut constrainer: GenericConstrainer<ParserDB> = FloatingPointMoney::default().into();
 /// constrainer.set_deployment(Deployment::default().with_vocabulary(italian));
-/// let prezzo = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (prezzo REAL);").unwrap();
+/// let prezzo = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (prezzo REAL);").unwrap();
 /// assert!(constrainer.validate_schema(&prezzo).is_err());
 /// let aliquota =
-///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (prezzo_aliquota REAL);").unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (prezzo_aliquota REAL);").unwrap();
 /// assert!(constrainer.validate_schema(&aliquota).is_ok());
 /// ```
 #[derive(Debug, Clone, Default)]

@@ -41,12 +41,12 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = SetCallSpelling::default().into();
 /// let schema = "CREATE TABLE t (id INT);
 ///     CREATE FUNCTION ids() RETURNS SETOF INT LANGUAGE sql AS $$ SELECT 1 $$;";
-/// let selected = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let selected = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT ids());"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&selected).is_err());
-/// let standard = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let standard = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT * FROM ids());"
 /// ))
 /// .unwrap();

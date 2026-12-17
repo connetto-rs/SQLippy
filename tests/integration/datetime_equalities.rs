@@ -35,7 +35,7 @@ fn sqlite_objects<R: QueryRule<Database = ParserDB> + 'static>(
 ) -> Vec<String> {
     let database = ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(schema)
+        .parse(&SQLiteDialect {}, schema)
         .expect("schema parses");
     let [statement] = Parser::parse_sql(&SQLiteDialect {}, sql)
         .expect("statement parses")

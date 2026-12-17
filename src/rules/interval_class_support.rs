@@ -1056,7 +1056,7 @@ mod tests {
     /// Non-interval columns have no interval unit classes.
     #[test]
     fn non_interval_columns_have_no_classes() {
-        let database = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE counts (amount INT);")
+        let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE counts (amount INT);")
             .expect("valid integer column");
         let table = database.tables().next().expect("one table");
         let column = table

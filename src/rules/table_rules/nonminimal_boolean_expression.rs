@@ -42,12 +42,14 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> =
 ///     NonminimalBooleanExpression::default().into();
-/// let invalid = ParserDB::parse::<PostgreSqlDialect>(
+/// let invalid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE orders (paid BOOLEAN NOT NULL, shipped BOOLEAN NOT NULL,
 ///          CHECK (paid AND (NOT paid OR shipped)));"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&invalid).is_err());
-/// let valid = ParserDB::parse::<PostgreSqlDialect>(
+/// let valid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE orders (paid BOOLEAN NOT NULL, shipped BOOLEAN NOT NULL, CHECK (paid AND shipped));"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&valid).is_ok());

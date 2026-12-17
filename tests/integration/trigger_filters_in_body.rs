@@ -15,15 +15,18 @@ fn findings(function: &str, triggers: &[&str]) -> Vec<String> {
         )
         .expect("writing to a String succeeds");
     }
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
          CREATE TABLE audit (note_id INT);
          CREATE SCHEMA app;
          CREATE FUNCTION app.toss(a INT, b INT) RETURNS INT LANGUAGE sql STABLE AS 'SELECT a + b';
          CREATE OPERATOR app.<?> (LEFTARG = INT, RIGHTARG = INT, FUNCTION = app.toss);
          CREATE FUNCTION on_note() RETURNS trigger LANGUAGE plpgsql AS $$ {function} $$;
          {created}"
-    ))
+        ),
+    )
     .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = TriggerFilterInBody::default().into();
     constrainer
@@ -143,12 +146,15 @@ fn filters_when_cannot_take_are_not_reported() {
 
 /// Message and advice of every finding for the SQLite trigger `trigger`.
 fn sqlite_findings(trigger: &str) -> Vec<(String, String)> {
-    let database = ParserDB::parse::<SQLiteDialect>(&format!(
-        "CREATE TABLE frames (id INTEGER PRIMARY KEY, owner TEXT);
+    let database = ParserDB::parse(
+        &SQLiteDialect {},
+        &format!(
+            "CREATE TABLE frames (id INTEGER PRIMARY KEY, owner TEXT);
          CREATE TABLE child (id INTEGER PRIMARY KEY, parent INTEGER);
          CREATE TABLE records (frame INTEGER, key INTEGER);
          {trigger}"
-    ))
+        ),
+    )
     .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = TriggerFilterInBody::default().into();
     constrainer

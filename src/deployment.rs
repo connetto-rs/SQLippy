@@ -294,7 +294,8 @@ impl Deployment {
             })
             .expect("the example's expressions are PostgreSQL")
             .with_cluster_bootstrap(
-                &ParserDB::parse::<PostgreSqlDialect>(
+                &ParserDB::parse(
+                    &PostgreSqlDialect {},
                     "CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN;",
                 )
                 .expect("the example's bootstrap is PostgreSQL"),
@@ -381,7 +382,8 @@ impl Deployment {
     /// use sqlparser::dialect::SQLiteDialect;
     ///
     /// let mut constrainer: GenericConstrainer<ParserDB> = EmptyTextAllowed::default().into();
-    /// let replica = ParserDB::parse::<SQLiteDialect>(
+    /// let replica = ParserDB::parse(
+    ///     &SQLiteDialect {},
     ///     "CREATE TABLE tables (name TEXT CHECK (pg_regex_match(name, '^[a-z_][a-z0-9_]*$')));",
     /// )
     /// .unwrap();
@@ -418,7 +420,7 @@ impl Deployment {
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let bootstrap = "CREATE ROLE app NOLOGIN;";
-    /// let cluster = ParserDB::parse::<PostgreSqlDialect>(bootstrap).unwrap();
+    /// let cluster = ParserDB::parse(&PostgreSqlDialect {}, bootstrap).unwrap();
     /// let deployment = Deployment::default().with_cluster_bootstrap(&cluster);
     /// assert!(deployment.declares(Declaration::ClusterBootstrap));
     /// ```
@@ -817,7 +819,8 @@ impl Deployment {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::SQLiteDialect;
     ///
-    /// let replica = ParserDB::parse::<SQLiteDialect>(
+    /// let replica = ParserDB::parse(
+    ///     &SQLiteDialect {},
     ///     "CREATE TABLE invitations (id BLOB NOT NULL PRIMARY KEY);
     ///      CREATE TABLE members (id BLOB NOT NULL PRIMARY KEY, invitation_id BLOB UNIQUE);",
     /// )

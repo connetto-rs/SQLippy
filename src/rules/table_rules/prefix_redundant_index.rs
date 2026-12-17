@@ -89,10 +89,10 @@ impl<'db, DB: DatabaseLike> Shape<'db, DB> {
 /// let constrainer: GenericConstrainer<ParserDB> = PrefixRedundantIndex::default().into();
 /// let schema = "CREATE TABLE t (a INT, b INT); CREATE INDEX t_a_b ON t (a, b);";
 /// let prefix =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE INDEX t_a ON t (a);")).unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE INDEX t_a ON t (a);")).unwrap();
 /// assert!(constrainer.validate_schema(&prefix).is_err());
 /// let other =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE INDEX t_b ON t (b);")).unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE INDEX t_b ON t (b);")).unwrap();
 /// assert!(constrainer.validate_schema(&other).is_ok());
 /// ```
 pub struct PrefixRedundantIndex<DB>(std::marker::PhantomData<DB>);

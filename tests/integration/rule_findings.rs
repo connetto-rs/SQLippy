@@ -10,7 +10,7 @@ pub fn findings<C: Constrainer<Database = ParserDB>>(
     rule: &str,
     sql: &str,
 ) -> Vec<(Level, String, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

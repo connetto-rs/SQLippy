@@ -34,7 +34,8 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let rule: GenericConstrainer<ParserDB> = InvokerWithoutSearchPath::default().into();
-/// let schema = ParserDB::parse::<PostgreSqlDialect>(
+/// let schema = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE allowed (v INT);
 ///      CREATE FUNCTION ok(x INT) RETURNS BOOLEAN LANGUAGE sql
 ///        AS 'SELECT EXISTS (SELECT FROM allowed WHERE v = x)';

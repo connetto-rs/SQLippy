@@ -32,15 +32,15 @@ use crate::{
 /// let mut constrainer: GenericConstrainer<ParserDB> = RoleDefinedInSchema::default().into();
 /// constrainer.set_rule_level("role_defined_in_schema", Level::Warn);
 /// constrainer.set_deployment(Deployment::default().with_cluster_bootstrap(
-///     &ParserDB::parse::<PostgreSqlDialect>(bootstrap).unwrap(),
+///     &ParserDB::parse(&PostgreSqlDialect {}, bootstrap).unwrap(),
 /// ));
 ///
-/// let local = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let local = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{bootstrap} CREATE TABLE documents (id INT); GRANT SELECT ON documents TO app;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&local).is_ok());
-/// let creating = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let creating = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{bootstrap} CREATE ROLE reporting NOLOGIN;"
 /// ))
 /// .unwrap();

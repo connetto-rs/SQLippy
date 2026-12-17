@@ -449,9 +449,11 @@ const SQLITE_SCHEMA: &str =
 /// Messages of the findings `constrainer` raises in a SQLite view
 /// selecting `sql` over `SQLITE_SCHEMA`.
 fn sqlite_messages(constrainer: &GenericConstrainer<ParserDB>, sql: &str) -> Vec<String> {
-    let database =
-        ParserDB::parse::<SQLiteDialect>(&format!("{SQLITE_SCHEMA} CREATE VIEW v AS {sql};"))
-            .unwrap();
+    let database = ParserDB::parse(
+        &SQLiteDialect {},
+        &format!("{SQLITE_SCHEMA} CREATE VIEW v AS {sql};"),
+    )
+    .unwrap();
     messages(constrainer.diagnostics(&database))
 }
 

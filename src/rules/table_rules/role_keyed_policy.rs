@@ -34,7 +34,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = PolicyToCreatingRole::default().into();
 ///
-/// let frozen = ParserDB::parse::<PostgreSqlDialect>(
+/// let frozen = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      CREATE POLICY mine ON docs TO CURRENT_USER USING (true);",
@@ -62,7 +63,8 @@ pub struct PolicyToCreatingRole<DB>(std::marker::PhantomData<DB>);
 ///     RoleKeyedPolicyWhenPooled::default().into();
 /// constrainer.set_deployment(Deployment::default().with_pooled(true));
 ///
-/// let role_keyed = ParserDB::parse::<PostgreSqlDialect>(
+/// let role_keyed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT, owner TEXT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      CREATE POLICY mine ON docs USING (owner = current_user);",

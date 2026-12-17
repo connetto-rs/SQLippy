@@ -178,13 +178,13 @@ impl<DB: DatabaseLike> Visitor for SelfAssertedRead<'_, '_, DB> {
 /// );
 /// let schema = "CREATE TABLE docs (team TEXT); ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
 ///
-/// let trusting = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let trusting = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (team = auth.jwt() -> 'user_metadata' ->> 'team');"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&trusting).is_err());
 ///
-/// let issued = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let issued = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (team = auth.jwt() -> 'app_metadata' ->> 'team');"
 /// ))
 /// .unwrap();

@@ -42,12 +42,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ComputedFloatEquality::default().into();
-/// let computed = ParserDB::parse::<PostgreSqlDialect>(
+/// let computed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE m (id INT, d FLOAT8); CREATE VIEW v AS SELECT id FROM m WHERE d * 3 = 0.3;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&computed).is_err());
-/// let tolerance = ParserDB::parse::<PostgreSqlDialect>(
+/// let tolerance = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE m (id INT, d FLOAT8); CREATE VIEW v AS SELECT id FROM m WHERE abs(d * 3 - 0.3) < 1e-9;",
 /// )
 /// .unwrap();

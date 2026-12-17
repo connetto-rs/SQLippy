@@ -95,13 +95,13 @@ rule_definition!(
     /// let schema = "CREATE ROLE member; CREATE TABLE docs (id INT, owner TEXT);
     ///               ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
     ///
-    /// let open = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let open = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE POLICY d ON docs FOR DELETE TO member USING (true);"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
     ///
-    /// let owned = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let owned = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE POLICY d ON docs FOR DELETE TO member USING (owner = current_user);"
     /// ))
     /// .unwrap();

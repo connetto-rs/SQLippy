@@ -32,14 +32,16 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NarrowerReferencingColumn::default().into();
 ///
-/// let narrower = ParserDB::parse::<PostgreSqlDialect>(
+/// let narrower = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE parents (id varchar(20) PRIMARY KEY);
 ///      CREATE TABLE children (parent_id varchar(10) REFERENCES parents(id));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&narrower).is_err());
 ///
-/// let matching = ParserDB::parse::<PostgreSqlDialect>(
+/// let matching = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE parents (id varchar(20) PRIMARY KEY);
 ///      CREATE TABLE children (parent_id varchar(20) REFERENCES parents(id));",
 /// )

@@ -60,7 +60,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = SnapshotBeforeLock::default().into();
     /// let schema = |guard: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE slots (id INT PRIMARY KEY);
     ///          CREATE FUNCTION reserve(slot INT) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
     ///            {guard}

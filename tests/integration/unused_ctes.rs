@@ -11,7 +11,7 @@ const SCHEMA: &str = "CREATE TABLE audit (n INT);
 
 fn unused(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = UnusedCte::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     statement_findings(&constrainer, &database, sql)
         .into_iter()
         .map(|(rule, level, object)| {
@@ -135,9 +135,10 @@ fn the_message_says_whether_the_item_runs() {
 
 #[test]
 fn the_default_constrainer_warns_about_unused_items() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{SCHEMA} CREATE VIEW v AS WITH u AS (SELECT 1) SELECT id FROM groups;"
-    ))
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{SCHEMA} CREATE VIEW v AS WITH u AS (SELECT 1) SELECT id FROM groups;"),
+    )
     .expect("schema parses");
     assert!(
         DefaultConstrainer::<ParserDB>::default()

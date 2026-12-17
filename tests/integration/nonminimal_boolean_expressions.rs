@@ -90,7 +90,7 @@ fn a_form_dropping_a_term_is_left_to_overly_complex_boolean_expression() {
         []
     );
     let constrainer: GenericConstrainer<ParserDB> = NonminimalBooleanExpression::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     let statement = format!("DELETE FROM t WHERE {dropping}");
     assert_eq!(statement_findings(&constrainer, &database, &statement), []);
     let overly_complex: GenericConstrainer<ParserDB> =
@@ -155,8 +155,11 @@ fn a_generated_column_is_reported() {
 #[test]
 fn a_script_where_clause_is_reported() {
     let constrainer: GenericConstrainer<ParserDB> = NonminimalBooleanExpression::default().into();
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (a BOOLEAN, b BOOLEAN);").unwrap();
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE t (a BOOLEAN, b BOOLEAN);",
+    )
+    .unwrap();
     let found = statement_findings(
         &constrainer,
         &database,

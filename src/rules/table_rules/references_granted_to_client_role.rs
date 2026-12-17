@@ -26,7 +26,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ReferencesGrantedToClientRole::default().into();
 ///
-/// let probed = ParserDB::parse::<PostgreSqlDialect>(
+/// let probed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE accounts (email TEXT PRIMARY KEY);
 ///      ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
 ///      GRANT REFERENCES ON accounts TO PUBLIC;",

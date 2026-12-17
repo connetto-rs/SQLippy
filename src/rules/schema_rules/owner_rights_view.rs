@@ -119,11 +119,11 @@ fn hidden_from<DB: DatabaseLike>(
 ///     CREATE POLICY own ON docs USING (owner = current_user);";
 ///
 /// let owner_rights =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE VIEW doc_titles AS SELECT id FROM docs;"))
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE VIEW doc_titles AS SELECT id FROM docs;"))
 ///         .unwrap();
 /// assert!(constrainer.validate_schema(&owner_rights).is_err());
 ///
-/// let invoker = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let invoker = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW doc_titles WITH (security_invoker = true) AS SELECT id FROM docs;"
 /// ))
 /// .unwrap();

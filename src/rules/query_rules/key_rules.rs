@@ -118,7 +118,7 @@ query_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnorderedLimit::default().into();
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, prio INT);")
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT PRIMARY KEY, prio INT);")
     ///         .unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
@@ -211,7 +211,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnorderedDistinctOn::default().into();
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, prio INT);")
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT PRIMARY KEY, prio INT);")
     ///         .unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
@@ -327,7 +327,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnlinkedFromItem::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (a_id INT REFERENCES a (id));",
     /// )
     /// .unwrap();
@@ -496,7 +497,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DistinctOverReferencedSide::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (a_id INT REFERENCES a (id));",
     /// )
     /// .unwrap();
@@ -695,7 +697,8 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnreadOuterJoin::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (a_id INT);",
     /// )
     /// .unwrap();

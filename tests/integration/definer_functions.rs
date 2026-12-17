@@ -14,7 +14,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     constrainer: &C,
     sql: &str,
 ) -> Vec<(String, Level, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let mut found: Vec<_> = constrainer
         .diagnostics(&database)
         .into_iter()
@@ -113,7 +113,8 @@ fn a_definer_path_leaving_the_temporary_schema_implicit_or_early_is_reported() {
 
 #[test]
 fn an_empty_definer_path_is_fixed_by_naming_pg_temp_after_pg_catalog() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE FUNCTION role_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
            SET search_path = '' AS 'SELECT count(*) FROM pg_roles';",
     )
@@ -251,7 +252,7 @@ fn a_definer_over_a_protected_table_that_an_app_role_can_execute_is_reported() {
     let mut constrainer: GenericConstrainer<ParserDB> =
         ExposedDefinerOverProtectedTable::default().into();
     constrainer.set_deployment(Deployment::default().with_app_role("app"));
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{PROTECTED}{helpers}"))
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{PROTECTED}{helpers}"))
         .expect("schema parses");
     let violations: Vec<(String, String)> = constrainer
         .diagnostics(&database)
@@ -381,14 +382,17 @@ fn a_definer_reaching_a_protected_table_through_a_helper_names_the_helper() {
     let mut constrainer: GenericConstrainer<ParserDB> =
         ExposedDefinerOverProtectedTable::default().into();
     constrainer.set_deployment(Deployment::default().with_app_role("app"));
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{PROTECTED}{HELPED}
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "{PROTECTED}{HELPED}
          CREATE FUNCTION mixed() RETURNS SETOF INT
            LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
              SELECT doc.id FROM public.docs doc UNION SELECT * FROM public.exposed_twice() $$;
          REVOKE EXECUTE ON FUNCTION mixed() FROM PUBLIC;
          GRANT EXECUTE ON FUNCTION mixed() TO app;"
-    ))
+        ),
+    )
     .expect("schema parses");
     let messages: Vec<(String, String)> = constrainer
         .diagnostics(&database)
@@ -425,8 +429,10 @@ fn a_definer_or_its_helper_naming_a_relation_in_another_database_fails_the_looku
     let mut constrainer: GenericConstrainer<ParserDB> =
         ExposedDefinerOverProtectedTable::default().into();
     constrainer.set_deployment(Deployment::default());
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{PROTECTED}
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "{PROTECTED}
          CREATE FUNCTION remote_doc_ids() RETURNS SETOF INT
            LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
              SELECT doc.id FROM elsewhere.public.docs doc $$;
@@ -437,7 +443,8 @@ fn a_definer_or_its_helper_naming_a_relation_in_another_database_fails_the_looku
            LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
              SELECT * FROM public.remote_doc_ids() $$;
          REVOKE EXECUTE ON FUNCTION remote_doc_ids() FROM PUBLIC;"
-    ))
+        ),
+    )
     .expect("schema parses");
     let diagnostics = constrainer.diagnostics(&database);
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");

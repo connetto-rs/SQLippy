@@ -22,7 +22,8 @@ schema_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MissingTriggerDoc::default().into();
     ///
-    /// let undocumented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let undocumented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, edited_at DATE);
     ///      CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
     ///      CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION touch();",
@@ -30,7 +31,8 @@ schema_rule!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, edited_at DATE);
     ///      CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
     ///      -- Stamps the edit time.

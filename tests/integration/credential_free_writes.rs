@@ -6,7 +6,7 @@ use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
 
 fn parse(sql: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses")
+    ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses")
 }
 
 fn connetto() -> Deployment {
@@ -142,7 +142,8 @@ fn the_request_examples_are_judged_as_measured() {
 fn a_platform_credential_the_schema_never_creates_still_counts() {
     let database = ParseOptions::default()
         .with_access_resolution(AccessResolution::OpenWorld)
-        .parse::<PostgreSqlDialect>(
+        .parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE notes (id INT, owner uuid);
              ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
              CREATE POLICY notes_delete ON notes FOR DELETE TO anon

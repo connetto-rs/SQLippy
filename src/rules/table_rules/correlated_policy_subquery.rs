@@ -28,14 +28,14 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = CorrelatedPolicySubquery::default().into();
 /// let schema = "CREATE TABLE docs (team_id INT); CREATE TABLE team_user (team_id INT, user_id TEXT);";
 ///
-/// let joined = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let joined = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (
 ///        current_user IN (SELECT user_id FROM team_user WHERE team_user.team_id = docs.team_id));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&joined).is_err());
 ///
-/// let set = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let set = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (
 ///        team_id IN (SELECT team_id FROM team_user WHERE user_id = current_user));"
 /// ))

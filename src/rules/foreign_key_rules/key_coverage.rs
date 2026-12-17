@@ -46,12 +46,12 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NullableCompositeForeignKey::default().into();
 /// let schema = "CREATE TABLE p (a INT, b INT, PRIMARY KEY (a, b));";
-/// let simple = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let simple = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES p (a, b));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&simple).is_err());
-/// let full = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let full = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES p (a, b) MATCH FULL);"
 /// ))
 /// .unwrap();
@@ -172,10 +172,10 @@ fn leading<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = UnindexedForeignKey::default().into();
 /// let schema = "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (p_id INT REFERENCES p (id));";
-/// let bare = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let bare = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&bare).is_err());
 /// let indexed =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE INDEX ON c (p_id);")).unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE INDEX ON c (p_id);")).unwrap();
 /// assert!(constrainer.validate_schema(&indexed).is_ok());
 /// ```
 pub struct UnindexedForeignKey<DB>(std::marker::PhantomData<DB>);

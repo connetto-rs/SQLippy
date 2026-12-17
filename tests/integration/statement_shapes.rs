@@ -221,13 +221,16 @@ fn a_where_casting_through_a_volatile_function_is_not_reported() {
                 [app("coin")],
             ),
         ))
-        .parse::<sqlparser::dialect::PostgreSqlDialect>(&format!(
-            "{NOTES}
+        .parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            &format!(
+                "{NOTES}
              CREATE SCHEMA app;
              CREATE TYPE app.coin AS (v INT);
              CREATE FUNCTION app.toss(app.coin) RETURNS BOOL LANGUAGE sql VOLATILE
                  AS 'SELECT random() < 0.5';"
-        ))
+            ),
+        )
         .expect("schema parses");
     assert_eq!(
         reported(
@@ -405,13 +408,16 @@ fn bodies_calling_a_user_function_spelled_like_set_config_pass() {
 fn credential_bodies_written_as_an_expression_a_select_or_a_block_are_read() {
     let constrainer = credential_rule();
     for database in [
-        ParserDB::parse::<sqlparser::dialect::BigQueryDialect>(
+        ParserDB::parse(
+            &sqlparser::dialect::BigQueryDialect {},
             "CREATE FUNCTION login() AS (set_config('app.user_id', 'alice', false));",
         ),
-        ParserDB::parse::<sqlparser::dialect::MsSqlDialect>(
+        ParserDB::parse(
+            &sqlparser::dialect::MsSqlDialect {},
             "CREATE FUNCTION login() RETURNS TABLE AS RETURN SELECT set_config('app.user_id', 'alice', false) AS c;",
         ),
-        ParserDB::parse::<sqlparser::dialect::MsSqlDialect>(
+        ParserDB::parse(
+            &sqlparser::dialect::MsSqlDialect {},
             "CREATE FUNCTION login() RETURNS INT AS BEGIN RETURN set_config('app.user_id', 'alice', false); END;",
         ),
     ] {

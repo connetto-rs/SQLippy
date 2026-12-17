@@ -21,7 +21,8 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MissingColumnDoc::default().into();
     ///
-    /// let undocumented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let undocumented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (
     ///          -- The note's identifier.
     ///          id INT PRIMARY KEY,
@@ -31,7 +32,8 @@ rule_definition!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (
     ///          -- The note's identifier.
     ///          id INT PRIMARY KEY,

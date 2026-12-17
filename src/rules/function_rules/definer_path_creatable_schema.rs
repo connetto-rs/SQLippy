@@ -35,13 +35,13 @@ use crate::{
 /// let function = "CREATE FUNCTION app.norm(x TEXT) RETURNS TEXT LANGUAGE sql SECURITY DEFINER
 ///                   SET search_path = app, pg_catalog AS 'SELECT lower(x)';";
 ///
-/// let granted = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let granted = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "CREATE ROLE mallory; CREATE SCHEMA app; GRANT CREATE ON SCHEMA app TO mallory; {function}"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&granted).is_err());
 ///
-/// let used = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let used = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "CREATE ROLE mallory; CREATE SCHEMA app; GRANT USAGE ON SCHEMA app TO mallory; {function}"
 /// ))
 /// .unwrap();

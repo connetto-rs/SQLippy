@@ -278,10 +278,10 @@ rule_definition!(
     ///     CREATE POLICY team ON docs TO app
     ///       USING (team IN (SELECT team FROM members WHERE uid = current_user));";
     ///
-    /// let open = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    /// let open = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
     ///
-    /// let protected = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let protected = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} ALTER TABLE members ENABLE ROW LEVEL SECURITY;"
     /// ))
     /// .unwrap();

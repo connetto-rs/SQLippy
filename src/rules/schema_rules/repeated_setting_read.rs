@@ -82,14 +82,14 @@ impl Visitor for Settings {
 /// let first = "CREATE FUNCTION actor_id() RETURNS UUID LANGUAGE sql AS $$
 ///     SELECT NULLIF(current_setting('app.user_id', true), '')::uuid $$;";
 ///
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{first} CREATE FUNCTION other() RETURNS UUID LANGUAGE sql AS $$
 ///        SELECT NULLIF(current_setting('app.user_id', true), '')::uuid $$;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
 ///
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{first} CREATE FUNCTION other() RETURNS UUID LANGUAGE sql
 ///        AS $$ SELECT actor_id() $$;"
 /// ))
