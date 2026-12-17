@@ -13,6 +13,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
 use sqlparser::ast::{Expr, GroupByExpr, Ident, ObjectNamePart, SelectItem, SetExpr, TableFactor};
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference, unwrapped};
 
 use crate::{
     deployment::Deployment,
@@ -24,7 +25,7 @@ use crate::{
             KeyPairs, checked_each_statement, identifying_keys, key_pairs, no_inheritors,
         },
         null_support::may_hold_null,
-        policy_support::{conjuncts, equated, is_column_reference, unwrapped},
+        policy_support::equated,
         trigger_support::stored,
     },
 };
