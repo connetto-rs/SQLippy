@@ -37,7 +37,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnendingLoop::default().into();
     /// let schema = |step: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE FUNCTION drain() RETURNS INT LANGUAGE plpgsql AS $$
     ///          DECLARE remaining INT := 10;
     ///          BEGIN

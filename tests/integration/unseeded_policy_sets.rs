@@ -93,11 +93,10 @@ fn helpers_reached_through_another_function_are_reported_once() {
 
 #[test]
 fn reviewed_global_sets_accept_a_function_allowance() {
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&schema(
-        "SELECT id FROM memberships",
-        "",
-        "",
-    ))
+    let database = ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &schema("SELECT id FROM memberships", "", ""),
+    )
     .unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnseededPolicySet::default().into();
     constrainer.set_deployment(Deployment::example());
@@ -107,11 +106,10 @@ fn reviewed_global_sets_accept_a_function_allowance() {
 
 #[test]
 fn unrelated_function_allowances_are_unused() {
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&schema(
-        "SELECT id FROM memberships",
-        "",
-        "",
-    ))
+    let database = ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &schema("SELECT id FROM memberships", "", ""),
+    )
     .unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnseededPolicySet::default().into();
     constrainer.set_deployment(Deployment::example());
@@ -160,13 +158,13 @@ fn function_allowances_respect_schema_and_cover_overloads() {
         TargetName::new("visible_ids", false),
         TargetName::new("visible_ids", false).with_schema("public", false),
     ] {
-        let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&format!("{direct} CREATE FUNCTION visible_ids(dummy INT) RETURNS SETOF INT LANGUAGE sql AS $$ SELECT visible_ids() $$;")).unwrap();
+        let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &format!("{direct} CREATE FUNCTION visible_ids(dummy INT) RETURNS SETOF INT LANGUAGE sql AS $$ SELECT visible_ids() $$;")).unwrap();
         let mut constrainer: GenericConstrainer<ParserDB> = UnseededPolicySet::default().into();
         constrainer.set_deployment(Deployment::example());
         constrainer.allow_function("unseeded_policy_set", target);
         assert!(constrainer.validate_schema(&database).is_ok());
     }
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&direct).unwrap();
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &direct).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnseededPolicySet::default().into();
     constrainer.set_deployment(Deployment::example());
     constrainer.allow_function(
@@ -182,9 +180,11 @@ fn fixed_and_disabled_function_allowances_are_unused() {
         ("SELECT 1", Level::Warn),
         ("SELECT id FROM memberships", Level::Allow),
     ] {
-        let database =
-            ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&schema(seed, "", ""))
-                .unwrap();
+        let database = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            &schema(seed, "", ""),
+        )
+        .unwrap();
         let mut constrainer: GenericConstrainer<ParserDB> = UnseededPolicySet::default().into();
         constrainer.set_deployment(Deployment::example());
         constrainer.set_rule_level("unseeded_policy_set", level);
@@ -220,9 +220,11 @@ fn unconstrained_cross_join_and_derived_seeds_are_reported() {
 
 #[test]
 fn unused_function_allowance_identifies_the_reviewed_exception() {
-    let database =
-        ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&schema("SELECT 1", "", ""))
-            .unwrap();
+    let database = ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &schema("SELECT 1", "", ""),
+    )
+    .unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = UnseededPolicySet::default().into();
     constrainer.set_deployment(Deployment::example());
     constrainer.allow_function(

@@ -405,13 +405,13 @@ impl ExpressionFinder for UnendingItems {
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NonterminatingRecursiveCte::default().into();
 /// let schema = "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);";
-/// let unending = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let unending = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW below AS WITH RECURSIVE r(id) AS (SELECT 1 \
 ///      UNION ALL SELECT g.id FROM groups AS g JOIN r ON g.parent_id = r.id) SELECT id FROM r;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&unending).is_err());
-/// let ending = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let ending = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW below AS WITH RECURSIVE r(id) AS (SELECT 1 \
 ///      UNION SELECT g.id FROM groups AS g JOIN r ON g.parent_id = r.id) SELECT id FROM r;"
 /// ))

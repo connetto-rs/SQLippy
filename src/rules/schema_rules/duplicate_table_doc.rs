@@ -24,7 +24,8 @@ schema_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DuplicateTableDoc::default().into();
     ///
-    /// let copied = ParserDB::parse::<PostgreSqlDialect>(
+    /// let copied = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Notes users write.
     ///      CREATE TABLE notes (id INT PRIMARY KEY);
     ///      -- Notes users write.
@@ -33,7 +34,8 @@ schema_rule!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&copied).is_err());
     ///
-    /// let distinct = ParserDB::parse::<PostgreSqlDialect>(
+    /// let distinct = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Notes users write.
     ///      CREATE TABLE notes (id INT PRIMARY KEY);
     ///      -- Labels users attach to notes.

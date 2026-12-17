@@ -7,12 +7,12 @@ use sqlparser::{
 fn sqlite(schema: &str) -> ParserDB {
     ParseOptions::default()
         .with_identifier_case(IdentifierCase::Folded)
-        .parse::<SQLiteDialect>(schema)
+        .parse(&SQLiteDialect {}, schema)
         .expect("SQLite schema parses")
 }
 
 fn postgres_only(constrainer: &GenericConstrainer<ParserDB>, schema: &str) {
-    let postgres = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let postgres = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     assert!(matches!(
         constrainer.validate_schema(&postgres),
         Err(Error::Violation(_))
@@ -91,7 +91,7 @@ fn not_in_performance_advice_is_postgres_only() {
     let schema = "CREATE TABLE a (id INT); CREATE TABLE b (id INT NOT NULL);";
     let query = "SELECT id FROM a WHERE id NOT IN (SELECT id FROM b)";
     let constrainer: GenericConstrainer<ParserDB> = NotInSubquery::default().into();
-    let postgres = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let postgres = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     let postgres_statement = Parser::parse_sql(&PostgreSqlDialect {}, query)
         .unwrap()
         .remove(0);
@@ -114,7 +114,8 @@ fn not_in_performance_advice_is_postgres_only() {
 #[test]
 fn type_name_case_collisions_are_postgres_only() {
     let constrainer: GenericConstrainer<ParserDB> = TypeNameCaseCollision::default().into();
-    let postgres = ParserDB::parse::<PostgreSqlDialect>(
+    let postgres = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE \"Mood\" (id INT); CREATE TABLE mood (id INT);",
     )
     .unwrap();
@@ -133,7 +134,7 @@ fn type_name_case_collisions_are_postgres_only() {
 fn reserved_identifiers_follow_the_engine() {
     let constrainer: GenericConstrainer<ParserDB> = ReservedKeywordIdentifier::default().into();
     let schema = "CREATE TABLE \"order\" (\"user\" INT);";
-    let postgres = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let postgres = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     assert_eq!(constrainer.diagnostics(&postgres).len(), 2);
     let diagnostics = constrainer.diagnostics(&sqlite(schema));
     assert_eq!(diagnostics.len(), 1);

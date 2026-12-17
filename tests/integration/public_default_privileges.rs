@@ -7,7 +7,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 /// Defaults `PublicDefaultPrivilege` reports on `sql`.
 fn reported(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = PublicDefaultPrivilege::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let mut objects: Vec<String> = constrainer
         .diagnostics(&database)
         .into_iter()

@@ -29,12 +29,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TypeNameCaseCollision::default().into();
-    /// let colliding = ParserDB::parse::<PostgreSqlDialect>(
+    /// let colliding = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TYPE \"Mood\" AS ENUM ('sad'); CREATE TYPE mood AS ENUM ('happy');",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&colliding).is_err());
-    /// let apart = ParserDB::parse::<PostgreSqlDialect>(
+    /// let apart = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE SCHEMA app; CREATE TYPE app.\"Mood\" AS ENUM ('sad'); CREATE TYPE mood AS ENUM ('happy');",
     /// )
     /// .unwrap();

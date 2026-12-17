@@ -10,7 +10,7 @@ CREATE TABLE caps (id TEXT PRIMARY KEY, organization_id TEXT, rank INT, resource
 fn reported(body: &str, arguments: &str) -> bool {
     let mut constrainer: GenericConstrainer<ParserDB> = CrossTenantCap::default().into();
     constrainer.set_deployment(Deployment::example());
-    let schema = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let schema = ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "{TABLES} CREATE FUNCTION capped_rank({arguments}) RETURNS INT LANGUAGE sql AS $$ {body} $$;"
     )).unwrap();
     constrainer.validate_schema(&schema).is_err()
@@ -89,9 +89,10 @@ fn cross_tenant_caps_read_function_body_forms() {
     ] {
         let mut constrainer: GenericConstrainer<ParserDB> = CrossTenantCap::default().into();
         constrainer.set_deployment(Deployment::example());
-        let schema = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "{TABLES} CREATE FUNCTION capped_rank(cap_id TEXT) RETURNS INT {definition};"
-        ))
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!("{TABLES} CREATE FUNCTION capped_rank(cap_id TEXT) RETURNS INT {definition};"),
+        )
         .unwrap();
         assert!(
             constrainer.validate_schema(&schema).is_err(),
@@ -165,7 +166,7 @@ fn positional_parameters_pin_only_existing_arguments() {
 #[test]
 fn missing_tenant_declaration_explains_inactive_rule() {
     let constrainer: GenericConstrainer<ParserDB> = CrossTenantCap::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(TABLES).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, TABLES).unwrap();
     let diagnostics = constrainer.diagnostics(&database);
     let [Error::Inactive(inactive)] = diagnostics.as_slice() else {
         panic!("{diagnostics:?}");
@@ -196,7 +197,7 @@ fn natural_join_with_absent_declared_key_does_not_prove_equality() {
             .with_tenant_key("public", "resources", ["missing"])
             .with_tenant_key("public", "caps", ["organization_id"]),
     );
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "{TABLES} CREATE FUNCTION capped_rank(cap_id TEXT) RETURNS INT LANGUAGE sql AS $$ SELECT caps.rank FROM resources NATURAL JOIN caps WHERE caps.id = cap_id $$;"
     )).unwrap();
     assert_eq!(constrainer.diagnostics(&database).len(), 1);
@@ -234,14 +235,17 @@ fn composite_tenant_keys_require_every_column_equal() {
             .with_tenant_key("public", "caps", tenant),
     );
     let reported = |from: &str| {
-        let schema = ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "CREATE TABLE resources (id TEXT PRIMARY KEY, organization_namespace_id TEXT,
+        let schema = ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                "CREATE TABLE resources (id TEXT PRIMARY KEY, organization_namespace_id TEXT,
                organization_id TEXT, rank INT);
              CREATE TABLE caps (id TEXT PRIMARY KEY, organization_namespace_id TEXT,
                organization_id TEXT, rank INT);
              CREATE FUNCTION capped_rank(cap_id TEXT) RETURNS INT LANGUAGE sql AS $$
                SELECT LEAST(resources.rank, caps.rank) FROM {from} $$;"
-        ))
+            ),
+        )
         .unwrap();
         constrainer.validate_schema(&schema).is_err()
     };
@@ -283,7 +287,8 @@ fn tenant_keys_of_different_lengths_are_never_equal() {
             )
             .with_tenant_key("public", "caps", ["organization_id"]),
     );
-    let schema = ParserDB::parse::<PostgreSqlDialect>(
+    let schema = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE resources (id TEXT PRIMARY KEY, organization_namespace_id TEXT,
            organization_id TEXT, rank INT);
          CREATE TABLE caps (id TEXT PRIMARY KEY, organization_id TEXT, rank INT);
@@ -321,10 +326,13 @@ fn acceptance_reported(schema: &str, body: &str) -> bool {
             .with_tenant_key("public", "installations", tenant)
             .with_tenant_key("public", "acceptances", tenant),
     );
-    let schema = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let schema = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
         "{schema} CREATE FUNCTION accepted_tables(target_namespace UUID, target_installation UUID)
            RETURNS SETOF TEXT LANGUAGE sql AS $$ {body} $$;"
-    ))
+    ),
+    )
     .unwrap();
     constrainer.validate_schema(&schema).is_err()
 }

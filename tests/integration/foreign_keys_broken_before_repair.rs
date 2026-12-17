@@ -26,7 +26,7 @@ fn schema(key: &str, body: &str, trigger: &str) -> String {
 
 /// Messages of every finding on `sql`.
 fn findings(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = ForeignKeyBrokenBeforeRepair::default().into();
     constrainer
         .diagnostics(&database)

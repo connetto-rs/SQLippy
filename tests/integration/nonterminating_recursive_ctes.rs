@@ -13,7 +13,7 @@ const SCHEMA: &str =
 
 fn unending(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = NonterminatingRecursiveCte::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     statement_findings(&constrainer, &database, sql)
         .into_iter()
         .map(|(rule, level, object)| {
@@ -127,7 +127,8 @@ fn a_string_walk_that_does_not_shrink_its_text_is_reported() {
 fn a_split_of_a_delimited_setting_in_a_sqlite_view_passes() {
     // SQLite answers 1, 2 and 3 with `links` holding 1 to 4.
     let constrainer: GenericConstrainer<ParserDB> = NonterminatingRecursiveCte::default().into();
-    let database = ParserDB::parse::<SQLiteDialect>(
+    let database = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE links (id TEXT PRIMARY KEY CHECK (length(id) <= 36));
         CREATE VIEW visible_links AS SELECT id FROM links WHERE id IN (
           WITH RECURSIVE pg2sqlite_split (pg2sqlite_element, pg2sqlite_rest) AS (

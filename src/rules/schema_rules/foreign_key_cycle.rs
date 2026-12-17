@@ -36,14 +36,16 @@ schema_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ForeignKeyCycle::default().into();
-    /// let cycle = ParserDB::parse::<PostgreSqlDialect>(
+    /// let cycle = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE parents (id INT PRIMARY KEY, child_id INT);
     ///      CREATE TABLE children (id INT PRIMARY KEY, parent_id INT REFERENCES parents (id));
     ///      ALTER TABLE parents ADD FOREIGN KEY (child_id) REFERENCES children (id);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&cycle).is_err());
-    /// let tree = ParserDB::parse::<PostgreSqlDialect>(
+    /// let tree = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE nodes (id INT PRIMARY KEY, parent_id INT REFERENCES nodes (id));",
     /// )
     /// .unwrap();

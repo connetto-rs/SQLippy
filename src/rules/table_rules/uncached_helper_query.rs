@@ -569,13 +569,13 @@ impl<DB: DatabaseLike> Visitor for PerRowCalls<'_, '_, '_, '_, DB> {
 ///     CREATE FUNCTION can_read(doc_team INT) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
 ///       AS $$ SELECT doc_team IN (SELECT my_teams()) $$;";
 ///
-/// let per_row = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let per_row = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (can_read(team));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&per_row).is_err());
 ///
-/// let once = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let once = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (team IN (SELECT my_teams()));"
 /// ))
 /// .unwrap();

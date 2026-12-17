@@ -45,7 +45,8 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NilUuidSentinel::default().into();
-/// let sentinel = ParserDB::parse::<PostgreSqlDialect>(
+/// let sentinel = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id UUID, installation_id UUID);
 ///      CREATE POLICY p ON docs USING (
 ///        current_setting('app.installation_id', true)::uuid = '00000000-0000-0000-0000-000000000000'
@@ -53,7 +54,8 @@ use crate::{
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&sentinel).is_err());
-/// let absent = ParserDB::parse::<PostgreSqlDialect>(
+/// let absent = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id UUID, installation_id UUID);
 ///      CREATE POLICY p ON docs USING (
 ///        NULLIF(current_setting('app.installation_id', true), '')::uuid IS NULL

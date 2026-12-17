@@ -34,7 +34,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = FailingAssert::default().into();
     /// let schema = |declared: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE FUNCTION scaled(amount INT) RETURNS INT LANGUAGE plpgsql AS $$
     ///          DECLARE factor INT{declared};
     ///          BEGIN

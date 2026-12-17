@@ -24,14 +24,16 @@ schema_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MissingIndexDoc::default().into();
     ///
-    /// let undocumented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let undocumented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, author INT);
     ///      CREATE INDEX notes_author ON notes (author);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, author INT);
     ///      -- Lists an author's notes on their profile page.
     ///      CREATE INDEX notes_author ON notes (author);",

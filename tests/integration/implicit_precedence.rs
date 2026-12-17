@@ -145,7 +145,8 @@ fn one_finding_groups_every_operand() {
 #[test]
 fn sqlite_schema_reports_mixed_operators() {
     let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
-    let database = ParserDB::parse::<SQLiteDialect>(
+    let database = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE t (a INT); CREATE VIEW v AS SELECT 'a' || 1 + 2 FROM t;",
     )
     .unwrap();
@@ -172,7 +173,7 @@ fn schema_expression_sites_require_grouping() {
 #[test]
 fn sqlite_pattern_operators_follow_comparison_layers() {
     let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
-    let database = ParserDB::parse::<SQLiteDialect>(SCHEMA).unwrap();
+    let database = ParserDB::parse(&SQLiteDialect {}, SCHEMA).unwrap();
     for comparison in [
         "GLOB",
         "IS",
@@ -200,9 +201,11 @@ fn sqlite_pattern_operators_follow_comparison_layers() {
                 expected,
                 "{expression}"
             );
-            let view =
-                ParserDB::parse::<SQLiteDialect>(&format!("{SCHEMA} CREATE VIEW v AS {query}"))
-                    .unwrap();
+            let view = ParserDB::parse(
+                &SQLiteDialect {},
+                &format!("{SCHEMA} CREATE VIEW v AS {query}"),
+            )
+            .unwrap();
             assert_eq!(
                 constrainer.diagnostics(&view).len(),
                 expected,

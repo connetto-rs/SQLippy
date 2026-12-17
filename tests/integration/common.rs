@@ -1,10 +1,10 @@
 //! Schema and constrainer helpers shared by the deployment-aware test suites.
 
 use sqlippy::prelude::*;
-use sqlparser::dialect::{Dialect, PostgreSqlDialect};
+use sqlparser::dialect::PostgreSqlDialect;
 
 pub fn parse(sql: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses")
+    ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses")
 }
 
 pub fn supabase() -> Deployment {
@@ -44,13 +44,14 @@ pub fn finding(rule: &str, level: Level, object: &str) -> (String, Level, String
     (rule.to_owned(), level, object.to_owned())
 }
 
-/// Objects of every finding of `constrainer` over `sql` parsed in `D`,
+/// Objects of every finding of `constrainer` over `sql` parsed in `dialect`,
 /// sorted.
-pub fn raised<D: Dialect + Default + 'static>(
+pub fn raised(
+    dialect: &'static dyn ParserDialect<ParserDB>,
     constrainer: &GenericConstrainer<ParserDB>,
     sql: &str,
 ) -> Vec<String> {
-    let database = ParserDB::parse::<D>(sql).expect("schema parses");
+    let database = ParserDB::parse(dialect, sql).expect("schema parses");
     let mut objects: Vec<String> = constrainer
         .diagnostics(&database)
         .into_iter()

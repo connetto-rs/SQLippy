@@ -27,8 +27,8 @@ AS $$ SELECT EXISTS (SELECT 1 FROM admins) $$;
 ";
 
 fn messages(policy: &str) -> Vec<String> {
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA} {policy}")).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA} {policy}"))
+        .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = PolicyWithoutRowReference::default().into();
     constrainer
         .diagnostics(&database)

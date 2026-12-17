@@ -15,7 +15,7 @@ const BOOTSTRAP: &str = "
 fn parse(sql: &str) -> ParserDB {
     ParseOptions::default()
         .with_access_resolution(AccessResolution::OpenWorld)
-        .parse::<PostgreSqlDialect>(sql)
+        .parse(&PostgreSqlDialect {}, sql)
         .expect("schema parses")
 }
 

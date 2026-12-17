@@ -391,8 +391,8 @@ fn writable<DB: DatabaseLike>(
 /// CREATE POLICY share ON grants FOR INSERT TO authenticated WITH CHECK (doc_id IN (SELECT sharable_docs()));
 /// CREATE POLICY edit ON docs FOR UPDATE TO authenticated USING (id IN (SELECT docs_with('writer')));
 /// GRANT UPDATE ON docs TO authenticated;";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&schema.replace("USING (id IN (SELECT docs_with('writer')))", "USING (id IN (SELECT docs_with('admin')))")).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &schema.replace("USING (id IN (SELECT docs_with('writer')))", "USING (id IN (SELECT docs_with('admin')))")).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
 /// assert!(constrainer.validate_schema(&good).is_ok());
 /// ```

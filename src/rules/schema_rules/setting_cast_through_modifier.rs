@@ -40,14 +40,16 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = SettingCastThroughModifier::default().into();
-/// let truncated = ParserDB::parse::<PostgreSqlDialect>(
+/// let truncated = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE objects (installation_id TEXT);
 ///      CREATE POLICY local ON objects USING (installation_id =
 ///        NULLIF(current_setting('app.installation_id', true), '')::varchar(3));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&truncated).is_err());
-/// let whole = ParserDB::parse::<PostgreSqlDialect>(
+/// let whole = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE objects (installation_id TEXT);
 ///      CREATE POLICY local ON objects USING (installation_id =
 ///        NULLIF(current_setting('app.installation_id', true), '')::varchar);",

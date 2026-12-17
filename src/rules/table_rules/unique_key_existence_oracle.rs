@@ -103,14 +103,16 @@ rule_definition!(
     ///
     /// let mut constrainer: GenericConstrainer<ParserDB> = UniqueKeyExistenceOracle::default().into();
     /// constrainer.set_deployment(Deployment::default().with_app_role("app"));
-    /// let probing = ParserDB::parse::<PostgreSqlDialect>(
+    /// let probing = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE ROLE app;
     ///      CREATE TABLE events (id INT PRIMARY KEY, body TEXT);
     ///      GRANT INSERT ON events TO app;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&probing).is_err());
-    /// let generated = ParserDB::parse::<PostgreSqlDialect>(
+    /// let generated = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE ROLE app;
     ///      CREATE TABLE events (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body TEXT);
     ///      GRANT INSERT (body) ON events TO app;",

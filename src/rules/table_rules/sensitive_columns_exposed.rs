@@ -103,13 +103,15 @@ rule_definition!(
     /// let mut constrainer: GenericConstrainer<ParserDB> = SensitiveColumnsExposed::default().into();
     /// constrainer.set_deployment(Deployment::default().with_anonymous_role("anon"));
     ///
-    /// let open = ParserDB::parse::<PostgreSqlDialect>(
+    /// let open = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE ROLE anon; CREATE TABLE keys (id INT, api_key TEXT); GRANT SELECT ON keys TO anon;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
     ///
-    /// let protected = ParserDB::parse::<PostgreSqlDialect>(
+    /// let protected = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE ROLE anon; CREATE TABLE keys (id INT, api_key TEXT);
     ///      ALTER TABLE keys ENABLE ROW LEVEL SECURITY;
     ///      GRANT SELECT ON keys TO anon;",

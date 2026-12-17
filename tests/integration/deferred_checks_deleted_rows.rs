@@ -25,7 +25,7 @@ const TABLES: &str = "CREATE TABLE parents (id INT PRIMARY KEY, region INT NOT N
 /// The schema whose `check_parent()` runs `body` from a trigger on
 /// `parents` created with `trigger`.
 fn schema(body: &str, trigger: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "{TABLES}
          CREATE FUNCTION check_parent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$;
          {trigger}"
@@ -164,7 +164,7 @@ fn a_check_that_does_not_pin_the_triggering_row_is_no_guard() {
 #[test]
 fn a_check_reading_child_tables_is_no_guard_unless_it_reads_only_the_parent() {
     let schema = |body: &str| {
-        ParserDB::parse::<PostgreSqlDialect>(&format!(
+        ParserDB::parse(&PostgreSqlDialect {}, &format!(
             "{TABLES}
              CREATE TABLE archived_parents () INHERITS (parents);
              CREATE FUNCTION check_parent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$;
@@ -239,13 +239,16 @@ fn checks_that_reject_nothing_missing_are_not_reported() {
 
 #[test]
 fn a_trigger_function_in_another_language_is_not_read() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{TABLES}
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "{TABLES}
          CREATE FUNCTION check_parent() RETURNS trigger LANGUAGE plpython3u AS $$
            if not plpy.execute('SELECT FROM children'): raise Exception('parent requires a child')
          $$;
          {DEFERRED}"
-    ))
+        ),
+    )
     .expect("schema parses");
     let found = findings_in(&database);
     assert!(found.is_empty(), "{found:?}");
@@ -253,7 +256,7 @@ fn a_trigger_function_in_another_language_is_not_read() {
 
 #[test]
 fn a_table_without_a_key_is_told_to_gain_one() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "{TABLES}
          CREATE TABLE drafts (parent_id INT);
          CREATE FUNCTION check_draft() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN

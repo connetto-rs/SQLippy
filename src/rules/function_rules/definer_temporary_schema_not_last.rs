@@ -27,7 +27,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DefinerTemporarySchemaNotLast::default().into();
 ///
-/// let implicit = ParserDB::parse::<PostgreSqlDialect>(
+/// let implicit = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      CREATE FUNCTION doc_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
 ///        SET search_path = public AS 'SELECT count(*) FROM docs';",
@@ -35,7 +36,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&implicit).is_err());
 ///
-/// let last = ParserDB::parse::<PostgreSqlDialect>(
+/// let last = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT);
 ///      CREATE FUNCTION doc_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
 ///        SET search_path = public, pg_temp AS 'SELECT count(*) FROM docs';",

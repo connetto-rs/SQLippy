@@ -198,7 +198,7 @@ impl Sought for Credentials {
 /// constrainer.set_deployment(
 ///     Deployment::default().with_credential("current_setting('app.user_id', true)").unwrap(),
 /// );
-/// let database = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT);").unwrap();
+/// let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT);").unwrap();
 /// let check = |sql: &str| {
 ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
 ///     constrainer.validate_statement(&database, statement)

@@ -40,12 +40,14 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> =
 ///     OverlyComplexBooleanExpression::default().into();
-/// let invalid = ParserDB::parse::<PostgreSqlDialect>(
+/// let invalid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE orders (paid BOOLEAN, amount INT,
 ///          CHECK ((paid AND amount > 0) OR (paid AND amount <= 0)));"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&invalid).is_err());
-/// let valid = ParserDB::parse::<PostgreSqlDialect>(
+/// let valid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE orders (paid BOOLEAN, amount INT, CHECK (paid));"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&valid).is_ok());

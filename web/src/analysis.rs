@@ -6,7 +6,7 @@ use std::fmt;
 use sqlippy::prelude::*;
 use sqlparser::{
     ast::Statement,
-    dialect::{Dialect as Grammar, GenericDialect, PostgreSqlDialect, SQLiteDialect},
+    dialect::{GenericDialect, PostgreSqlDialect, SQLiteDialect},
     parser::{Parser, ParserError},
 };
 
@@ -37,17 +37,18 @@ impl Dialect {
     /// Parses `sql` as this dialect into its statements and the schema they build.
     fn read(self, sql: &str) -> Result<(Vec<Statement>, ParserDB), AnalysisError> {
         match self {
-            Self::PostgreSql => self.read_as::<PostgreSqlDialect>(sql),
-            Self::Sqlite => self.read_as::<SQLiteDialect>(sql),
-            Self::Generic => self.read_as::<GenericDialect>(sql),
+            Self::PostgreSql => self.read_as(&PostgreSqlDialect {}, sql),
+            Self::Sqlite => self.read_as(&SQLiteDialect {}, sql),
+            Self::Generic => self.read_as(&GenericDialect {}, sql),
         }
     }
 
-    fn read_as<G: Grammar + Default>(
+    fn read_as(
         self,
+        grammar: &'static dyn ParserDialect<ParserDB>,
         sql: &str,
     ) -> Result<(Vec<Statement>, ParserDB), AnalysisError> {
-        let database = ParserDB::parse::<G>(sql).map_err(|source| match source {
+        let database = ParserDB::parse(grammar, sql).map_err(|source| match source {
             sql_traits::errors::Error::SqlParserError { error, .. } => AnalysisError::Parse {
                 dialect: self,
                 source: error,
@@ -57,11 +58,10 @@ impl Dialect {
                 source,
             },
         })?;
-        let script =
-            Parser::parse_sql(&G::default(), sql).map_err(|source| AnalysisError::Parse {
-                dialect: self,
-                source,
-            })?;
+        let script = Parser::parse_sql(grammar, sql).map_err(|source| AnalysisError::Parse {
+            dialect: self,
+            source,
+        })?;
         Ok((script, database))
     }
 }

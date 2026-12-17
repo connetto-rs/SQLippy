@@ -28,22 +28,22 @@ use heck::ToSnakeCase;
 /// let constrainer: GenericConstrainer<ParserDB> = NonSnakeCaseColumnName::default().into();
 ///
 /// // Invalid: PascalCase
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (MyColumn INT);").unwrap();
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (MyColumn INT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Valid: proper snake_case
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (my_column INT);").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (my_column INT);").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 ///
 /// // Invalid: double underscore and camelCase
 /// for name in ["my__column", "myColumn"] {
-///     let schema = ParserDB::parse::<GenericDialect>(&format!("CREATE TABLE mytable ({name} INT);")).unwrap();
+///     let schema = ParserDB::parse(&GenericDialect {}, &format!("CREATE TABLE mytable ({name} INT);")).unwrap();
 ///     assert!(constrainer.validate_schema(&schema).is_err(), "{name}");
 /// }
 ///
 /// // Valid: single words and multi-word snake_case
 /// for name in ["id", "first_name"] {
-///     let schema = ParserDB::parse::<GenericDialect>(&format!("CREATE TABLE mytable ({name} INT);")).unwrap();
+///     let schema = ParserDB::parse(&GenericDialect {}, &format!("CREATE TABLE mytable ({name} INT);")).unwrap();
 ///     assert!(constrainer.validate_schema(&schema).is_ok(), "{name}");
 /// }
 /// ```

@@ -31,13 +31,15 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = NumberedColumns::default().into();
     ///
-    /// let numbered = ParserDB::parse::<PostgreSqlDialect>(
+    /// let numbered = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE contacts (id BIGINT PRIMARY KEY, phone1 TEXT, phone2 TEXT, phone3 TEXT);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&numbered).is_err());
     ///
-    /// let child = ParserDB::parse::<PostgreSqlDialect>(
+    /// let child = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE contacts (id BIGINT PRIMARY KEY);
     ///      CREATE TABLE contact_phones (
     ///          contact_id BIGINT NOT NULL REFERENCES contacts (id),

@@ -29,7 +29,7 @@ fn constrainer() -> GenericConstrainer<ParserDB> {
 
 /// Object and resolution of every finding of the rule on `sql`.
 fn reported(constrainer: &GenericConstrainer<ParserDB>, sql: &str) -> Vec<(String, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

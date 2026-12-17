@@ -45,12 +45,12 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = SetCallAsExists::default().into();
 /// let schema = "CREATE TABLE t (id INT);
 ///     CREATE FUNCTION ids() RETURNS SETOF INT LANGUAGE sql AS $$ SELECT 1 $$;";
-/// let exists = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let exists = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE EXISTS (SELECT 1 FROM ids() AS i WHERE i = t.id);"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&exists).is_err());
-/// let member = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let member = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT * FROM ids());"
 /// ))
 /// .unwrap();

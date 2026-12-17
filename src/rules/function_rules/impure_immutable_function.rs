@@ -29,13 +29,13 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ImpureImmutableFunction::default().into();
 /// let schema = "CREATE TABLE rates (rate NUMERIC);";
-/// let reading = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let reading = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION rate() RETURNS NUMERIC LANGUAGE sql IMMUTABLE
 ///        SET search_path = pg_catalog, pg_temp AS $$ SELECT max(rate) FROM public.rates $$;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&reading).is_err());
-/// let pure = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let pure = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION twice(x NUMERIC) RETURNS NUMERIC LANGUAGE sql IMMUTABLE
 ///        AS $$ SELECT x * 2 $$;"
 /// ))

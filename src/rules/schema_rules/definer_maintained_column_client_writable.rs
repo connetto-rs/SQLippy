@@ -200,8 +200,8 @@ impl<DB: DatabaseLike> Visitor for Maintained<'_, '_, DB> {
 /// let schema = "CREATE ROLE authenticated;
 /// CREATE TABLE folders (id INT PRIMARY KEY, depth INT, label TEXT);
 /// CREATE FUNCTION set_depth() RETURNS VOID LANGUAGE sql SECURITY DEFINER AS $$ UPDATE folders SET depth = 1 $$;";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} GRANT UPDATE ON folders TO authenticated;")).unwrap();
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} GRANT UPDATE (label) ON folders TO authenticated;")).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} GRANT UPDATE ON folders TO authenticated;")).unwrap();
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} GRANT UPDATE (label) ON folders TO authenticated;")).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
 /// assert!(constrainer.validate_schema(&good).is_ok());
 /// ```

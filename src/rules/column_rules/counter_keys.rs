@@ -74,9 +74,10 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = SerialColumn::default().into();
-    /// let serial = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id BIGSERIAL);").unwrap();
+    /// let serial = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id BIGSERIAL);").unwrap();
     /// assert!(constrainer.validate_schema(&serial).is_err());
-    /// let identity = ParserDB::parse::<PostgreSqlDialect>(
+    /// let identity = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY);",
     /// )
     /// .unwrap();
@@ -132,9 +133,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = NarrowIntegerKey::default().into();
-    /// let narrow = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY);").unwrap();
+    /// let narrow = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT PRIMARY KEY);").unwrap();
     /// assert!(constrainer.validate_schema(&narrow).is_err());
-    /// let wide = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id BIGINT PRIMARY KEY);").unwrap();
+    /// let wide = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id BIGINT PRIMARY KEY);").unwrap();
     /// assert!(constrainer.validate_schema(&wide).is_ok());
     /// ```
     NarrowIntegerKey,
@@ -195,9 +196,10 @@ rule_definition!(
     /// let mut constrainer: GenericConstrainer<ParserDB> = ClientWrittenCounterKey::default().into();
     /// constrainer.set_deployment(Deployment::default().with_client_written_table("public", "notes"));
     /// let counted =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE notes (id BIGSERIAL PRIMARY KEY);").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE notes (id BIGSERIAL PRIMARY KEY);").unwrap();
     /// assert!(constrainer.validate_schema(&counted).is_err());
-    /// let minted = ParserDB::parse::<PostgreSqlDialect>(
+    /// let minted = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id UUID PRIMARY KEY DEFAULT gen_random_uuid());",
     /// )
     /// .unwrap();

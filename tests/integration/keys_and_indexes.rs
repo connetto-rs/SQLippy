@@ -21,7 +21,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     constrainer: &C,
     sql: &str,
 ) -> Vec<(String, Level, String)> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -55,7 +55,7 @@ fn of(rule: &str, sql: &str) -> Vec<String> {
 
 /// The first quoted name of every `rule` message.
 fn named_by(rule: &str, sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     first_names(&every_rule(), &database, rule)
 }
 
@@ -173,7 +173,7 @@ fn keys_checked_at_different_times_are_not_duplicates() {
         named_by("duplicate_index", DEFERRED_KEYS),
         ["ledgers_identifier"]
     );
-    let database = ParserDB::parse::<PostgreSqlDialect>(DEFERRED_KEYS).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DEFERRED_KEYS).expect("schema parses");
     let unique = GenericConstrainer::from(DuplicateUniqueIndex::default());
     assert_eq!(
         first_names(&unique, &database, "duplicate_unique_index"),
@@ -248,7 +248,7 @@ fn duplicates_another_rule_reports_are_left_to_it() {
          CREATE INDEX t_b_again ON t (b);";
     assert_eq!(named_by("duplicate_index", sql), Vec::<String>::new());
     assert_eq!(redundant(sql), ["t_b_again"]);
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let unique = GenericConstrainer::from(DuplicateUniqueIndex::default());
     assert_eq!(
         first_names(&unique, &database, "duplicate_unique_index"),
@@ -556,7 +556,8 @@ fn an_index_another_serves_is_reported() {
 #[test]
 fn an_index_naming_a_column_twice_is_reported() {
     let constrainer = GenericConstrainer::from(RepeatedIndexColumn::default());
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT);
          CREATE INDEX t_a_a ON t (a, a);
          CREATE UNIQUE INDEX t_b_c_b ON t (b, c, b);
@@ -589,7 +590,8 @@ fn an_index_naming_a_column_twice_is_reported() {
 #[test]
 fn an_index_on_a_schema_qualified_table_naming_a_column_twice_is_reported() {
     let constrainer = GenericConstrainer::from(RepeatedIndexColumn::default());
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE SCHEMA app;
          CREATE TABLE app.t (id INT PRIMARY KEY, a INT);
          CREATE INDEX t_a_a ON app.t (a, a);",
@@ -610,7 +612,8 @@ fn an_index_on_a_schema_qualified_table_naming_a_column_twice_is_reported() {
 #[test]
 fn only_btree_indexes_are_judged_for_a_repeated_column() {
     let constrainer = GenericConstrainer::from(RepeatedIndexColumn::default());
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE d (id INT PRIMARY KEY, a INT, doc JSONB);
          CREATE INDEX d_doc_both ON d USING gin (doc jsonb_ops, doc jsonb_path_ops);
          CREATE INDEX d_a_a ON d USING btree (a, a);",

@@ -34,12 +34,12 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = QueryRewriteRule::default().into();
     /// let schema = "CREATE TABLE t (id INT); CREATE TABLE log (id INT);";
-    /// let rewritten = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let rewritten = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (NEW.id);"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&rewritten).is_err());
-    /// assert!(constrainer.validate_schema(&ParserDB::parse::<PostgreSqlDialect>(schema).unwrap()).is_ok());
+    /// assert!(constrainer.validate_schema(&ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap()).is_ok());
     /// ```
     QueryRewriteRule,
     register_schema_rule,
@@ -110,10 +110,10 @@ rule_definition!(
     /// let constrainer: GenericConstrainer<ParserDB> = TableInheritance::default().into();
     /// let schema = "CREATE TABLE parent (id INT PRIMARY KEY);";
     /// let child =
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE TABLE child () INHERITS (parent);"))
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE TABLE child () INHERITS (parent);"))
     ///         .unwrap();
     /// assert!(constrainer.validate_schema(&child).is_err());
-    /// assert!(constrainer.validate_schema(&ParserDB::parse::<PostgreSqlDialect>(schema).unwrap()).is_ok());
+    /// assert!(constrainer.validate_schema(&ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap()).is_ok());
     /// ```
     TableInheritance,
     register_schema_rule,
@@ -289,10 +289,10 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TruncatedIdentifier::default().into();
-    /// let long = ParserDB::parse::<PostgreSqlDialect>(&format!("CREATE TABLE {} (id INT);", "t".repeat(64)))
+    /// let long = ParserDB::parse(&PostgreSqlDialect {}, &format!("CREATE TABLE {} (id INT);", "t".repeat(64)))
     ///     .unwrap();
     /// assert!(constrainer.validate_schema(&long).is_err());
-    /// let short = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT);").unwrap();
+    /// let short = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT);").unwrap();
     /// assert!(constrainer.validate_schema(&short).is_ok());
     /// ```
     TruncatedIdentifier,
@@ -521,9 +521,9 @@ schema_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ReservedKeywordIdentifier::default().into();
-    /// let reserved = ParserDB::parse::<PostgreSqlDialect>(r#"CREATE TABLE "order" (id INT);"#).unwrap();
+    /// let reserved = ParserDB::parse(&PostgreSqlDialect {}, r#"CREATE TABLE "order" (id INT);"#).unwrap();
     /// assert!(constrainer.validate_schema(&reserved).is_err());
-    /// let plain = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE orders (id INT);").unwrap();
+    /// let plain = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE orders (id INT);").unwrap();
     /// assert!(constrainer.validate_schema(&plain).is_ok());
     /// ```
     ReservedKeywordIdentifier,
@@ -584,9 +584,9 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnvalidatedConstraint::default().into();
     /// let schema = "CREATE TABLE t (x INT); ALTER TABLE t ADD CONSTRAINT positive CHECK (x > 0) NOT VALID;";
-    /// let pending = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    /// let pending = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     /// assert!(constrainer.validate_schema(&pending).is_err());
-    /// let validated = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let validated = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} ALTER TABLE t VALIDATE CONSTRAINT positive;"
     /// ))
     /// .unwrap();
@@ -660,9 +660,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = PublicSchemaCreate::default().into();
-    /// let open = ParserDB::parse::<PostgreSqlDialect>("GRANT CREATE ON SCHEMA public TO PUBLIC;").unwrap();
+    /// let open = ParserDB::parse(&PostgreSqlDialect {}, "GRANT CREATE ON SCHEMA public TO PUBLIC;").unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
-    /// let usage = ParserDB::parse::<PostgreSqlDialect>("GRANT USAGE ON SCHEMA public TO PUBLIC;").unwrap();
+    /// let usage = ParserDB::parse(&PostgreSqlDialect {}, "GRANT USAGE ON SCHEMA public TO PUBLIC;").unwrap();
     /// assert!(constrainer.validate_schema(&usage).is_ok());
     /// ```
     PublicSchemaCreate,
@@ -724,9 +724,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnloggedTable::default().into();
-    /// let unlogged = ParserDB::parse::<PostgreSqlDialect>("CREATE UNLOGGED TABLE t (id INT);").unwrap();
+    /// let unlogged = ParserDB::parse(&PostgreSqlDialect {}, "CREATE UNLOGGED TABLE t (id INT);").unwrap();
     /// assert!(constrainer.validate_schema(&unlogged).is_err());
-    /// let logged = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT);").unwrap();
+    /// let logged = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT);").unwrap();
     /// assert!(constrainer.validate_schema(&logged).is_ok());
     /// ```
     UnloggedTable,
@@ -778,10 +778,10 @@ rule_definition!(
     /// let constrainer: GenericConstrainer<ParserDB> = WildcardView::default().into();
     /// let schema = "CREATE TABLE t (a INT, b INT);";
     /// let star =
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE VIEW v AS SELECT * FROM t;")).unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE VIEW v AS SELECT * FROM t;")).unwrap();
     /// assert!(constrainer.validate_schema(&star).is_err());
     /// let listed =
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE VIEW v AS SELECT a, b FROM t;")).unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE VIEW v AS SELECT a, b FROM t;")).unwrap();
     /// assert!(constrainer.validate_schema(&listed).is_ok());
     /// ```
     WildcardView,

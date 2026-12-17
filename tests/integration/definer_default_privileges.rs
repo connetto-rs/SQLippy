@@ -12,7 +12,7 @@ const DEFINER: &str =
 fn reported(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> =
         DefinerSchemaWithoutDefaultRevoke::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let mut functions: Vec<String> = constrainer
         .diagnostics(&database)
         .into_iter()

@@ -120,14 +120,14 @@ fn nested_policy<'db, DB: DatabaseLike>(
 ///     ALTER TABLE docs ENABLE ROW LEVEL SECURITY; ALTER TABLE members ENABLE ROW LEVEL SECURITY;
 ///     CREATE POLICY members_p ON members USING (member IN (SELECT member FROM admins));";
 ///
-/// let joined = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let joined = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY docs_p ON docs USING (
 ///        owner IN (SELECT member FROM members WHERE members.team = docs.team));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&joined).is_err());
 ///
-/// let set = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let set = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY docs_p ON docs USING (
 ///        team IN (SELECT team FROM members WHERE member = current_user));"
 /// ))

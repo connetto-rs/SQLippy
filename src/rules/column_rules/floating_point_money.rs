@@ -34,9 +34,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = FloatingPointMoney::default().into();
-    /// let float = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (total_price REAL);").unwrap();
+    /// let float = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (total_price REAL);").unwrap();
     /// assert!(constrainer.validate_schema(&float).is_err());
-    /// let exact = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (total_price NUMERIC);").unwrap();
+    /// let exact = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (total_price NUMERIC);").unwrap();
     /// assert!(constrainer.validate_schema(&exact).is_ok());
     /// ```
     FloatingPointMoney,

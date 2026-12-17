@@ -75,13 +75,13 @@ use crate::{
 /// let schema = "CREATE ROLE app;
 ///     CREATE TABLE accounts (id INT PRIMARY KEY);
 ///     GRANT DELETE ON accounts TO app;";
-/// let blocked = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let blocked = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE TABLE notes (account_id INT NOT NULL REFERENCES accounts (id));
 ///      REVOKE DELETE ON notes FROM app;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&blocked).is_err());
-/// let cascading = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let cascading = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE TABLE notes (account_id INT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE);
 ///      REVOKE DELETE ON notes FROM app;"
 /// ))

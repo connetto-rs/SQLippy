@@ -75,7 +75,8 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = NullableAttributeGroup::default().into();
-    /// let inline = ParserDB::parse::<PostgreSqlDialect>(
+    /// let inline = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE submissions (id INT PRIMARY KEY, state INT NOT NULL,
     ///        decision_code INT, decision_weight INT,
     ///        CHECK ((state = 0) = (decision_code IS NULL)),
@@ -83,7 +84,8 @@ rule_definition!(
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&inline).is_err());
-    /// let split = ParserDB::parse::<PostgreSqlDialect>(
+    /// let split = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE submissions (id INT PRIMARY KEY);
     ///      CREATE TABLE submission_decisions (
     ///        submission_id INT PRIMARY KEY REFERENCES submissions (id),

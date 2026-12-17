@@ -138,7 +138,7 @@ fn checks_admitting_no_row_report_nothing() {
 #[test]
 fn not_null_checks_are_already_tautological() {
     let sql = "CREATE TABLE payments (amount INT NOT NULL, CHECK (amount IS NOT NULL));";
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).unwrap();
     let table = database.tables().next().unwrap();
     let check = table.check_constraints(&database).unwrap().next().unwrap();
     assert!(check.is_tautology(&database).unwrap());

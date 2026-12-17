@@ -28,9 +28,9 @@ impl Engine {
     /// use sqlippy::prelude::*;
     /// use sqlparser::dialect::{GenericDialect, SQLiteDialect};
     ///
-    /// let sqlite = ParserDB::parse::<SQLiteDialect>("CREATE TABLE t (id INTEGER);").unwrap();
+    /// let sqlite = ParserDB::parse(&SQLiteDialect {}, "CREATE TABLE t (id INTEGER);").unwrap();
     /// assert_eq!(Engine::of(&sqlite), Engine::Sqlite);
-    /// let generic = ParserDB::parse::<GenericDialect>("CREATE TABLE t (id INT);").unwrap();
+    /// let generic = ParserDB::parse(&GenericDialect {}, "CREATE TABLE t (id INT);").unwrap();
     /// assert_eq!(Engine::of(&generic), Engine::PostgreSql);
     /// ```
     #[must_use]

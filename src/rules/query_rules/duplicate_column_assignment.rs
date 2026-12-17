@@ -152,7 +152,7 @@ query_rule!(
     /// let constrainer: GenericConstrainer<ParserDB> =
     ///     DuplicateColumnAssignment::default().into();
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (a INT, b INT);").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (a INT, b INT);").unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
     ///     constrainer.validate_statement(&database, statement)

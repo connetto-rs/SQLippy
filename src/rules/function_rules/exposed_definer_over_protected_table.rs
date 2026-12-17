@@ -426,7 +426,8 @@ use super::plpgsql_ambiguous_name::collision;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ExposedDefinerOverProtectedTable::default().into();
 ///
-/// let exposed = ParserDB::parse::<PostgreSqlDialect>(
+/// let exposed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT, owner TEXT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      CREATE FUNCTION doc_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
@@ -435,7 +436,8 @@ use super::plpgsql_ambiguous_name::collision;
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&exposed).is_err());
 ///
-/// let revoked = ParserDB::parse::<PostgreSqlDialect>(
+/// let revoked = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT, owner TEXT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      CREATE FUNCTION doc_count() RETURNS BIGINT LANGUAGE sql SECURITY DEFINER
@@ -9851,7 +9853,8 @@ mod tests {
     fn a_body_value_yields_alike_through_definers_and_builtins_reading_no_session_state() {
         use sql_traits::prelude::*;
 
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE SCHEMA authz;
              CREATE FUNCTION authz.flag() RETURNS BOOLEAN LANGUAGE sql STABLE AS 'SELECT true';
              CREATE FUNCTION authz.owned() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER

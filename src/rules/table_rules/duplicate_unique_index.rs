@@ -28,10 +28,10 @@ use sql_traits::traits::{DatabaseLike, IndexLike, TableIndexLike, TableLike};
 /// let constrainer: GenericConstrainer<ParserDB> = DuplicateUniqueIndex::default().into();
 ///
 /// let invalid_schema =
-///     ParserDB::parse::<GenericDialect>("CREATE TABLE MyTable (id INT, UNIQUE (id), UNIQUE (id));").unwrap();
+///     ParserDB::parse(&GenericDialect {}, "CREATE TABLE MyTable (id INT, UNIQUE (id), UNIQUE (id));").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (id INT, UNIQUE (id));").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (id INT, UNIQUE (id));").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 /// ```
 pub struct DuplicateUniqueIndex<DB>(std::marker::PhantomData<DB>);

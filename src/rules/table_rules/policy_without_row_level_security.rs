@@ -25,14 +25,14 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = PolicyWithoutRowLevelSecurity::default().into();
 ///
 /// // Invalid: Has policy but RLS not enabled
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "
 ///     CREATE TABLE my_table (id INT);
 ///     CREATE POLICY p ON my_table USING (true);
 /// ").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Valid: Has policy and RLS enabled
-/// let valid_schema = ParserDB::parse::<GenericDialect>("
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "
 ///     CREATE TABLE my_table (id INT);
 ///     ALTER TABLE my_table ENABLE ROW LEVEL SECURITY;
 ///     CREATE POLICY p ON my_table USING (true);

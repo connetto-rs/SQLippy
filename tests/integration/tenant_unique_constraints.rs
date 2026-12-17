@@ -29,7 +29,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
     sql: &str,
 ) -> Vec<(Level, String)> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{sql}")).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -391,7 +391,7 @@ fn invitation_findings(sql: &str) -> Vec<String> {
     let mut constrainer: GenericConstrainer<ParserDB> =
         UnscopedUniqueConstraintOnRowLevelSecurityTable::default().into();
     constrainer.set_deployment(deployment().with_app_role("app"));
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{INVITATIONS}{sql}"))
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{INVITATIONS}{sql}"))
         .expect("schema parses");
     constrainer
         .diagnostics(&database)

@@ -43,7 +43,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnfilteredChangeTrigger::default().into();
     /// let schema = |when: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
     ///          CREATE TABLE audit (note_id INT);
     ///          CREATE FUNCTION log_note() RETURNS trigger LANGUAGE plpgsql AS $$

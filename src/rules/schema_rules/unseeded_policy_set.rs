@@ -250,9 +250,9 @@ fn check_body<DB: DatabaseLike, V: Walk + ?Sized>(
 /// (SELECT id FROM memberships UNION SELECT memberships.id FROM memberships JOIN reachable ON memberships.parent_id = reachable.id)
 /// SELECT id FROM reachable $$;
 /// CREATE POLICY resources_read ON resources TO authenticated USING (id IN (SELECT visible_ids()));";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&schema.replace("SELECT id FROM memberships UNION", "SELECT id FROM memberships WHERE actor_id = current_setting('app.user_id', true) UNION")).unwrap();
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &schema.replace("SELECT id FROM memberships UNION", "SELECT id FROM memberships WHERE actor_id = current_setting('app.user_id', true) UNION")).unwrap();
 /// assert!(constrainer.validate_schema(&good).is_ok());
 /// ```
 pub struct UnseededPolicySet<DB>(std::marker::PhantomData<DB>);

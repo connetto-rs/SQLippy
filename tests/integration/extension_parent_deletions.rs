@@ -42,7 +42,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 $$;
 CREATE TRIGGER organizations_grantee_removed {trigger} EXECUTE FUNCTION delete_grantee();"
     );
-    let database = ParserDB::parse::<PostgreSqlDialect>(&sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> =
         ExtensionForeignKeyOnDeleteCascade::default().into();
     constrainer
@@ -126,7 +126,7 @@ ALTER TABLE organizations DISABLE TRIGGER organizations_grantee_removed;"
         ),
         "CREATE TRIGGER organizations_unchanged AFTER DELETE ON organizations FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger();".to_owned(),
     ] {
-        let database = ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{tail}"))
+        let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{tail}"))
             .expect("schema parses");
         let constrainer: GenericConstrainer<ParserDB> =
             ExtensionForeignKeyOnDeleteCascade::default().into();

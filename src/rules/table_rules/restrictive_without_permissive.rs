@@ -51,14 +51,16 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> =
 ///     RestrictiveWithoutPermissive::default().into();
 ///
-/// let alone = ParserDB::parse::<PostgreSqlDialect>(
+/// let alone = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (is_public BOOL);
 ///      CREATE POLICY pub ON docs AS RESTRICTIVE FOR SELECT USING (is_public);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&alone).is_err());
 ///
-/// let narrowed = ParserDB::parse::<PostgreSqlDialect>(
+/// let narrowed = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (is_public BOOL);
 ///      CREATE POLICY pub ON docs AS RESTRICTIVE FOR SELECT USING (is_public);
 ///      CREATE POLICY everyone ON docs FOR SELECT USING (true);",
@@ -66,7 +68,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&narrowed).is_ok());
 ///
-/// let ahead_of_grants = ParserDB::parse::<PostgreSqlDialect>(
+/// let ahead_of_grants = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE bot;
 ///      CREATE TABLE docs (is_public BOOL);
 ///      REVOKE ALL ON docs FROM bot;

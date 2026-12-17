@@ -34,7 +34,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = IncompatibleForeignKey::default().into();
 ///
-/// let invalid_data_type = ParserDB::parse::<GenericDialect>(
+/// let invalid_data_type = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE mytable (id INT PRIMARY KEY);
 /// CREATE TABLE othertable (id SMALLINT, CONSTRAINT fk FOREIGN KEY (id) REFERENCES mytable (id));
@@ -43,7 +44,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_data_type).is_err());
 ///
-/// let both_generated = ParserDB::parse::<GenericDialect>(
+/// let both_generated = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent (id SERIAL PRIMARY KEY);
 /// CREATE TABLE child (id SERIAL PRIMARY KEY, FOREIGN KEY (id) REFERENCES parent (id));
@@ -60,7 +62,8 @@ use crate::{
 /// ));
 ///
 /// // `d.x` must be an `a` and a `b`, which the unique `b.code` identifies
-/// let host_in_other_hierarchy = ParserDB::parse::<GenericDialect>(
+/// let host_in_other_hierarchy = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE a (id INT PRIMARY KEY);
 /// CREATE TABLE b (id INT PRIMARY KEY, code INT UNIQUE);
@@ -78,7 +81,8 @@ use crate::{
 /// ));
 ///
 /// // The unique `b.a_id` references `a`, so its values are rows of `a` and `b`
-/// let unique_key_in_hierarchy = ParserDB::parse::<GenericDialect>(
+/// let unique_key_in_hierarchy = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE a (id INT PRIMARY KEY);
 /// CREATE TABLE b (id INT PRIMARY KEY, a_id INT UNIQUE REFERENCES a (id));
@@ -89,7 +93,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&unique_key_in_hierarchy).is_ok());
 ///
 /// // `grants.organization_id` is the organization of the referenced resource
-/// let composite_key = ParserDB::parse::<GenericDialect>(
+/// let composite_key = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE organizations (id INT PRIMARY KEY);
 /// CREATE TABLE resources (
@@ -107,7 +112,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&composite_key).is_ok());
 ///
-/// let extension_dag = ParserDB::parse::<GenericDialect>(
+/// let extension_dag = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE root (id SERIAL PRIMARY KEY);
 /// CREATE TABLE left_root (id INT PRIMARY KEY REFERENCES root (id));
@@ -125,7 +131,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&extension_dag).is_ok());
 ///
-/// let valid_schema2 = ParserDB::parse::<GenericDialect>(
+/// let valid_schema2 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE root (id INT PRIMARY KEY);
 /// CREATE TABLE child (id INT PRIMARY KEY REFERENCES root (id));

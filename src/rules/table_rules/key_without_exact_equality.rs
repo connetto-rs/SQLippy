@@ -64,10 +64,11 @@ fn inexact_equality<T: DataTypeLike>(
 /// let constrainer: GenericConstrainer<ParserDB> = KeyWithoutExactEquality::default().into();
 ///
 /// let interval_key =
-///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE spans (span INTERVAL PRIMARY KEY);").unwrap();
+///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE spans (span INTERVAL PRIMARY KEY);").unwrap();
 /// assert!(constrainer.validate_schema(&interval_key).is_err());
 ///
-/// let integer_key = ParserDB::parse::<PostgreSqlDialect>(
+/// let integer_key = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE spans (id INT PRIMARY KEY, span INTERVAL);",
 /// )
 /// .unwrap();

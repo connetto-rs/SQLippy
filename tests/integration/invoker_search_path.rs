@@ -9,7 +9,7 @@ AS 'SELECT EXISTS (SELECT FROM allowed WHERE v = x)';";
 
 /// Functions reported through the public constrainer API.
 fn reported(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = InvokerWithoutSearchPath::default().into();
     let mut found: Vec<_> = constrainer
         .diagnostics(&database)
@@ -178,9 +178,10 @@ fn bound_wrappers_keep_the_function_they_called_at_creation() {
 
 #[test]
 fn default_registry_reports_the_function_at_correctness_level() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{FUNCTION} CREATE TABLE docs (v INT CHECK (ok(v)));"
-    ))
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{FUNCTION} CREATE TABLE docs (v INT CHECK (ok(v)));"),
+    )
     .unwrap();
     assert!(DefaultConstrainer::<ParserDB>::default().diagnostics(&database).iter().any(|error| {
         matches!(error, Error::Violation(violation)

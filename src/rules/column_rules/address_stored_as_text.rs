@@ -38,9 +38,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = AddressStoredAsText::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (client_ip TEXT);").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (client_ip TEXT);").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let inet = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (client_ip INET);").unwrap();
+    /// let inet = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (client_ip INET);").unwrap();
     /// assert!(constrainer.validate_schema(&inet).is_ok());
     /// ```
     AddressStoredAsText,

@@ -38,14 +38,16 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = EqualityIndexOnArray::default().into();
     ///
-    /// let btree = ParserDB::parse::<PostgreSqlDialect>(
+    /// let btree = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE posts (id BIGINT PRIMARY KEY, tags TEXT[] NOT NULL);
     ///      CREATE INDEX posts_tags ON posts (tags);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&btree).is_err());
     ///
-    /// let gin = ParserDB::parse::<PostgreSqlDialect>(
+    /// let gin = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE posts (id BIGINT PRIMARY KEY, tags TEXT[] NOT NULL);
     ///      CREATE INDEX posts_tags ON posts USING gin (tags);",
     /// )

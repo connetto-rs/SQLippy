@@ -134,12 +134,14 @@ impl<DB: DatabaseLike> Visitor for Changing<'_, '_, '_, '_, DB> {
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = TimeDependentCheck::default().into();
-/// let future = ParserDB::parse::<PostgreSqlDialect>(
+/// let future = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (expires TIMESTAMPTZ CHECK (expires > now()));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&future).is_err());
-/// let past = ParserDB::parse::<PostgreSqlDialect>(
+/// let past = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (created TIMESTAMPTZ CHECK (created <= now() + interval '5 minutes'));",
 /// )
 /// .unwrap();

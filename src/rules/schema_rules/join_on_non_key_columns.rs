@@ -642,12 +642,12 @@ impl ExpressionFinder for NonKeyJoins {
 /// let constrainer: GenericConstrainer<ParserDB> = JoinOnNonKeyColumns::default().into();
 /// let schema = "CREATE TABLE projects (id INT PRIMARY KEY, location INT);
 ///     CREATE TABLE employees (id INT PRIMARY KEY, location INT, project_id INT REFERENCES projects (id));";
-/// let by_location = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let by_location = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT e.id FROM employees e JOIN projects p ON e.location = p.location;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&by_location).is_err());
-/// let by_key = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let by_key = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT e.id FROM employees e JOIN projects p ON e.project_id = p.id;"
 /// ))
 /// .unwrap();

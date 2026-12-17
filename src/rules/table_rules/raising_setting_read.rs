@@ -124,7 +124,7 @@ impl Sought for RaisingReads {
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = RaisingSettingRead::default().into();
 /// let policy = |read: &str| {
-///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///         "CREATE TABLE docs (owner TEXT);
 ///          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///          CREATE POLICY own ON docs USING (owner = {read});"

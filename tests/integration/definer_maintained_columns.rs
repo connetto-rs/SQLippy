@@ -11,7 +11,7 @@ fn reported(body: &str, grants: &str, security: &str) -> bool {
     let mut constrainer: GenericConstrainer<ParserDB> =
         DefinerMaintainedColumnClientWritable::default().into();
     constrainer.set_deployment(Deployment::example());
-    let schema = ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLE} CREATE FUNCTION set_depth() RETURNS VOID LANGUAGE sql SECURITY {security} AS $$ {body} $$; {grants}")).unwrap();
+    let schema = ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLE} CREATE FUNCTION set_depth() RETURNS VOID LANGUAGE sql SECURITY {security} AS $$ {body} $$; {grants}")).unwrap();
     constrainer.validate_schema(&schema).is_err()
 }
 
@@ -121,7 +121,7 @@ fn definer_maintained_columns_allow_mixed_writers() {
         "definer_maintained_column_client_writable",
         TargetName::new("folders", false),
     );
-    let schema = ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLE} CREATE FUNCTION set_depth() RETURNS VOID LANGUAGE sql SECURITY DEFINER AS $$ UPDATE folders SET depth = 1 $$; GRANT UPDATE ON folders TO authenticated;")).unwrap();
+    let schema = ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLE} CREATE FUNCTION set_depth() RETURNS VOID LANGUAGE sql SECURITY DEFINER AS $$ UPDATE folders SET depth = 1 $$; GRANT UPDATE ON folders TO authenticated;")).unwrap();
     assert!(constrainer.validate_schema(&schema).is_ok());
 }
 
@@ -135,7 +135,7 @@ fn definer_maintained_columns_read_function_body_forms() {
         let mut constrainer: GenericConstrainer<ParserDB> =
             DefinerMaintainedColumnClientWritable::default().into();
         constrainer.set_deployment(Deployment::example());
-        let schema = ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLE} CREATE FUNCTION set_depth() RETURNS VOID {definition}; GRANT UPDATE ON folders TO authenticated;")).unwrap();
+        let schema = ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLE} CREATE FUNCTION set_depth() RETURNS VOID {definition}; GRANT UPDATE ON folders TO authenticated;")).unwrap();
         assert!(
             constrainer.validate_schema(&schema).is_err(),
             "{definition}"

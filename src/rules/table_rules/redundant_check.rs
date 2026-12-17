@@ -28,11 +28,13 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = RedundantCheck::default().into();
-/// let invalid = ParserDB::parse::<PostgreSqlDialect>(
+/// let invalid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (amount INT, CHECK (amount > 0), CHECK (amount > -5));"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&invalid).is_err());
-/// let valid = ParserDB::parse::<PostgreSqlDialect>(
+/// let valid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (amount INT, CHECK (amount > 0));"
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&valid).is_ok());

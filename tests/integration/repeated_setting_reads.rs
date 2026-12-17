@@ -5,7 +5,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// The resolutions of the duplicate keys across function bodies.
 fn resolutions(schema: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = RepeatedSettingRead::default().into();
     constrainer.set_deployment(Deployment::example());
     constrainer.set_rule_level("repeated_setting_read", Level::Warn);

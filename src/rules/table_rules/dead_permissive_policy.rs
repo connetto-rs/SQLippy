@@ -29,7 +29,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DeadPermissivePolicy::default().into();
 ///
-/// let dead = ParserDB::parse::<PostgreSqlDialect>(
+/// let dead = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY everyone ON docs FOR SELECT USING (true);
 ///      CREATE POLICY own ON docs FOR SELECT USING (owner = current_user);",
@@ -38,7 +39,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&dead).is_err());
 ///
 /// // The owner policy still decides writes, so it is alive.
-/// let alive = ParserDB::parse::<PostgreSqlDialect>(
+/// let alive = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY everyone ON docs FOR SELECT USING (true);
 ///      CREATE POLICY own ON docs FOR ALL USING (owner = current_user);",

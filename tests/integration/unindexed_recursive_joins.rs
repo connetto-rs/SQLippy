@@ -57,7 +57,7 @@ const SCHEMA: &str = "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
 
 fn unindexed(sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).expect("schema parses");
     statement_findings(&constrainer, &database, sql)
         .into_iter()
         .map(|(rule, level, object)| {
@@ -225,7 +225,8 @@ fn a_finding_through_a_relation_names_it_and_what_keeps_each_step_from_an_index(
 
 #[test]
 fn an_unindexed_foreign_key_read_through_a_view_is_reported_once_by_its_own_rule() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT REFERENCES groups (id));
          CREATE VIEW group_view AS SELECT id, parent_id FROM groups;
          CREATE VIEW below_one AS WITH RECURSIVE r(id) AS (SELECT 1
@@ -269,7 +270,8 @@ fn a_function_body_resolves_a_walked_view_on_its_own_search_path() {
 
 #[test]
 fn an_unindexed_foreign_key_is_reported_once_by_its_own_rule() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT REFERENCES groups (id));
          CREATE VIEW below_one AS WITH RECURSIVE r(id) AS (SELECT 1
            UNION SELECT g.id FROM groups AS g JOIN r ON g.parent_id = r.id) SELECT id FROM r;",

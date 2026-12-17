@@ -67,7 +67,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DeferredCheckDeletedRow::default().into();
     /// let schema = |guard: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE parents (id INT PRIMARY KEY);
     ///          CREATE TABLE children (parent_id INT PRIMARY KEY REFERENCES parents (id));
     ///          CREATE FUNCTION require_child() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {guard}

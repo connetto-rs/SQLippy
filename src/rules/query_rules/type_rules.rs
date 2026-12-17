@@ -75,7 +75,7 @@ query_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TimestampBetween::default().into();
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (at TIMESTAMPTZ, day DATE);").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (at TIMESTAMPTZ, day DATE);").unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
     ///     constrainer.validate_statement(&database, statement)
@@ -150,7 +150,7 @@ query_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TruncatingIntegerDivision::default().into();
     /// let database =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (score INT, total INT);").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (score INT, total INT);").unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
     ///     constrainer.validate_statement(&database, statement)

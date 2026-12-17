@@ -113,14 +113,14 @@ impl Visitor for BodyReads<'_> {
 ///     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///     CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));";
 ///
-/// let acting = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let acting = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION user_docs(who TEXT) RETURNS SETOF TEXT LANGUAGE sql SECURITY DEFINER
 ///        SET search_path = pg_catalog, pg_temp AS $$ SELECT body FROM public.docs WHERE owner = who $$;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&acting).is_err());
 ///
-/// let own = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let own = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION my_docs() RETURNS SETOF TEXT LANGUAGE sql SECURITY DEFINER
 ///        SET search_path = pg_catalog, pg_temp AS $$ SELECT body FROM public.docs
 ///        WHERE owner = current_setting('app.user_id', true) $$;"

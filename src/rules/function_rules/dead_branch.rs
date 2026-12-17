@@ -34,7 +34,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DeadBranch::default().into();
     /// let schema = |second: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE FUNCTION grade(score INT) RETURNS TEXT LANGUAGE plpgsql AS $$
     ///          BEGIN
     ///              IF score >= 50 THEN RETURN 'pass';

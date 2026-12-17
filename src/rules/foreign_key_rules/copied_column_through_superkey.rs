@@ -50,13 +50,13 @@ rule_definition!(
     /// let constrainer: GenericConstrainer<ParserDB> =
     ///     CopiedColumnThroughSuperkey::default().into();
     /// let parent = "CREATE TABLE accounts (id INT PRIMARY KEY, label TEXT NOT NULL, UNIQUE (id, label));";
-    /// let copied = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let copied = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{parent} CREATE TABLE notes (account_id INT, label TEXT,
     ///        FOREIGN KEY (account_id, label) REFERENCES accounts (id, label) ON UPDATE CASCADE);"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&copied).is_err());
-    /// let joined = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let joined = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{parent} CREATE TABLE notes (account_id INT REFERENCES accounts (id));"
     /// ))
     /// .unwrap();

@@ -23,8 +23,8 @@ const SCHEMA: &str = "
 
 /// The messages of the rule on the schema followed by `helpers`.
 fn messages(helpers: &str) -> Vec<String> {
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{helpers}")).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{helpers}"))
+        .expect("schema parses");
     let mut messages: Vec<String> = GenericConstrainer::from(UncachedHelperQuery::default())
         .diagnostics(&database)
         .into_iter()

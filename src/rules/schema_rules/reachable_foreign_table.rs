@@ -32,11 +32,11 @@ use crate::{
 /// let schema = "CREATE ROLE app; CREATE FOREIGN TABLE sales (id INT) SERVER warehouse;";
 ///
 /// let granted =
-///     ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} GRANT SELECT ON sales TO app;"))
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} GRANT SELECT ON sales TO app;"))
 ///         .unwrap();
 /// assert!(constrainer.validate_schema(&granted).is_err());
 ///
-/// let kept = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let kept = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&kept).is_ok());
 /// ```
 pub struct ReachableForeignTable<DB>(std::marker::PhantomData<DB>);

@@ -24,7 +24,7 @@ fn reported(sql: &str) -> Vec<String> {
 /// `sql` over the schema `schema`.
 fn reported_in_statement(schema: &str, sql: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = RedundantTerm::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     statement_findings(&constrainer, &database, sql)
         .into_iter()
         .map(|(_, _, object)| object)

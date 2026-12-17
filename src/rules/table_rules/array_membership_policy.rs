@@ -114,13 +114,13 @@ impl<DB: DatabaseLike> Visitor for Memberships<'_, '_, DB> {
 /// let schema = "CREATE TABLE docs (owner TEXT, editors TEXT[]);
 ///     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
 ///
-/// let array = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let array = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY edit ON docs USING (current_setting('app.user_id', true) = ANY (editors));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&array).is_err());
 ///
-/// let owner = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let owner = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY edit ON docs USING (owner = current_setting('app.user_id', true));"
 /// ))
 /// .unwrap();

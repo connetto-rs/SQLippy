@@ -25,7 +25,8 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = TautologicalCheck::default().into();
 ///
 /// // Invalid: has tautological check constraint CHECK (true)
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE my_table (
 ///         id INT PRIMARY KEY,
 ///         age INT CHECK (true)
@@ -35,7 +36,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Invalid: has tautological check constraint CHECK (1 = 1)
-/// let invalid_schema2 = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema2 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE my_table (
 ///         id INT PRIMARY KEY,
 ///         age INT CHECK (1 = 1)
@@ -45,7 +47,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&invalid_schema2).is_err());
 ///
 /// // Valid: has meaningful check constraint
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE my_table (
 ///         id INT PRIMARY KEY,
 ///         age INT CHECK (age > 0)

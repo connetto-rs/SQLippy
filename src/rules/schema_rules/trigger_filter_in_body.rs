@@ -57,7 +57,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = TriggerFilterInBody::default().into();
     /// let schema = |filter: &str, when: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
     ///          CREATE TABLE audit (note_id INT);
     ///          CREATE FUNCTION log_note() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -72,7 +72,7 @@ rule_definition!(
     /// assert!(constrainer.validate_schema(&in_when).is_ok());
     ///
     /// let sqlite = |when: &str, guard: &str| {
-    ///     ParserDB::parse::<SQLiteDialect>(&format!(
+    ///     ParserDB::parse(&SQLiteDialect {}, &format!(
     ///         "CREATE TABLE frames (id INTEGER PRIMARY KEY, owner TEXT);
     ///          CREATE TABLE child (id INTEGER PRIMARY KEY, parent INTEGER);
     ///          CREATE TABLE records (frame INTEGER, key INTEGER);

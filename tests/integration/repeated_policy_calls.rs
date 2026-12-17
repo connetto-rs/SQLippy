@@ -7,7 +7,7 @@ fn findings(clause: &str, behavior: &str) -> usize {
     let schema = format!(
         "CREATE ROLE authenticated; CREATE SCHEMA app; CREATE FUNCTION app.toss(a INT, b INT) RETURNS INT LANGUAGE sql VOLATILE AS 'SELECT a + b'; CREATE OPERATOR app.<?> (LEFTARG = INT, RIGHTARG = INT, FUNCTION = app.toss); CREATE TABLE docs(owner_id INT); ALTER TABLE docs ENABLE ROW LEVEL SECURITY; CREATE FUNCTION can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql {behavior} AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE FUNCTION changing() RETURNS INT LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN 1; END $$; CREATE POLICY own ON docs TO authenticated {clause};"
     );
-    let database = ParserDB::parse::<PostgreSqlDialect>(&schema).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &schema).unwrap();
     let mut constrainer: GenericConstrainer<ParserDB> = RepeatedPolicyCall::default().into();
     constrainer.set_deployment(Deployment::example());
     constrainer
@@ -104,14 +104,15 @@ fn separate_clauses_do_not_share_counts() {
 
 #[test]
 fn qualified_stable_helper_ignores_unrelated_volatile_overload() {
-    let database = ParserDB::parse::<PostgreSqlDialect>("CREATE SCHEMA auth; CREATE FUNCTION auth.can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE FUNCTION can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE TABLE docs(owner_id INT); CREATE POLICY own ON docs USING(auth.can_read(owner_id) AND auth.can_read(owner_id));").unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE SCHEMA auth; CREATE FUNCTION auth.can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE FUNCTION can_read(owner_id INT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN owner_id > 0; END $$; CREATE TABLE docs(owner_id INT); CREATE POLICY own ON docs USING(auth.can_read(owner_id) AND auth.can_read(owner_id));").unwrap();
     let constrainer: GenericConstrainer<ParserDB> = RepeatedPolicyCall::default().into();
     assert_eq!(constrainer.diagnostics(&database).len(), 1);
 }
 
 #[test]
 fn nested_repetition_is_reported_once() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE docs(owner_id INT);
          CREATE FUNCTION norm(value INT) RETURNS INT LANGUAGE sql STABLE AS $$ SELECT value $$;
          CREATE FUNCTION can_read(value INT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT value > 0 $$;

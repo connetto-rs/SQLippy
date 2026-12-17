@@ -883,12 +883,12 @@ fn policy_findings<DB: DatabaseLike>(
 /// let constrainer: GenericConstrainer<ParserDB> = LinearArrayMembership::default().into();
 /// let schema = "CREATE TABLE t (id INT PRIMARY KEY, tag TEXT);
 ///     CREATE FUNCTION tags() RETURNS SETOF TEXT LANGUAGE sql STABLE AS $$ SELECT 'a' $$;";
-/// let array = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let array = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE tag = ANY (ARRAY(SELECT tags()));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&array).is_err());
-/// let hashed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let hashed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE tag IN (SELECT * FROM tags());"
 /// ))
 /// .unwrap();

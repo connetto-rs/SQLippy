@@ -25,7 +25,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ForbiddenColumnInExtension::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE child_table (
@@ -38,7 +39,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE child_table (
@@ -53,14 +55,15 @@ use crate::{
 ///
 /// // Tables that don't extend other tables can have columns with the forbidden name
 /// let valid_non_extension_schema =
-///     ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (id INT PRIMARY KEY, extension TEXT);").unwrap();
+///     ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (id INT PRIMARY KEY, extension TEXT);").unwrap();
 /// assert!(constrainer.validate_schema(&valid_non_extension_schema).is_ok());
 ///
 /// // Custom forbidden name
 /// let custom_constrainer: GenericConstrainer<ParserDB> =
 ///     ForbiddenColumnInExtension::new("custom_forbidden").into();
 ///
-/// let invalid_custom_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_custom_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent_table (id INT PRIMARY KEY, name TEXT);
 /// CREATE TABLE child_table (

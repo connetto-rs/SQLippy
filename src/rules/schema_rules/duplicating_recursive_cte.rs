@@ -235,14 +235,16 @@ impl ExpressionFinder for DuplicatingItems {
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DuplicatingRecursiveCte::default().into();
-/// let edges = ParserDB::parse::<PostgreSqlDialect>(
+/// let edges = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE edges (child INT, parent INT, PRIMARY KEY (child, parent));
 ///      CREATE VIEW below AS WITH RECURSIVE r(id) AS (SELECT 0
 ///        UNION ALL SELECT e.child FROM edges AS e JOIN r ON e.parent = r.id) SELECT id FROM r;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&edges).is_err());
-/// let tree = ParserDB::parse::<PostgreSqlDialect>(
+/// let tree = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
 ///      CREATE VIEW below AS WITH RECURSIVE r(id) AS (SELECT 1
 ///        UNION ALL SELECT g.id FROM groups AS g JOIN r ON g.parent_id = r.id) SELECT id FROM r;",

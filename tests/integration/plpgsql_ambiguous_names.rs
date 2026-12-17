@@ -5,12 +5,15 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// Messages of every finding for `sql` after a table of notes.
 fn findings(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE TABLE notes (id INT PRIMARY KEY, new TEXT, label TEXT);
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "CREATE TABLE notes (id INT PRIMARY KEY, new TEXT, label TEXT);
          CREATE TABLE audit (v TEXT);
          CREATE TABLE errors (sqlstate TEXT);
          {sql}"
-    ))
+        ),
+    )
     .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = PlpgsqlAmbiguousName::default().into();
     constrainer

@@ -31,7 +31,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ReachableMaterializedView::default().into();
 ///
-/// let published = ParserDB::parse::<PostgreSqlDialect>(
+/// let published = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT, owner TEXT);
 ///      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///      CREATE MATERIALIZED VIEW doc_owners AS SELECT owner FROM docs;

@@ -24,7 +24,7 @@ fn located(sql: &str) -> Vec<(String, String)> {
 fn resolutions(sql: &str) -> Vec<(String, String)> {
     let constrainer: GenericConstrainer<ParserDB> = SuperkeyPrimaryKey::default().into();
     let database =
-        ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(sql).expect("schema parses");
+        ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -180,7 +180,7 @@ fn a_foreign_key_matching_under_a_looser_collation_fixes_nothing() {
     // 'A' and 'a' both reference the resource the binary primary key keeps apart.
     let constrainer: GenericConstrainer<ParserDB> = SuperkeyPrimaryKey::default().into();
     let schema = |collation: &str| {
-        ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(&format!(
+        ParserDB::parse(&sqlparser::dialect::SQLiteDialect {}, &format!(
             "CREATE TABLE resources (namespace_id INTEGER NOT NULL, id INTEGER NOT NULL,
                  kind TEXT {collation} NOT NULL, PRIMARY KEY (namespace_id, id),
                  UNIQUE (namespace_id, id, kind));

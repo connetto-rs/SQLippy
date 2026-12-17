@@ -20,14 +20,16 @@ schema_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MissingViewDoc::default().into();
     ///
-    /// let undocumented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let undocumented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
     ///      CREATE VIEW drafts AS SELECT id FROM notes WHERE body IS NULL;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
     ///      -- Notes nobody has written yet.
     ///      CREATE VIEW drafts AS SELECT id FROM notes WHERE body IS NULL;",

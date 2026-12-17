@@ -35,14 +35,16 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = TautologicalPolicy::default().into();
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(
+/// let open = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR SELECT USING (owner = current_user OR true);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let own = ParserDB::parse::<PostgreSqlDialect>(
+/// let own = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner TEXT);
 ///      CREATE POLICY own ON docs FOR SELECT USING (owner = current_user);",
 /// )

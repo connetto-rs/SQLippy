@@ -116,9 +116,10 @@ schema_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = NullableUniqueColumn::default().into();
-    /// let distinct = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (email TEXT UNIQUE);").unwrap();
+    /// let distinct = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (email TEXT UNIQUE);").unwrap();
     /// assert!(constrainer.validate_schema(&distinct).is_err());
-    /// let not_distinct = ParserDB::parse::<PostgreSqlDialect>(
+    /// let not_distinct = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE t (email TEXT UNIQUE NULLS NOT DISTINCT);",
     /// )
     /// .unwrap();

@@ -20,7 +20,7 @@ fn findings(timing: &str, events: &str, body: &str) -> Vec<String> {
 
 /// Messages of every finding for the schema `sql`.
 fn diagnostics(sql: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = BeforeTriggerWritesOtherTable::default().into();
     constrainer
         .diagnostics(&database)

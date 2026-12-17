@@ -63,11 +63,12 @@ fn is_bounded<DB: DatabaseLike>(
 /// let constrainer: GenericConstrainer<ParserDB> = UnboundedTextColumn::default().into();
 ///
 /// // Invalid: textual column without any upper bound
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE users (name TEXT);").unwrap();
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE users (name TEXT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
 /// // Valid: an indexed column passes with any bound
-/// let indexed_bounded = ParserDB::parse::<GenericDialect>(
+/// let indexed_bounded = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE users (id INT PRIMARY KEY, name TEXT CHECK (LENGTH(name) <= 100000));
 ///      CREATE INDEX users_name ON users (name);",
 /// )
@@ -75,15 +76,16 @@ fn is_bounded<DB: DatabaseLike>(
 /// assert!(constrainer.validate_schema(&indexed_bounded).is_ok());
 ///
 /// // Valid: a bound without a non-empty check
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE users (name TEXT CHECK (LENGTH(name) <= 255));").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE users (name TEXT CHECK (LENGTH(name) <= 255));").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 ///
 /// // Valid: a declared length the engine enforces
-/// let declared = ParserDB::parse::<GenericDialect>("CREATE TABLE users (name VARCHAR(100));").unwrap();
+/// let declared = ParserDB::parse(&GenericDialect {}, "CREATE TABLE users (name VARCHAR(100));").unwrap();
 /// assert!(constrainer.validate_schema(&declared).is_ok());
 ///
 /// // Valid: a reference to a bounded key
-/// let referencing = ParserDB::parse::<GenericDialect>(
+/// let referencing = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE statuses (id TEXT PRIMARY KEY CHECK (LENGTH(id) <= 63));
 ///      CREATE TABLE runs (id INT PRIMARY KEY, status_id TEXT NOT NULL REFERENCES statuses (id));",
 /// )
@@ -91,11 +93,11 @@ fn is_bounded<DB: DatabaseLike>(
 /// assert!(constrainer.validate_schema(&referencing).is_ok());
 ///
 /// // Valid: a JSON document, as SQLite stores one
-/// let document = ParserDB::parse::<GenericDialect>("CREATE TABLE events (payload TEXT CHECK (json_valid(payload)));").unwrap();
+/// let document = ParserDB::parse(&GenericDialect {}, "CREATE TABLE events (payload TEXT CHECK (json_valid(payload)));").unwrap();
 /// assert!(constrainer.validate_schema(&document).is_ok());
 ///
 /// // Valid: a regular expression whose every match spans the value
-/// let pattern = ParserDB::parse::<GenericDialect>("CREATE TABLE logins (provider TEXT CHECK (provider ~ '^[a-z][a-z0-9_]{0,62}$'));").unwrap();
+/// let pattern = ParserDB::parse(&GenericDialect {}, "CREATE TABLE logins (provider TEXT CHECK (provider ~ '^[a-z][a-z0-9_]{0,62}$'));").unwrap();
 /// assert!(constrainer.validate_schema(&pattern).is_ok());
 /// ```
 pub struct UnboundedTextColumn<DB>(std::marker::PhantomData<DB>);

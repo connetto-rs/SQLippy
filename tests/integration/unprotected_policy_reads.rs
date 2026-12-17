@@ -16,7 +16,7 @@ const SCHEMA: &str = "
 fn reported(sql: &str) -> Vec<(String, String)> {
     let constrainer: GenericConstrainer<ParserDB> = PolicyReadsUnprotectedTable::default().into();
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{sql}")).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -206,7 +206,7 @@ fn an_owner_writes_its_own_table_past_its_row_security() {
 #[test]
 fn a_read_table_policy_naming_an_invalid_relation_fails_the_lookup() {
     let constrainer: GenericConstrainer<ParserDB> = PolicyReadsUnprotectedTable::default().into();
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "{SCHEMA}{MEMBERSHIP} ALTER TABLE members ENABLE ROW LEVEL SECURITY;
          CREATE POLICY ins ON members FOR INSERT TO app WITH CHECK (team IN (SELECT team FROM x.y.z));"
     ))

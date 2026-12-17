@@ -23,7 +23,7 @@ fn deployment() -> Deployment {
 /// rendered failure.
 fn outcomes<C: Constrainer<Database = ParserDB>>(constrainer: &C, sql: &str) -> Vec<String> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{sql}")).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()
@@ -176,7 +176,7 @@ fn an_ambiguous_reference_fails_the_lookup() {
 fn the_rule_waits_for_a_declared_source_and_denies_by_default() {
     let sql = "CREATE POLICY p ON docs USING (team = auth.jwt() -> 'user_metadata' ->> 'team');";
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{sql}")).expect("schema parses");
     let inactive = DefaultConstrainer::<ParserDB>::default()
         .diagnostics(&database)
         .into_iter()

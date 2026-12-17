@@ -46,12 +46,12 @@ const CHECK: NotInCheck = NotInCheck {
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NotInNullableSubquery::default().into();
 /// let schema = "CREATE TABLE a (id INT); CREATE TABLE b (a_id INT);";
-/// let nullable = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let nullable = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b);"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&nullable).is_err());
-/// let exists = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let exists = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id);"
 /// ))
 /// .unwrap();

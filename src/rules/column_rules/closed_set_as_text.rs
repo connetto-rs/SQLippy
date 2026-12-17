@@ -30,12 +30,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ClosedSetAsText::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>(
+    /// let text = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE jobs (id INT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued', 'ready')));",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let enumeration = ParserDB::parse::<PostgreSqlDialect>(
+    /// let enumeration = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TYPE job_state AS ENUM ('queued', 'ready');
     ///      CREATE TABLE jobs (id INT PRIMARY KEY, state job_state NOT NULL);",
     /// )

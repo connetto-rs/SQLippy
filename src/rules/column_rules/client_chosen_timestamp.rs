@@ -87,10 +87,10 @@ use crate::{
 ///     CREATE TABLE resources (id INT PRIMARY KEY, archived_at TIMESTAMPTZ);
 ///     GRANT UPDATE (archived_at) ON resources TO app;";
 ///
-/// let chosen = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let chosen = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&chosen).is_err());
 ///
-/// let stamped = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let stamped = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema}
 ///      CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
 ///      BEGIN NEW.archived_at := now(); RETURN NEW; END $$;
@@ -100,7 +100,7 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&stamped).is_ok());
 ///
-/// let bounded = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let bounded = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema}
 ///      ALTER TABLE resources ADD CHECK (archived_at <= now() + interval '5 minutes');"
 /// ))

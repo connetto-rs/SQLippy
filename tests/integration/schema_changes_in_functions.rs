@@ -8,7 +8,7 @@ const TABLE: &str = "CREATE TABLE public.documents (id BIGINT PRIMARY KEY, name 
 /// The messages the rule reports for `sql` under [`TABLE`].
 fn reported(sql: &str) -> Vec<String> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLE} {sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLE} {sql}")).expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = SchemaChangeInFunction::default().into();
     constrainer
         .diagnostics(&database)

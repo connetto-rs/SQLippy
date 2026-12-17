@@ -61,7 +61,8 @@ schema_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = OrderedSetAsDisjunction::default().into();
-    /// let enumerated = ParserDB::parse::<PostgreSqlDialect>(
+    /// let enumerated = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TYPE access_level AS ENUM ('read', 'write', 'admin');
     ///      CREATE FUNCTION sufficient(actual access_level, required access_level) RETURNS boolean
     ///          LANGUAGE sql IMMUTABLE STRICT
@@ -70,7 +71,8 @@ schema_rule!(
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&enumerated).is_err());
-    /// let compared = ParserDB::parse::<PostgreSqlDialect>(
+    /// let compared = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TYPE access_level AS ENUM ('read', 'write', 'admin');
     ///      CREATE FUNCTION sufficient(actual access_level, required access_level) RETURNS boolean
     ///          LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT actual >= required $$;",

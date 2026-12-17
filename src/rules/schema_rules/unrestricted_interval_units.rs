@@ -52,12 +52,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnrestrictedIntervalUnits::default().into();
-    /// let open = ParserDB::parse::<PostgreSqlDialect>(
+    /// let open = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE plans (id INT PRIMARY KEY, period INTERVAL NOT NULL);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&open).is_err());
-    /// let months = ParserDB::parse::<PostgreSqlDialect>(
+    /// let months = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE plans (id INT PRIMARY KEY, period INTERVAL YEAR TO MONTH NOT NULL);",
     /// )
     /// .unwrap();

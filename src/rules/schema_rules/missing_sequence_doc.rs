@@ -25,10 +25,11 @@ rule_definition!(
     /// let constrainer: GenericConstrainer<ParserDB> = MissingSequenceDoc::default().into();
     ///
     /// let undocumented =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE SEQUENCE invoice_number;").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE SEQUENCE invoice_number;").unwrap();
     /// assert!(constrainer.validate_schema(&undocumented).is_err());
     ///
-    /// let documented = ParserDB::parse::<PostgreSqlDialect>(
+    /// let documented = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "-- Numbers invoices without gaps between years.
     ///      CREATE SEQUENCE invoice_number;",
     /// )

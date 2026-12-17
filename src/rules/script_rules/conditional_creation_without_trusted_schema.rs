@@ -37,7 +37,7 @@ rule_definition!(
     ///     (format!("CREATE SCHEMA IF NOT EXISTS app; {table}"), 2),
     ///     (format!("CREATE SCHEMA app; {table}"), 0),
     /// ] {
-    ///     let database = ParserDB::parse::<PostgreSqlDialect>(&sql).unwrap();
+    ///     let database = ParserDB::parse(&PostgreSqlDialect {}, &sql).unwrap();
     ///     let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap();
     ///     assert_eq!(constrainer.script_diagnostics(&database, &statements).len(), findings);
     /// }

@@ -4,26 +4,27 @@
 //! `empty_text_allowed`.
 
 use sqlippy::prelude::*;
-use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 
 use crate::common::raised;
 
 /// Asserts that `unbounded_text_column` and `empty_text_allowed` each raise
-/// exactly `expected` over `sql` parsed in `D`.
-fn assert_raised<D: Dialect + Default + 'static>(sql: &str, expected: &[&str]) {
+/// exactly `expected` over `sql` parsed in `dialect`.
+fn assert_raised(dialect: &'static dyn ParserDialect<ParserDB>, sql: &str, expected: &[&str]) {
     let unbounded: GenericConstrainer<ParserDB> = UnboundedTextColumn::default().into();
     let empty: GenericConstrainer<ParserDB> = EmptyTextAllowed::default().into();
     assert_eq!(
-        raised::<D>(&unbounded, sql),
+        raised(dialect, &unbounded, sql),
         expected,
         "unbounded_text_column"
     );
-    assert_eq!(raised::<D>(&empty, sql), expected, "empty_text_allowed");
+    assert_eq!(raised(dialect, &empty, sql), expected, "empty_text_allowed");
 }
 
 #[test]
 fn a_sqlite_text_column_held_to_json_valid_is_a_json_document() {
-    assert_raised::<SQLiteDialect>(
+    assert_raised(
+        &SQLiteDialect {},
         "CREATE TABLE events (
             id INTEGER PRIMARY KEY,
             payload TEXT NOT NULL CHECK (json_valid(payload)),
@@ -35,7 +36,8 @@ fn a_sqlite_text_column_held_to_json_valid_is_a_json_document() {
 
 #[test]
 fn json_valid_holds_the_column_through_and_and_a_null_arm_of_or() {
-    assert_raised::<SQLiteDialect>(
+    assert_raised(
+        &SQLiteDialect {},
         "CREATE TABLE events (
             id INTEGER PRIMARY KEY,
             payload TEXT CHECK (payload <> 'null' AND JSON_VALID(payload, 6)),
@@ -47,7 +49,8 @@ fn json_valid_holds_the_column_through_and_and_a_null_arm_of_or() {
 
 #[test]
 fn json_valid_under_or_with_an_arm_admitting_other_text_does_not_hold_the_column() {
-    assert_raised::<SQLiteDialect>(
+    assert_raised(
+        &SQLiteDialect {},
         "CREATE TABLE events (
             id INTEGER PRIMARY KEY,
             payload TEXT CHECK (json_valid(payload) OR payload LIKE 'raw:%'),
@@ -59,7 +62,8 @@ fn json_valid_under_or_with_an_arm_admitting_other_text_does_not_hold_the_column
 
 #[test]
 fn json_valid_of_another_column_leaves_the_column_unbounded() {
-    assert_raised::<SQLiteDialect>(
+    assert_raised(
+        &SQLiteDialect {},
         "CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT, note TEXT, CHECK (json_valid(payload) AND note IS NOT NULL));",
         &["events.note"],
     );
@@ -67,7 +71,8 @@ fn json_valid_of_another_column_leaves_the_column_unbounded() {
 
 #[test]
 fn a_reference_to_a_json_document_is_a_json_document() {
-    assert_raised::<SQLiteDialect>(
+    assert_raised(
+        &SQLiteDialect {},
         "CREATE TABLE documents (body TEXT PRIMARY KEY CHECK (json_valid(body))) STRICT;
          CREATE TABLE copies (id INTEGER PRIMARY KEY, body TEXT REFERENCES documents (body)) STRICT;",
         &[],
@@ -76,7 +81,8 @@ fn a_reference_to_a_json_document_is_a_json_document() {
 
 #[test]
 fn a_postgres_text_column_held_to_is_json_is_a_json_document() {
-    assert_raised::<PostgreSqlDialect>(
+    assert_raised(
+        &PostgreSqlDialect {},
         "CREATE TABLE events (
             id INT PRIMARY KEY,
             payload TEXT CHECK (payload IS JSON OBJECT),
@@ -84,7 +90,8 @@ fn a_postgres_text_column_held_to_is_json_is_a_json_document() {
         );",
         &["events.raw"],
     );
-    assert_raised::<PostgreSqlDialect>(
+    assert_raised(
+        &PostgreSqlDialect {},
         "CREATE TABLE events (
              id INT PRIMARY KEY,
              payload TEXT CHECK (payload IS JSON OBJECT) NOT ENFORCED,

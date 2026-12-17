@@ -5,11 +5,14 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// Messages of every finding for `function` over two tables.
 fn findings(function: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE TABLE slots (id INT PRIMARY KEY, taken BOOLEAN NOT NULL);
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!(
+            "CREATE TABLE slots (id INT PRIMARY KEY, taken BOOLEAN NOT NULL);
          CREATE TABLE quotas (id INT PRIMARY KEY, room INT NOT NULL);
          {function}"
-    ))
+        ),
+    )
     .expect("schema parses");
     let constrainer: GenericConstrainer<ParserDB> = SnapshotBeforeLock::default().into();
     constrainer

@@ -275,7 +275,7 @@ fn a_declared_external_key_groups_its_columns_into_one_participant() {
 fn a_declared_key_into_a_missing_table_groups_nothing() {
     let mut constrainer: GenericConstrainer<ParserDB> = MixedMultivaluedFacts::default().into();
     constrainer.set_deployment(installation_key_into("installs"));
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(INSTALLATIONS)
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, INSTALLATIONS)
         .expect("schema parses");
     let diagnostics = constrainer.diagnostics(&database);
     let [

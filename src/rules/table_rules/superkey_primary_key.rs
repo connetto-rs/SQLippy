@@ -41,12 +41,14 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = SuperkeyPrimaryKey::default().into();
-    /// let superkey = ParserDB::parse::<PostgreSqlDialect>(
+    /// let superkey = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE entries (id INT UNIQUE, kind TEXT, PRIMARY KEY (id, kind));",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&superkey).is_err());
-    /// let key = ParserDB::parse::<PostgreSqlDialect>(
+    /// let key = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE entries (id INT PRIMARY KEY, kind TEXT NOT NULL);",
     /// )
     /// .unwrap();

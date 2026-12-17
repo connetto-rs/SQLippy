@@ -71,7 +71,7 @@ fn reports(
             return 0;
         }
     };
-    let database = match ParserDB::parse::<PostgreSqlDialect>(sql) {
+    let database = match ParserDB::parse(&PostgreSqlDialect {}, sql) {
         Ok(database) => database,
         Err(error) => {
             failures.push(format!(

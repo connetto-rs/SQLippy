@@ -201,12 +201,12 @@ impl ExpressionFinder for UnindexedJoins {
 /// let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
 /// let walk = "CREATE VIEW below AS WITH RECURSIVE r(id) AS (SELECT 1
 ///     UNION SELECT g.id FROM groups AS g JOIN r ON g.parent_id = r.id) SELECT id FROM r;";
-/// let scanned = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let scanned = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT); {walk}"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&scanned).is_err());
-/// let indexed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let indexed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
 ///      CREATE INDEX groups_parent ON groups (parent_id); {walk}"
 /// ))

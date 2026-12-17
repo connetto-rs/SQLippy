@@ -35,9 +35,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = JsonStoredAsText::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (payload_json TEXT);").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (payload_json TEXT);").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let jsonb = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (payload_json JSONB);").unwrap();
+    /// let jsonb = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (payload_json JSONB);").unwrap();
     /// assert!(constrainer.validate_schema(&jsonb).is_ok());
     /// ```
     JsonStoredAsText,

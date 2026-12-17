@@ -34,9 +34,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UuidStoredAsText::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (owner_uuid TEXT);").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (owner_uuid TEXT);").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let uuid = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (owner_uuid UUID);").unwrap();
+    /// let uuid = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (owner_uuid UUID);").unwrap();
     /// assert!(constrainer.validate_schema(&uuid).is_ok());
     /// ```
     UuidStoredAsText,

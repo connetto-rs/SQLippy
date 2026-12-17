@@ -102,7 +102,7 @@ query_rule!(
     /// use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = UnfilteredWrite::default().into();
-    /// let database = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT);").unwrap();
+    /// let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (id INT);").unwrap();
     /// let check = |sql: &str| {
     ///     let statement = &Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()[0];
     ///     constrainer.validate_statement(&database, statement)

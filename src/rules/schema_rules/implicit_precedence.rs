@@ -41,11 +41,13 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
-/// let implicit = ParserDB::parse::<PostgreSqlDialect>(
+/// let implicit = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (a BOOL, b BOOL, c BOOL); CREATE VIEW v AS SELECT a AND b OR c FROM t;",
 /// ).unwrap();
 /// assert!(!constrainer.diagnostics(&implicit).is_empty());
-/// let explicit = ParserDB::parse::<PostgreSqlDialect>(
+/// let explicit = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (a BOOL, b BOOL, c BOOL); CREATE VIEW v AS SELECT (a AND b) OR c FROM t;",
 /// ).unwrap();
 /// assert!(constrainer.diagnostics(&explicit).is_empty());

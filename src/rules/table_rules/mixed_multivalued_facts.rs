@@ -51,14 +51,16 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MixedMultivaluedFacts::default().into();
-    /// let mixed = ParserDB::parse::<PostgreSqlDialect>(
+    /// let mixed = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE employees (id INT PRIMARY KEY);
     ///      CREATE TABLE employee_facts (employee_id INT REFERENCES employees (id),
     ///        project TEXT, dependent TEXT, PRIMARY KEY (employee_id, project, dependent));",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&mixed).is_err());
-    /// let split = ParserDB::parse::<PostgreSqlDialect>(
+    /// let split = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE employees (id INT PRIMARY KEY);
     ///      CREATE TABLE employee_projects (employee_id INT REFERENCES employees (id),
     ///        project TEXT, PRIMARY KEY (employee_id, project));

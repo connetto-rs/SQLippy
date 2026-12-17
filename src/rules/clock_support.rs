@@ -5,7 +5,7 @@ use sqlparser::{
     ast::{BinaryOperator, Expr},
     dialect::{PostgreSqlDialect, SQLiteDialect},
 };
-use sqlparser_expr_eval::{ClockReading, EvalDialect};
+use sqlparser_expr_eval::{ClockReading, ContextFreeDialect};
 
 /// Whether an expression directly calls the engine's clock.
 pub(crate) fn is_clock(expression: &Expr, engine: Engine) -> bool {

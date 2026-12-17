@@ -34,16 +34,16 @@ use sql_traits::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = PluralColumnName::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (users INT);").unwrap();
+/// let invalid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (users INT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (user INT);").unwrap();
+/// let valid_schema = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (user INT);").unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema).is_ok());
 ///
-/// let invalid_segment = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (user_accounts INT);").unwrap();
+/// let invalid_segment = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (user_accounts INT);").unwrap();
 /// assert!(constrainer.validate_schema(&invalid_segment).is_err());
 ///
-/// let valid_segment = ParserDB::parse::<GenericDialect>("CREATE TABLE mytable (user_account INT);").unwrap();
+/// let valid_segment = ParserDB::parse(&GenericDialect {}, "CREATE TABLE mytable (user_account INT);").unwrap();
 /// assert!(constrainer.validate_schema(&valid_segment).is_ok());
 ///
 /// // Latin singulars and plurals
@@ -55,7 +55,7 @@ use sql_traits::{
 ///     ("taxon", true),
 ///     ("taxa", false),
 /// ] {
-///     let schema = ParserDB::parse::<GenericDialect>(&format!("CREATE TABLE mytable ({name} INT);")).unwrap();
+///     let schema = ParserDB::parse(&GenericDialect {}, &format!("CREATE TABLE mytable ({name} INT);")).unwrap();
 ///     assert_eq!(constrainer.validate_schema(&schema).is_ok(), singular, "{name}");
 /// }
 ///
@@ -68,7 +68,7 @@ use sql_traits::{
 ///     ("s", true),
 ///     ("user_ids", false),
 /// ] {
-///     let schema = ParserDB::parse::<GenericDialect>(&format!("CREATE TABLE mytable ({name} INT);")).unwrap();
+///     let schema = ParserDB::parse(&GenericDialect {}, &format!("CREATE TABLE mytable ({name} INT);")).unwrap();
 ///     assert_eq!(constrainer.validate_schema(&schema).is_ok(), singular, "{name}");
 /// }
 ///
@@ -80,7 +80,7 @@ use sql_traits::{
 ///     ("produces BOOLEAN[]", false),
 ///     ("tags TEXT[]", false),
 /// ] {
-///     let schema = ParserDB::parse::<PostgreSqlDialect>(&format!(
+///     let schema = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///         "CREATE DOMAIN flag_t AS BOOLEAN; CREATE TABLE mytable ({definition});"
 ///     ))
 ///     .unwrap();

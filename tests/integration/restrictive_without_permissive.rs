@@ -17,7 +17,7 @@ fn findings(policies: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = RestrictiveWithoutPermissive::default().into();
     constrainer
         .diagnostics(
-            &ParserDB::parse::<PostgreSqlDialect>(&format!("{DOCS} {policies}"))
+            &ParserDB::parse(&PostgreSqlDialect {}, &format!("{DOCS} {policies}"))
                 .expect("schema parses"),
         )
         .into_iter()

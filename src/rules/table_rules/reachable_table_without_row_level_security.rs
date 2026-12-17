@@ -29,13 +29,15 @@ use crate::{
 ///     ReachableTableWithoutRowLevelSecurity::default().into();
 /// constrainer.set_deployment(Deployment::default().with_anonymous_role("anon"));
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(
+/// let open = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE anon; CREATE TABLE secrets (id INT); GRANT SELECT ON secrets TO anon;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let protected = ParserDB::parse::<PostgreSqlDialect>(
+/// let protected = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE ROLE anon; CREATE TABLE secrets (id INT);
 ///      ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;
 ///      GRANT SELECT ON secrets TO anon;",

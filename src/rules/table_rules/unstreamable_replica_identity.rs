@@ -37,12 +37,13 @@ rule_definition!(
     /// let mut constrainer: GenericConstrainer<ParserDB> =
     ///     UnstreamableReplicaIdentity::default().into();
     /// constrainer.set_deployment(Deployment::default().with_binary_replication_all_tables());
-    /// let silenced = ParserDB::parse::<PostgreSqlDialect>(
+    /// let silenced = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id UUID PRIMARY KEY); ALTER TABLE notes REPLICA IDENTITY NOTHING;",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&silenced).is_err());
-    /// let keyed = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE notes (id UUID PRIMARY KEY);")
+    /// let keyed = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE notes (id UUID PRIMARY KEY);")
     ///     .unwrap();
     /// assert!(constrainer.validate_schema(&keyed).is_ok());
     /// ```

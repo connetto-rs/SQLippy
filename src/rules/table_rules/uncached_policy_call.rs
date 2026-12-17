@@ -148,13 +148,13 @@ impl<DB: DatabaseLike> Visitor for RowIndependentCalls<'_, '_, '_, DB> {
 /// let constrainer: GenericConstrainer<ParserDB> = UncachedPolicyCall::default().into();
 /// let schema = "CREATE TABLE docs (owner TEXT); ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
 ///
-/// let per_row = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let per_row = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (owner = current_setting('app.user_id', true));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&per_row).is_err());
 ///
-/// let once = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let once = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY p ON docs USING (owner = (SELECT current_setting('app.user_id', true)));"
 /// ))
 /// .unwrap();

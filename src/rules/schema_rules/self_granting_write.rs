@@ -318,14 +318,14 @@ fn scopes_another_table<DB: DatabaseLike>(
 ///     CREATE POLICY docs_read ON docs FOR SELECT USING (team_id IN (
 ///       SELECT team_id FROM members WHERE member = current_setting('app.user_id', true)));";
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let open = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY join_team ON members FOR INSERT WITH CHECK (
 ///        member = current_setting('app.user_id', true));"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let invited = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let invited = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY join_team ON members FOR INSERT WITH CHECK (
 ///        member = current_setting('app.user_id', true) AND team_id IN (
 ///          SELECT team_id FROM invitations WHERE invitee = current_setting('app.user_id', true)));"

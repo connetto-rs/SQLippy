@@ -35,11 +35,13 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ContradictoryChecks::default().into();
-/// let invalid = ParserDB::parse::<PostgreSqlDialect>(
+/// let invalid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE measurements (y INT CHECK (y > 0) CHECK (y < 0));",
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&invalid).is_err());
-/// let valid = ParserDB::parse::<PostgreSqlDialect>(
+/// let valid = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE measurements (y INT CHECK (y > 0) CHECK (y < 10));",
 /// ).unwrap();
 /// assert!(constrainer.validate_schema(&valid).is_ok());

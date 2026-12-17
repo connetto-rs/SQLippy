@@ -69,7 +69,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = SchemaChangeInFunction::default().into();
     /// let schema = "CREATE TABLE documents (id BIGINT PRIMARY KEY);";
-    /// let installing = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let installing = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE FUNCTION install() RETURNS void LANGUAGE plpgsql AS $$
     ///        BEGIN
     ///            EXECUTE format('CREATE POLICY %I ON documents USING (true)', 'documents_read');
@@ -77,7 +77,7 @@ rule_definition!(
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&installing).is_err());
-    /// let counting = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let counting = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE FUNCTION counted(relation TEXT) RETURNS BIGINT LANGUAGE plpgsql AS $$
     ///        DECLARE r BIGINT;
     ///        BEGIN

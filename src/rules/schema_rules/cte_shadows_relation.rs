@@ -119,12 +119,12 @@ impl ExpressionFinder for ShadowingItems {
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = CteShadowsRelation::default().into();
 /// let schema = "CREATE TABLE grants (group_id INT, principal TEXT);";
-/// let shadowing = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let shadowing = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS WITH grants AS (SELECT 1 AS group_id) SELECT group_id FROM grants;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&shadowing).is_err());
-/// let renamed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let renamed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE VIEW v AS WITH granted AS (SELECT 1 AS group_id) SELECT group_id FROM granted;"
 /// ))
 /// .unwrap();

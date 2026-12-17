@@ -38,12 +38,14 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> =
     ///     FunctionWithoutSafeSearchPath::default().into();
-    /// let unpinned = ParserDB::parse::<PostgreSqlDialect>(
+    /// let unpinned = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE FUNCTION norm(x TEXT) RETURNS TEXT LANGUAGE sql AS 'SELECT lower(x)';",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&unpinned).is_err());
-    /// let pinned = ParserDB::parse::<PostgreSqlDialect>(
+    /// let pinned = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE FUNCTION norm(x TEXT) RETURNS TEXT LANGUAGE sql
     ///        SET search_path = pg_catalog, pg_temp AS 'SELECT pg_catalog.lower(x)';",
     /// )

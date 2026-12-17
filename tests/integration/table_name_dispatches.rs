@@ -5,7 +5,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 /// Messages of every finding for a trigger function running `body`.
 fn findings(body: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    let database = ParserDB::parse(&PostgreSqlDialect {}, &format!(
         "CREATE TABLE events (kind TEXT);
          CREATE FUNCTION record() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE kind TEXT; BEGIN {body} RETURN NEW; END $$;"
     ))
@@ -62,7 +62,8 @@ fn reading_the_name_without_comparing_it_is_not_reported() {
 
 #[test]
 fn a_variable_shadowing_the_trigger_name_is_not_reported() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE FUNCTION record() RETURNS trigger LANGUAGE plpgsql AS $$
          DECLARE tg_table_name TEXT := 'fixed';
          BEGIN IF tg_table_name = 'notes' THEN RETURN NULL; END IF; RETURN NEW; END $$;",

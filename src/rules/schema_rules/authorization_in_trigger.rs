@@ -70,7 +70,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = AuthorizationInTrigger::default().into();
     /// let schema = |check: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE notes (id INT PRIMARY KEY, owner_id UUID NOT NULL, body TEXT NOT NULL);
     ///          ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
     ///          CREATE FUNCTION owns_note(subject UUID) RETURNS BOOLEAN LANGUAGE sql STABLE AS

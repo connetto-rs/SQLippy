@@ -40,13 +40,15 @@ use crate::{
 /// constrainer.set_deployment(
 ///     Deployment::default().with_credential("current_setting('app.email', true)").unwrap(),
 /// );
-/// let pattern = ParserDB::parse::<PostgreSqlDialect>(
+/// let pattern = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner_email TEXT);
 ///      CREATE POLICY own ON docs USING (owner_email LIKE current_setting('app.email', true));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&pattern).is_err());
-/// let equality = ParserDB::parse::<PostgreSqlDialect>(
+/// let equality = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE docs (owner_email TEXT);
 ///      CREATE POLICY own ON docs USING (owner_email = current_setting('app.email', true));",
 /// )

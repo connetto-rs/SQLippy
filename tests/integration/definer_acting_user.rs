@@ -27,7 +27,7 @@ fn deployment() -> Deployment {
 /// Every finding of the rule with its message.
 fn findings<C: Constrainer<Database = ParserDB>>(constrainer: &C, sql: &str) -> Vec<String> {
     let database =
-        ParserDB::parse::<PostgreSqlDialect>(&format!("{SCHEMA}{sql}")).expect("schema parses");
+        ParserDB::parse(&PostgreSqlDialect {}, &format!("{SCHEMA}{sql}")).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

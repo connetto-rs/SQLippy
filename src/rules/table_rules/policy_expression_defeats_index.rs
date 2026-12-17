@@ -49,10 +49,10 @@ use crate::{
 ///     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ///     CREATE POLICY own ON docs USING (lower(owner) = current_setting('app.user_id', true));";
 ///
-/// let wrapped = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+/// let wrapped = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
 /// assert!(constrainer.validate_schema(&wrapped).is_err());
 ///
-/// let indexed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let indexed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE INDEX docs_lower_owner ON docs (lower(owner));"
 /// ))
 /// .unwrap();

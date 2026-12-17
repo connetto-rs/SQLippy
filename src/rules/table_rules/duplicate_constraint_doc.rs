@@ -26,7 +26,8 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DuplicateConstraintDoc::default().into();
     ///
-    /// let copied = ParserDB::parse::<PostgreSqlDialect>(
+    /// let copied = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE accounts (
     ///          balance INT CONSTRAINT balance_floor CHECK (balance >= 0),
     ///          credit INT CONSTRAINT credit_floor CHECK (credit >= 0)
@@ -37,7 +38,8 @@ rule_definition!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&copied).is_err());
     ///
-    /// let distinct = ParserDB::parse::<PostgreSqlDialect>(
+    /// let distinct = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE accounts (
     ///          balance INT CONSTRAINT balance_floor CHECK (balance >= 0),
     ///          credit INT CONSTRAINT credit_floor CHECK (credit >= 0)

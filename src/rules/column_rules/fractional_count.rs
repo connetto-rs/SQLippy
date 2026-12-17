@@ -42,9 +42,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = FractionalCount::default().into();
-    /// let float = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (item_count REAL);").unwrap();
+    /// let float = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (item_count REAL);").unwrap();
     /// assert!(constrainer.validate_schema(&float).is_err());
-    /// let integer = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (item_count INTEGER);").unwrap();
+    /// let integer = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (item_count INTEGER);").unwrap();
     /// assert!(constrainer.validate_schema(&integer).is_ok());
     /// ```
     FractionalCount,

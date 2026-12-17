@@ -249,7 +249,8 @@ fn permissive_policies_sharing_a_role_and_command_are_reported_once() {
 
 #[test]
 fn validation_stops_at_the_first_overlap() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (owner TEXT); ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
          CREATE POLICY a ON orders USING (true); CREATE POLICY b ON orders USING (true);",
     )

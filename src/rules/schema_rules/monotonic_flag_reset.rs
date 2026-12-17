@@ -144,9 +144,9 @@ fn initial_only<DB: DatabaseLike>(
 /// CREATE TABLE tokens (id INT, revoked_at TIMESTAMPTZ);
 /// GRANT UPDATE ON tokens TO authenticated;
 /// ALTER TABLE tokens ENABLE ROW LEVEL SECURITY;";
-/// let bad = ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE POLICY own ON tokens FOR UPDATE USING (true);")).unwrap();
+/// let bad = ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE POLICY own ON tokens FOR UPDATE USING (true);")).unwrap();
 /// assert!(constrainer.validate_schema(&bad).is_err());
-/// let good = ParserDB::parse::<PostgreSqlDialect>(&format!("{schema} CREATE POLICY own ON tokens FOR UPDATE USING (revoked_at IS NULL);")).unwrap();
+/// let good = ParserDB::parse(&PostgreSqlDialect {}, &format!("{schema} CREATE POLICY own ON tokens FOR UPDATE USING (revoked_at IS NULL);")).unwrap();
 /// assert!(constrainer.validate_schema(&good).is_ok());
 /// ```
 pub struct MonotonicFlagReset<DB>(std::marker::PhantomData<DB>);

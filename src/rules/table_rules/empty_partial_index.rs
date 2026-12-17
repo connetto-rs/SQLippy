@@ -28,13 +28,15 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = EmptyPartialIndex::default().into();
-/// let empty = ParserDB::parse::<PostgreSqlDialect>(
+/// let empty = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (id INT PRIMARY KEY, amount INT CHECK (amount > 0));
 ///      CREATE INDEX refunds ON payments (id) WHERE amount < 0;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&empty).is_err());
-/// let large = ParserDB::parse::<PostgreSqlDialect>(
+/// let large = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE payments (id INT PRIMARY KEY, amount INT CHECK (amount > 0));
 ///      CREATE INDEX large ON payments (id) WHERE amount > 1000;",
 /// )

@@ -33,7 +33,8 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = ReferenceWithoutIdSuffix::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent (id INT PRIMARY KEY);
 /// CREATE TABLE child (parent_key INT, FOREIGN KEY (parent_key) REFERENCES parent (id));
@@ -42,7 +43,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema_direct = ParserDB::parse::<GenericDialect>(
+/// let valid_schema_direct = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent (id INT PRIMARY KEY);
 /// CREATE TABLE child (parent_id INT, FOREIGN KEY (parent_id) REFERENCES parent (id));
@@ -51,7 +53,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema_direct).is_ok());
 ///
-/// let valid_schema_indirect = ParserDB::parse::<GenericDialect>(
+/// let valid_schema_indirect = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE grandparent (id INT PRIMARY KEY);
 /// CREATE TABLE parent (gp_id INT UNIQUE, FOREIGN KEY (gp_id) REFERENCES grandparent (id));
@@ -61,7 +64,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema_indirect).is_ok());
 ///
-/// let valid_schema_non_pk = ParserDB::parse::<GenericDialect>(
+/// let valid_schema_non_pk = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE parent (id INT PRIMARY KEY, code TEXT UNIQUE);
 /// CREATE TABLE child (parent_code TEXT, FOREIGN KEY (parent_code) REFERENCES parent (code));
@@ -71,7 +75,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&valid_schema_non_pk).is_ok());
 ///
 /// // `parent.owner_id` references a primary key, but `child` references `parent.code`
-/// let valid_schema_other_fk = ParserDB::parse::<GenericDialect>(
+/// let valid_schema_other_fk = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE owner (id INT PRIMARY KEY);
 /// CREATE TABLE parent (id INT PRIMARY KEY, code INT UNIQUE, owner_id INT REFERENCES owner (id));
@@ -82,7 +87,8 @@ use crate::{
 /// assert!(constrainer.validate_schema(&valid_schema_other_fk).is_ok());
 ///
 /// // `accepted_version` is named after the natural key column `version`
-/// let valid_schema_natural_key = ParserDB::parse::<GenericDialect>(
+/// let valid_schema_natural_key = ParserDB::parse(
+///     &GenericDialect {},
 ///     "
 /// CREATE TABLE versions (version INT PRIMARY KEY);
 /// CREATE TABLE installations (accepted_version INT REFERENCES versions (version));

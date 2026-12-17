@@ -35,9 +35,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = FlagNotBoolean::default().into();
-    /// let number = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (is_active SMALLINT);").unwrap();
+    /// let number = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (is_active SMALLINT);").unwrap();
     /// assert!(constrainer.validate_schema(&number).is_err());
-    /// let flag = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (is_active BOOLEAN);").unwrap();
+    /// let flag = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (is_active BOOLEAN);").unwrap();
     /// assert!(constrainer.validate_schema(&flag).is_ok());
     /// ```
     FlagNotBoolean,

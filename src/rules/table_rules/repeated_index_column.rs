@@ -39,14 +39,16 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = RepeatedIndexColumn::default().into();
 ///
-/// let repeated = ParserDB::parse::<PostgreSqlDialect>(
+/// let repeated = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (a INT, b INT);
 ///      CREATE INDEX t_a_a ON t (a, a);",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&repeated).is_err());
 ///
-/// let distinct = ParserDB::parse::<PostgreSqlDialect>(
+/// let distinct = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (a INT, b INT);
 ///      CREATE INDEX t_a_b ON t (a, b);",
 /// )

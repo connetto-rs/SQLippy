@@ -34,7 +34,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DecidedBranch::default().into();
     /// let schema = |second: &str| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE FUNCTION label(quantity INT) RETURNS TEXT LANGUAGE plpgsql AS $$
     ///          BEGIN
     ///              IF quantity IS NULL THEN RETURN 'unknown';

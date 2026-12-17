@@ -44,19 +44,22 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = DuplicateForeignKey::default().into();
 ///
 /// let invalid_schema =
-///     ParserDB::parse::<GenericDialect>(
+///     ParserDB::parse(
+///         &GenericDialect {},
 ///         "CREATE TABLE MyTable (id INT PRIMARY KEY REFERENCES MyTable (id), FOREIGN KEY (id) REFERENCES MyTable (id));",
 ///     )
 ///     .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err(), "1) Foreign keys must be unique per table");
 ///
-/// let invalid_schema2 = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema2 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE MyTable (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES MyTable (id), FOREIGN KEY (id) REFERENCES MyTable (id));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema2).is_err(), "2) Foreign keys must be unique per table");
 ///
-/// let implied = ParserDB::parse::<GenericDialect>(
+/// let implied = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE accounts (id INT PRIMARY KEY, tenant_id INT NOT NULL, UNIQUE (id, tenant_id));
 ///      CREATE TABLE notes (id INT PRIMARY KEY, account_id INT NOT NULL, tenant_id INT NOT NULL,
 ///        FOREIGN KEY (account_id) REFERENCES accounts (id),
@@ -65,7 +68,8 @@ use crate::{
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&implied).is_err(), "3) The wider key implies the narrower one");
 ///
-/// let valid_schema = ParserDB::parse::<GenericDialect>(
+/// let valid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE mytable (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES mytable (id));",
 /// )
 /// .unwrap();

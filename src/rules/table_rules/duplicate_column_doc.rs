@@ -21,7 +21,8 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DuplicateColumnDoc::default().into();
     ///
-    /// let copied = ParserDB::parse::<PostgreSqlDialect>(
+    /// let copied = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (
     ///          -- When the note was written.
     ///          created_at TIMESTAMPTZ NOT NULL,
@@ -32,7 +33,8 @@ rule_definition!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&copied).is_err());
     ///
-    /// let distinct = ParserDB::parse::<PostgreSqlDialect>(
+    /// let distinct = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (
     ///          -- When the note was written.
     ///          created_at TIMESTAMPTZ NOT NULL,

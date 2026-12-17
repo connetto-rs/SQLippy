@@ -37,12 +37,12 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = WritingNonVolatileFunction::default().into();
 /// let schema = "CREATE TABLE audit (n INT);";
-/// let stable = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let stable = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION f() RETURNS VOID LANGUAGE sql STABLE
 ///        AS $$ INSERT INTO audit VALUES (5) $$;"
 /// )).unwrap();
 /// assert!(constrainer.validate_schema(&stable).is_err());
-/// let volatile = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let volatile = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE FUNCTION f() RETURNS VOID LANGUAGE sql VOLATILE
 ///        AS $$ INSERT INTO audit VALUES (5) $$;"
 /// )).unwrap();

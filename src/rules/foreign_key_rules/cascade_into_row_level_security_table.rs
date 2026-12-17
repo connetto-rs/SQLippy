@@ -61,7 +61,7 @@ use crate::{
 ///     CascadeIntoRowLevelSecurityTable::default().into();
 /// constrainer.set_deployment(Deployment::default().with_app_role("app"));
 /// let schema = |grant| {
-///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///         "CREATE ROLE app;
 ///          CREATE ROLE maintainer;
 ///          CREATE TABLE parents (id INT PRIMARY KEY);

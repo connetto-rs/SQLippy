@@ -12,12 +12,20 @@ use crate::common::raised;
 
 /// Objects of every `empty_text_allowed` finding over `sql`, sorted.
 fn empty_allowed(sql: &str) -> Vec<String> {
-    raised::<PostgreSqlDialect>(&EmptyTextAllowed::default().into(), sql)
+    raised(
+        &PostgreSqlDialect {},
+        &EmptyTextAllowed::default().into(),
+        sql,
+    )
 }
 
 /// Objects of every `unbounded_text_column` finding over `sql`, sorted.
 fn unbounded(sql: &str) -> Vec<String> {
-    raised::<PostgreSqlDialect>(&UnboundedTextColumn::default().into(), sql)
+    raised(
+        &PostgreSqlDialect {},
+        &UnboundedTextColumn::default().into(),
+        sql,
+    )
 }
 
 #[test]

@@ -45,14 +45,14 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = RowLevelSecurityWithoutPolicies::default().into();
     /// let schema = "CREATE TABLE audit (id INT); ALTER TABLE audit ENABLE ROW LEVEL SECURITY;";
-    /// let empty = ParserDB::parse::<PostgreSqlDialect>(schema).unwrap();
+    /// let empty = ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap();
     /// assert!(constrainer.validate_schema(&empty).is_err());
-    /// let covered = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let covered = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE POLICY audit_read ON audit FOR SELECT USING (true);"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&covered).is_ok());
-    /// let closed = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let closed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} REVOKE ALL ON audit FROM PUBLIC;"
     /// ))
     /// .unwrap();
@@ -144,13 +144,13 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = MultiplePermissivePolicies::default().into();
     /// let schema = "CREATE TABLE orders (owner TEXT, is_admin BOOL); ALTER TABLE orders ENABLE ROW LEVEL SECURITY;";
-    /// let split = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let split = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE POLICY own ON orders FOR SELECT USING (owner = current_user);
     ///      CREATE POLICY admin ON orders FOR SELECT USING (is_admin);"
     /// ))
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&split).is_err());
-    /// let merged = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let merged = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{schema} CREATE POLICY own_or_admin ON orders FOR SELECT USING (owner = current_user OR is_admin);"
     /// ))
     /// .unwrap();
@@ -276,9 +276,9 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = RegColumnType::default().into();
-    /// let reg = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE ns_map (ns REGNAMESPACE);").unwrap();
+    /// let reg = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE ns_map (ns REGNAMESPACE);").unwrap();
     /// assert!(constrainer.validate_schema(&reg).is_err());
-    /// let text = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE ns_map (ns TEXT);").unwrap();
+    /// let text = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE ns_map (ns TEXT);").unwrap();
     /// assert!(constrainer.validate_schema(&text).is_ok());
     /// ```
     RegColumnType,
@@ -338,12 +338,13 @@ rule_definition!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = AutovacuumDisabledTable::default().into();
-    /// let off = ParserDB::parse::<PostgreSqlDialect>(
+    /// let off = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE staging (id INT) WITH (autovacuum_enabled = false);",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&off).is_err());
-    /// let default = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE staging (id INT);").unwrap();
+    /// let default = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE staging (id INT);").unwrap();
     /// assert!(constrainer.validate_schema(&default).is_ok());
     /// ```
     AutovacuumDisabledTable,

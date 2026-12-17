@@ -34,12 +34,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = NullComparison::default().into();
-/// let compared = ParserDB::parse::<PostgreSqlDialect>(
+/// let compared = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT, x INT); CREATE VIEW v AS SELECT id FROM t WHERE x = NULL;",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&compared).is_err());
-/// let tested = ParserDB::parse::<PostgreSqlDialect>(
+/// let tested = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT, x INT); CREATE VIEW v AS SELECT id FROM t WHERE x IS NULL;",
 /// )
 /// .unwrap();

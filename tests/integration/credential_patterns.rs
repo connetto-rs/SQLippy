@@ -11,9 +11,10 @@ CREATE TABLE members (email TEXT, doc_owner TEXT);
 const EMAIL: &str = "current_setting('app.email', true)";
 
 fn messages(clause: &str) -> Vec<String> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{SCHEMA} CREATE POLICY own ON docs {clause};"
-    ))
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{SCHEMA} CREATE POLICY own ON docs {clause};"),
+    )
     .expect("schema parses");
     let mut constrainer: GenericConstrainer<ParserDB> = CredentialPatternPolicy::default().into();
     constrainer.set_deployment(

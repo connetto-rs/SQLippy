@@ -51,7 +51,8 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = PolymorphicReference::default().into();
     ///
-    /// let polymorphic = ParserDB::parse::<PostgreSqlDialect>(
+    /// let polymorphic = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE posts (id BIGINT PRIMARY KEY);
     ///      CREATE TABLE photos (id BIGINT PRIMARY KEY);
     ///      CREATE TABLE comments (
@@ -63,7 +64,8 @@ rule_definition!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&polymorphic).is_err());
     ///
-    /// let common_target = ParserDB::parse::<PostgreSqlDialect>(
+    /// let common_target = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE targets (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, UNIQUE (id, kind));
     ///      CREATE TABLE comments (
     ///          id BIGINT PRIMARY KEY,

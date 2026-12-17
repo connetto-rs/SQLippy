@@ -22,7 +22,7 @@ fn findings_with(options: ParseOptions, policies: &str) -> Vec<String> {
     constrainer
         .diagnostics(
             &options
-                .parse::<PostgreSqlDialect>(&format!("{DOCS} {policies}"))
+                .parse(&PostgreSqlDialect {}, &format!("{DOCS} {policies}"))
                 .expect("schema parses"),
         )
         .into_iter()
@@ -183,10 +183,13 @@ fn restrictive_copies_casting_through_a_volatile_function_are_not_reported() {
 fn a_restrictive_clause_calling_what_postgresql_cannot_resolve_fails_the_lookup() {
     let constrainer: GenericConstrainer<ParserDB> = DuplicatePolicy::default().into();
     let diagnostics = constrainer.diagnostics(
-        &ParserDB::parse::<PostgreSqlDialect>(&format!(
-            // PostgreSQL refuses it as a cross-database reference.
-            "{DOCS} CREATE POLICY far ON docs AS RESTRICTIVE USING (elsewhere.public.f(id));"
-        ))
+        &ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!(
+                // PostgreSQL refuses it as a cross-database reference.
+                "{DOCS} CREATE POLICY far ON docs AS RESTRICTIVE USING (elsewhere.public.f(id));"
+            ),
+        )
         .expect("schema parses"),
     );
     assert!(

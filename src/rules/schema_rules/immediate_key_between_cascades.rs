@@ -69,7 +69,7 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ImmediateKeyBetweenCascades::default().into();
     /// let schema = |deferral| {
-    ///     ParserDB::parse::<PostgreSqlDialect>(&format!(
+    ///     ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///         "CREATE TABLE resources (id INT PRIMARY KEY, archived BOOLEAN NOT NULL, UNIQUE (id, archived));
     ///          CREATE TABLE templates (id INT PRIMARY KEY, archived BOOLEAN NOT NULL, UNIQUE (id, archived),
     ///            FOREIGN KEY (id, archived) REFERENCES resources (id, archived) ON UPDATE CASCADE);

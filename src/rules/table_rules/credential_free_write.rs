@@ -56,14 +56,14 @@ use crate::{
 /// let schema = "CREATE TABLE posts (id INT, owner TEXT, is_public BOOL);
 ///               ALTER TABLE posts ENABLE ROW LEVEL SECURITY;";
 ///
-/// let open = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let open = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY d ON posts FOR DELETE USING (
 ///        owner = current_setting('app.user_id', true) OR is_public);"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&open).is_err());
 ///
-/// let owned = ParserDB::parse::<PostgreSqlDialect>(&format!(
+/// let owned = ParserDB::parse(&PostgreSqlDialect {}, &format!(
 ///     "{schema} CREATE POLICY d ON posts FOR DELETE USING (
 ///        owner = current_setting('app.user_id', true));"
 /// ))

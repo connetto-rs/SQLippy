@@ -32,12 +32,14 @@ use crate::{
 /// use sqlparser::dialect::PostgreSqlDialect;
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = DiscardedTypeModifier::default().into();
-/// let modified = ParserDB::parse::<PostgreSqlDialect>(
+/// let modified = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE FUNCTION installation(OUT id VARCHAR(3)) LANGUAGE sql AS 'SELECT ''abc''';",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&modified).is_err());
-/// let unmodified = ParserDB::parse::<PostgreSqlDialect>(
+/// let unmodified = ParserDB::parse(
+///     &PostgreSqlDialect {},
 ///     "CREATE FUNCTION installation(OUT id VARCHAR) LANGUAGE sql AS 'SELECT ''abc''';",
 /// )
 /// .unwrap();

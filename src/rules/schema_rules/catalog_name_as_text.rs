@@ -49,14 +49,16 @@ schema_rule!(
     /// use sqlparser::dialect::PostgreSqlDialect;
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = CatalogNameAsText::default().into();
-    /// let text = ParserDB::parse::<PostgreSqlDialect>(
+    /// let text = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE documents (id INT PRIMARY KEY);
     ///      CREATE TABLE grants (id INT PRIMARY KEY, relation_name TEXT NOT NULL);
     ///      CREATE VIEW document_grants AS SELECT id FROM grants WHERE relation_name = 'documents';",
     /// )
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&text).is_err());
-    /// let identity = ParserDB::parse::<PostgreSqlDialect>(
+    /// let identity = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE documents (id INT PRIMARY KEY);
     ///      CREATE TABLE grants (id INT PRIMARY KEY, relation_name REGCLASS NOT NULL);
     ///      CREATE VIEW document_grants AS SELECT id FROM grants WHERE relation_name = 'public.documents'::regclass;",

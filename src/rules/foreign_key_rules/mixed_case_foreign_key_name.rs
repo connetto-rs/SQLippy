@@ -26,19 +26,22 @@ use crate::{
 ///
 /// let constrainer: GenericConstrainer<ParserDB> = MixedCaseForeignKeyName::default().into();
 ///
-/// let invalid_schema = ParserDB::parse::<GenericDialect>(
+/// let invalid_schema = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE mytable (id INT PRIMARY KEY, CONSTRAINT Fk FOREIGN KEY (id) REFERENCES mytable (id));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&invalid_schema).is_err());
 ///
-/// let valid_schema1 = ParserDB::parse::<GenericDialect>(
+/// let valid_schema1 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE mytable (id INT PRIMARY KEY, CONSTRAINT fk FOREIGN KEY (id) REFERENCES mytable (id));",
 /// )
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&valid_schema1).is_ok());
 ///
-/// let valid_schema2 = ParserDB::parse::<GenericDialect>(
+/// let valid_schema2 = ParserDB::parse(
+///     &GenericDialect {},
 ///     "CREATE TABLE mytable (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES mytable (id));",
 /// )
 /// .unwrap();

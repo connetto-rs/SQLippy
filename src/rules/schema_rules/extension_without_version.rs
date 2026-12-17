@@ -26,9 +26,10 @@ rule_definition!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = ExtensionWithoutVersion::default().into();
     /// let unpinned =
-    ///     ParserDB::parse::<PostgreSqlDialect>("CREATE EXTENSION IF NOT EXISTS pgcrypto;").unwrap();
+    ///     ParserDB::parse(&PostgreSqlDialect {}, "CREATE EXTENSION IF NOT EXISTS pgcrypto;").unwrap();
     /// assert!(constrainer.validate_schema(&unpinned).is_err());
-    /// let pinned = ParserDB::parse::<PostgreSqlDialect>(
+    /// let pinned = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE EXTENSION IF NOT EXISTS pgcrypto VERSION '1.3';",
     /// )
     /// .unwrap();

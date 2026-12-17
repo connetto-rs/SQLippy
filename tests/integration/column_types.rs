@@ -20,7 +20,7 @@ fn findings<C: Constrainer<Database = ParserDB>>(
         "scaled_numeric",
         "client_written_scaled_numeric",
     ];
-    let database = ParserDB::parse::<PostgreSqlDialect>(sql).expect("schema parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, sql).expect("schema parses");
     constrainer
         .diagnostics(&database)
         .into_iter()

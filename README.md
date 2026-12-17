@@ -16,7 +16,8 @@ The crates.io and docs.rs badges resolve after the first release.
 use sqlippy::prelude::*;
 use sqlparser::dialect::GenericDialect;
 
-let database = ParserDB::parse::<GenericDialect>(
+let database = ParserDB::parse(
+    &GenericDialect {},
     "CREATE TABLE Users (id INT PRIMARY KEY, name TEXT CHECK (LENGTH(name) <= 100));",
 )
 .unwrap();

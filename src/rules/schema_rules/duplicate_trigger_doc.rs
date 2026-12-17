@@ -21,7 +21,8 @@ schema_rule!(
     ///
     /// let constrainer: GenericConstrainer<ParserDB> = DuplicateTriggerDoc::default().into();
     ///
-    /// let copied = ParserDB::parse::<PostgreSqlDialect>(
+    /// let copied = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, edited_at DATE);
     ///      CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
     ///      -- Stamps the edit time.
@@ -32,7 +33,8 @@ schema_rule!(
     /// .unwrap();
     /// assert!(constrainer.validate_schema(&copied).is_err());
     ///
-    /// let distinct = ParserDB::parse::<PostgreSqlDialect>(
+    /// let distinct = ParserDB::parse(
+    ///     &PostgreSqlDialect {},
     ///     "CREATE TABLE notes (id INT PRIMARY KEY, edited_at DATE);
     ///      CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
     ///      -- Stamps the creation time.
