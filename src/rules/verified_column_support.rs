@@ -12,7 +12,7 @@ use sql_traits::{
     structs::ColumnPrivilege,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
 };
-use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, TableFactor};
+use sqlparser::ast::{Expr, GroupByExpr, Ident, ObjectNamePart, SelectItem, SetExpr, TableFactor};
 
 use crate::{
     deployment::Deployment,
@@ -136,9 +136,8 @@ pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
 
 /// The host columns of `pairs` whose referenced column of `parent` the
 /// `EXISTS` of `fact` equates with the column of `table` holding `NEW`'s
-/// value, as
-/// [`key_check`] writes
-/// it, in a top-level `AND` term of its `WHERE`.
+/// value, as [`key_check`] writes it, in a top-level `AND` term of its
+/// `WHERE`.
 fn matched_columns<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &DB::Table,
@@ -175,54 +174,57 @@ fn matched_columns<'db, DB: DatabaseLike>(
     };
     let ungrouped =
         matches!(&select.group_by, GroupByExpr::Expressions(items, _) if items.is_empty());
-    if subquery.with.is_some()
-        || !from.joins.is_empty()
-        || !ungrouped
-        || !select.projection.iter().all(aggregates_nothing)
-        || stored_table(database, name, None)? != Some(parent)
-    {
-        return Ok(matched);
-    }
     let exposed = match alias {
-        Some(alias) => stored(&alias.name),
-        None => match name.0.last().and_then(|part| part.as_ident()) {
-            Some(ident) => stored(ident),
-            None => return Ok(matched),
-        },
+        Some(alias) => Some(stored(&alias.name)),
+        None => name.0.last().and_then(ObjectNamePart::as_ident).map(stored),
     };
-    let table_name = table.stored_table_name();
-    if exposed == table_name {
+    let (Some(exposed), true, true, true, true) = (
+        exposed,
+        subquery.with.is_none(),
+        from.joins.is_empty(),
+        ungrouped,
+        select.projection.iter().all(aggregates_nothing),
+    ) else {
+        return Ok(matched);
+    };
+    if stored_table(database, name, None)? != Some(parent) {
         return Ok(matched);
     }
+    let table_name = table.stored_table_name();
     for conjunct in conjuncts(selection) {
         for (left, right) in equated(conjunct) {
             for (referenced, written) in [(left, right), (right, left)] {
-                let Some(field) = written_field(written, &table_name) else {
-                    continue;
+                let column = match referenced_ident(referenced, &exposed) {
+                    Some(ident) => stored_column(database, parent, alias.as_ref(), ident)?,
+                    None => None,
                 };
-                let ident = match unwrapped_reference(referenced) {
-                    Some(Expr::Identifier(ident)) => ident,
-                    Some(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
-                        [qualifier, ident] if stored(qualifier) == exposed => ident,
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-                let Some(column) = stored_column(database, parent, alias.as_ref(), ident)? else {
-                    continue;
-                };
-                for &(host, paired) in pairs {
-                    if paired == column
-                        && host.stored_column_name() == field
-                        && !matched.contains(&host)
-                    {
-                        matched.push(host);
+                if let (Some(column), Some(field)) = (column, written_field(written, &table_name)) {
+                    for &(host, paired) in pairs {
+                        if paired == column
+                            && host.stored_column_name() == field
+                            && !matched.contains(&host)
+                        {
+                            matched.push(host);
+                        }
                     }
                 }
             }
         }
     }
     Ok(matched)
+}
+
+/// The column name `expression` reads from the relation exposed as
+/// `exposed`, bare or qualified by that name.
+fn referenced_ident<'e>(expression: &'e Expr, exposed: &str) -> Option<&'e Ident> {
+    match unwrapped_reference(expression)? {
+        Expr::Identifier(ident) => Some(ident),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [.., qualifier, ident] if stored(qualifier) == exposed => Some(ident),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `expression` under parentheses when it is a column reference.

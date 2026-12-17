@@ -4108,7 +4108,13 @@ fn a_key_whose_confined_column_a_trigger_matches_to_the_referenced_row_is_clean(
         resource_check(
             "",
             "INSERT",
-            "SELECT FROM resources WHERE org_id = NEW.org_id AND NEW.resource_id = id",
+            "SELECT FROM resources WHERE (org_id) = NEW.org_id AND NEW.resource_id = id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM public.resources
+             WHERE public.resources.id = NEW.resource_id AND resources.org_id = NEW.org_id",
         ),
         resource_check(
             "",
@@ -4174,6 +4180,12 @@ fn a_key_whose_confined_column_no_trigger_matches_to_the_referenced_row_is_repor
             "SELECT 1 FROM resources resource
              WHERE resource.id = NEW.resource_id OR resource.org_id = NEW.org_id",
         ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM (VALUES (NEW.resource_id, NEW.org_id)) resource (id, org_id)
+             WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
+        ),
         // An aggregate yields a row whether or not one matches.
         resource_check(
             "",
@@ -4237,4 +4249,45 @@ fn a_key_whose_confined_column_no_trigger_matches_to_the_referenced_row_is_repor
             "{edits:?}"
         );
     }
+}
+
+#[test]
+fn a_trigger_admitting_only_matched_rows_or_none_clears_the_key() {
+    for trigger in [
+        "CREATE FUNCTION authz.grant_matches_resource() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.org_id IS NOT NULL AND EXISTS (SELECT 1 FROM resources resource
+                 WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id) THEN
+                 RETURN NEW;
+             END IF;
+             RAISE EXCEPTION 'grant organization differs from its resource';
+         END
+         $$;",
+        "CREATE FUNCTION authz.grant_matches_resource() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN NULL;
+         END
+         $$;",
+    ] {
+        assert_eq!(
+            narrowed_grants(&format!(
+                "{trigger} CREATE TRIGGER grants_match_resource BEFORE INSERT ON grants
+                     FOR EACH ROW EXECUTE FUNCTION authz.grant_matches_resource();"
+            )),
+            Vec::<String>::new(),
+            "{trigger}"
+        );
+    }
+    // An update leaving the foreign key's columns keeps the stored row's match.
+    assert_eq!(
+        narrowed_grants(&format!(
+            "GRANT UPDATE (grantee) ON grants TO app;
+             CREATE POLICY grants_update ON grants FOR UPDATE TO app
+                 USING (org_id = (SELECT authz.caller_org()))
+                 WITH CHECK (org_id = (SELECT authz.caller_org()));
+             {}",
+            resource_check("", "INSERT", MATCHING_RESOURCE)
+        )),
+        Vec::<String>::new()
+    );
 }
