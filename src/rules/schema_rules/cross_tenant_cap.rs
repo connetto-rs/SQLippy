@@ -1,5 +1,6 @@
 //! Submodule providing the `CrossTenantCap` rule.
 
+use sqlparser_expr_eval::predicate::{conjuncts, unwrapped};
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -23,7 +24,7 @@ use crate::{
         key_support::{
             checked_each_statement, checked_whenever_set, equality_keys, key_pairs, no_inheritors,
         },
-        policy_support::{conjuncts, equated, unwrapped},
+        policy_support::equated,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };

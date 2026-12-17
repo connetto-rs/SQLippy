@@ -1,6 +1,7 @@
 //! Authority tables: tables a policy reads by the caller's credential, whose
 //! rows say which scopes the caller holds.
 
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference};
 use std::{collections::BTreeSet, ops::ControlFlow};
 
 use sql_traits::{
@@ -17,10 +18,7 @@ use sqlparser::ast::{
 use crate::{
     deployment::Deployment,
     error::PolicyClause,
-    rules::policy_support::{
-        Command, compared_fields, conjuncts, equated, is_column_reference, sql_query_body,
-        walked_clauses,
-    },
+    rules::policy_support::{Command, compared_fields, equated, sql_query_body, walked_clauses},
 };
 
 /// A column, as its table's position and its stored name.

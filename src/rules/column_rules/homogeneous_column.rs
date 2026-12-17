@@ -1,5 +1,6 @@
 //! Submodule providing the `HomogeneousColumn` rule.
 
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -20,7 +21,7 @@ use crate::{
         key_support::checked_whenever_set,
         literal_support::literal,
         null_support::may_hold_null,
-        policy_support::{conjuncts, equated},
+        policy_support::equated,
     },
     traits::{ColumnRule, Constrainer, GenericConstrainer, Reporter},
 };

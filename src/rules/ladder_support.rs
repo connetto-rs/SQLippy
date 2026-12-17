@@ -23,10 +23,11 @@ use sqlparser::ast::{
     TableFunctionArgs, TableWithJoins, Visitor,
 };
 
+use sqlparser_expr_eval::predicate::{parameter, parameter_ordinal, unwrapped};
+
 use crate::rules::{
-    implication_support::{parameter, parameter_ordinal},
     literal_support::{literal, text_literal},
-    policy_support::{sets_only_search_path, sql_query_body, unwrapped},
+    policy_support::{sets_only_search_path, sql_query_body},
     type_support::user_type_named,
 };
 

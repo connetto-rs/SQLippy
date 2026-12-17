@@ -6,12 +6,13 @@ use sql_traits::{
     utils::columns_in_expression,
 };
 use sqlparser::ast::{Expr, IndexType};
+use sqlparser_expr_eval::predicate::is_column_reference;
 use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{index_support::index_target, policy_support::is_column_reference},
+    rules::index_support::index_target,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 

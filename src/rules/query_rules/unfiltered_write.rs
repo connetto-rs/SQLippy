@@ -1,5 +1,6 @@
 //! Submodule providing the `UnfilteredWrite` rule.
 
+use sqlparser_expr_eval::predicate::is_column_reference;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -10,7 +11,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{Delete, Expr, Statement, Update, Value, Visitor};
 
-use crate::rules::{policy_support::is_column_reference, volatility_support::runs_volatile_in};
+use crate::rules::volatility_support::runs_volatile_in;
 use crate::{
     engine::Engine,
     error::Interruption,

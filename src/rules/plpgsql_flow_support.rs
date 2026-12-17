@@ -26,7 +26,9 @@ use sqlparser_plpgsql::{
     embedded_sql,
 };
 
-use crate::rules::{implication_support::parameter, inline_support::selected_expression};
+use sqlparser_expr_eval::predicate::parameter;
+
+use crate::rules::inline_support::selected_expression;
 
 /// The body of a PL/pgSQL function, `None` for another language or a body
 /// that does not parse.

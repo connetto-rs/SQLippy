@@ -4,6 +4,7 @@ use sql_traits::{
     structs::{ColumnDefinition, PolicyExpression},
     traits::{ColumnLike, DatabaseLike, PolicyLike, TableLike},
 };
+use sqlparser_expr_eval::predicate::is_column_reference;
 
 use crate::{
     engine::Engine,
@@ -12,7 +13,6 @@ use crate::{
     rules::{
         index_support::{indexed_behind, relation},
         policy_filter_support::caller_filters,
-        policy_support::is_column_reference,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };

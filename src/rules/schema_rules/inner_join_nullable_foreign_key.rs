@@ -1,7 +1,11 @@
 //! Submodule providing the `InnerJoinNullableForeignKey` rule.
 
 use sql_traits::utils::walk::Walk;
-use sqlparser_expr_eval::syntax::unnest;
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference};
+use sqlparser_expr_eval::{
+    predicate::{Term, renamed},
+    syntax::unnest,
+};
 use std::{cell::Cell, collections::BTreeSet, ops::ControlFlow, ptr, rc::Rc};
 
 use sql_traits::{
@@ -24,11 +28,10 @@ use crate::{
     rules::{
         cte_support::{WithScopes, output_expression},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
-        implication_support::{Term, renamed},
         key_support::key_pairs,
         not_in_support::{extends_left, factors, null_extended},
         null_support::{may_hold_null, may_hold_null_where},
-        policy_support::{conjuncts, equated, is_column_reference},
+        policy_support::equated,
         statement_support::{OwnLevel, root_query},
         trigger_support::stored,
     },

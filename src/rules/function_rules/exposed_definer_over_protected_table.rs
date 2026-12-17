@@ -1,6 +1,14 @@
 //! Submodule providing the `ExposedDefinerOverProtectedTable` rule.
 
-use sqlparser_expr_eval::syntax::unnest;
+use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference, unwrapped};
+use sqlparser_expr_eval::{
+    predicate::{
+        Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies,
+        every_row_of, filters_nothing, is_within, keeps_existence, limits_nothing, membership,
+        parameter, parameter_ordinal, renamed, stated, witnessed,
+    },
+    syntax::unnest,
+};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -26,7 +34,7 @@ use sql_traits::{
         PolicyLike, Relation, RoleLike, TableLike, TriggerLike, UserDefinedTypeLike,
     },
     utils::walk::{self, walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
-    utils::{identifier_resolution::normalize_identifier, normalize_postgres_type},
+    utils::{admits, identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
 use sqlparser::{
     ast::{
@@ -62,12 +70,7 @@ use crate::{
         function_body_support::parameter as body_parameter,
         grant_support::{function_callers, granted_callers, schema_of},
         helper_set_support::HelperSets,
-        implication_support::{
-            Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, admits, alternatives,
-            clause_implies, every_row_of, filters_nothing, is_within, keeps_existence,
-            left_to_prove, limits_nothing, membership, parameter, parameter_ordinal, renamed,
-            stated, witnessed,
-        },
+        implication_support::{alternatives, left_to_prove},
         inline_support::selected_expression,
         key_support::{binds, equality_keys, key_pairs, no_inheritors},
         ladder_support::{
@@ -78,10 +81,9 @@ use crate::{
         null_support::may_hold_null,
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
-            acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
-            is_column_reference, is_contradiction, is_role_read, is_tautology, only_equalities,
-            selects_every_column, sets_only_search_path, sql_query_body, sql_statements_body,
-            unwrapped,
+            acting, client_roles, equated, evaluates_every_term, is_contradiction, is_role_read,
+            is_tautology, only_equalities, selects_every_column, sets_only_search_path,
+            sql_query_body, sql_statements_body,
         },
         set_call_support::item_expression,
         table_rules::redundant_term::{assumed, guaranteed_checks},
@@ -1952,23 +1954,26 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                         let tautology = |condition: &Expr| self.is_tautology(table, condition);
                         admits(existing, &existing_row, &readable, tautology, |condition| {
                             clause_implies(&existing_row, filter, condition, &[])
-                        })? && admits(rewritten, &written_row, &[], tautology, |condition| {
-                            if names_any(condition.original, opaque) {
-                                return Ok(false);
-                            }
-                            match new_row(condition.original, assigned) {
-                                Some(new) => match left_to_prove(&new, &written) {
-                                    Some(left) => clause_implies(
-                                        &written_row,
-                                        filter,
-                                        &Condition::new(&written_row, &left),
-                                        &[],
-                                    ),
-                                    None => Ok(true),
-                                },
-                                None => Ok(false),
-                            }
                         })?
+                        .is_none()
+                            && admits(rewritten, &written_row, &[], tautology, |condition| {
+                                if names_any(condition.original, opaque) {
+                                    return Ok(false);
+                                }
+                                match new_row(condition.original, assigned) {
+                                    Some(new) => match left_to_prove(&new, &written) {
+                                        Some(left) => clause_implies(
+                                            &written_row,
+                                            filter,
+                                            &Condition::new(&written_row, &left),
+                                            &[],
+                                        ),
+                                        None => Ok(true),
+                                    },
+                                    None => Ok(false),
+                                }
+                            })?
+                            .is_none()
                     }
                     None => security.exemption().is_some(),
                 };
@@ -2315,6 +2320,7 @@ struct RowOf<'r, 'c, 'a, DB: DatabaseLike> {
 /// as a confined filter does once renamed.
 impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
     type Tested = String;
+    type Error = LookupError;
 
     fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, LookupError> {
         let confinement = self.body.confinement;
@@ -2327,10 +2333,6 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
             .is_set_within(confinement.deployment, narrower, wider)?;
         confinement.within.borrow_mut().insert(key, within);
         Ok(within)
-    }
-
-    fn rename(&self, column: Cow<'_, str>) -> Option<String> {
-        Some(column.into_owned())
     }
 
     fn tested(&self, column: &Expr) -> Option<String> {
@@ -6848,7 +6850,7 @@ type TestedSet<'e> = (&'e Expr, &'e [Expr], Cow<'e, Expr>);
 /// testing a row as wide, of the same form, that holds every value its own
 /// set yields. The rows meeting `expression` then meet what it is written
 /// as.
-fn widened<C: Columns>(
+fn widened<C: Columns<Error = LookupError>>(
     columns: &C,
     expression: Expr,
     sets: &[TestedSet<'_>],
@@ -9791,7 +9793,7 @@ mod tests {
         folded_literal, reads_row_in_subquery, row_columns, stepped, tested_sets, walked_test,
         widened, written_conjunction, yields_alike,
     };
-    use crate::rules::implication_support::Flattened;
+    use sqlparser_expr_eval::predicate::Flattened;
 
     /// `sql`, one PostgreSQL query, parsed.
     fn query(sql: &str) -> Query {

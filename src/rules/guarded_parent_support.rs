@@ -5,6 +5,7 @@
 //! row holds the key of whenever an `ON CONFLICT` clause skips the insert.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -31,7 +32,7 @@ use crate::rules::{
     null_support::may_hold_null,
     plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
     policy_read_support::reads_every_row,
-    policy_support::{conjuncts, equated, only_equalities},
+    policy_support::{equated, only_equalities},
     trigger_support::{
         WritesTable, Written, evaluated, fires_for_clients, fires_on_insert, loop_writes,
         names_record, names_row, new_field_write, row, row_trigger, shadows_record, stored,

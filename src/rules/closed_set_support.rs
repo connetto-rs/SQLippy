@@ -1,6 +1,7 @@
 //! Columns a check constraint restricts to literals, shared by the rules that
 //! read such a column as a closed set or as pinned to one value.
 
+use sqlparser_expr_eval::predicate::{conjuncts, unwrapped};
 use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
 
@@ -18,7 +19,7 @@ use sqlparser::ast::{BinaryOperator, DataType, Expr, InTarget};
 use crate::rules::{
     literal_support::{string_value, text_literal},
     null_support::may_hold_null,
-    policy_support::{conjuncts, equated, unwrapped},
+    policy_support::equated,
     type_support::underlying_type,
 };
 

@@ -1,5 +1,6 @@
 //! Submodule providing the `LinearArrayMembership` rule.
 
+use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference};
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
@@ -25,10 +26,7 @@ use crate::{
         index_support::{
             Side, comparison_sides, expression_indexed, indexed, indexed_behind, relation,
         },
-        policy_support::{
-            Command, conjuncts, disjuncts, is_column_reference, policy_callers, reaches, reads_row,
-            walked_clauses,
-        },
+        policy_support::{Command, policy_callers, reaches, reads_row, walked_clauses},
         set_call_support::{SetCall, bare_select, item_expression},
         statement_support::{OwnLevel, check_query_selects, check_scoped_selects},
     },

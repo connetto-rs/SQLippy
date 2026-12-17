@@ -1,5 +1,6 @@
 //! Submodule providing the `SelfAssertedClaimPolicy` rule.
 
+use sqlparser_expr_eval::predicate::is_column_reference;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -15,10 +16,7 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        grant_support::schema_of,
-        policy_support::{is_column_reference, walked_clauses},
-    },
+    rules::{grant_support::schema_of, policy_support::walked_clauses},
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 

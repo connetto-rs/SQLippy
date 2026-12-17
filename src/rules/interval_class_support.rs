@@ -23,6 +23,7 @@ use sqlparser::ast::{
     self, ArrayElemTypeDef, BinaryOperator, CharacterLength, DataType, DateTimeField, Expr,
     FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
 };
+use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
 
 use crate::engine::Engine;
@@ -30,7 +31,7 @@ use crate::rules::{
     closed_set_support::names_column,
     function_reach_support::{calls_builtin, names_catalog},
     literal_support::{number_literal, string_value, text_literal},
-    policy_support::{conjuncts, equated},
+    policy_support::equated,
 };
 
 /// The unit classes an interval's values may hold a non-zero amount of.

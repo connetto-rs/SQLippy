@@ -1,6 +1,7 @@
 //! Submodule providing the `NonterminatingRecursiveCte` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
@@ -17,7 +18,7 @@ use crate::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         function_reach_support::calls_catalog,
-        policy_support::{conjuncts, equated},
+        policy_support::equated,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

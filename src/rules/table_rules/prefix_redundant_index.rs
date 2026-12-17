@@ -5,12 +5,12 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike},
 };
 use sqlparser::ast::{Expr, IndexType};
+use sqlparser_expr_eval::predicate::is_column_reference;
 use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::is_column_reference,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 

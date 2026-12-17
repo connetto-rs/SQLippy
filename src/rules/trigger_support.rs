@@ -1,6 +1,7 @@
 //! Facts about triggers and the functions they run, shared by the trigger
 //! rules.
 
+use sqlparser_expr_eval::predicate::is_column_reference;
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -29,7 +30,6 @@ use crate::rules::{
     function_reach_support::Sought,
     literal_support::text_literal,
     plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, walk_block},
-    policy_support::is_column_reference,
 };
 use crate::{error::Interruption, traits::Reporter};
 

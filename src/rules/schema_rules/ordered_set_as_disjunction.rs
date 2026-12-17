@@ -1,6 +1,7 @@
 //! Submodule providing the `OrderedSetAsDisjunction` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -24,7 +25,7 @@ use crate::{
         literal_support::text_literal,
         not_in_support::{factors, null_extended},
         null_support::may_hold_null,
-        policy_support::{compared_fields, conjuncts},
+        policy_support::compared_fields,
         type_support::user_type_named,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },

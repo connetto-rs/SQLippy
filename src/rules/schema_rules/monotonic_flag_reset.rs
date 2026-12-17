@@ -1,5 +1,6 @@
 //! Submodule providing the `MonotonicFlagReset` rule.
 
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference};
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
@@ -24,7 +25,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::body_statements,
-        policy_support::{Command, applies_to, conjuncts, held_by_name, is_column_reference},
+        policy_support::{Command, applies_to, held_by_name},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
