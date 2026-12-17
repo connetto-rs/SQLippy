@@ -13,6 +13,7 @@ use sql_traits::{
     },
 };
 use sqlparser::ast::{Expr, Statement};
+use sqlparser_expr_eval::predicate::{conjuncts, disjuncts};
 use sqlparser_expr_eval::syntax::unnest;
 
 use crate::{
@@ -21,7 +22,6 @@ use crate::{
     rules::{
         clause_support::{Clause, visit_clauses},
         function_body_support::{BodyNode, function_body},
-        policy_support::{conjuncts, disjuncts},
     },
     traits::{
         Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule, TableRule,

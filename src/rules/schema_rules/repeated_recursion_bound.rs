@@ -1,6 +1,7 @@
 //! Submodule providing the `RepeatedRecursionBound` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::BTreeMap, convert::Infallible, ops::ControlFlow};
 
@@ -18,7 +19,7 @@ use crate::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::body_statements,
         literal_support::number_literal,
-        policy_support::{conjuncts, walked_clauses},
+        policy_support::walked_clauses,
         statement_support::selects,
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},

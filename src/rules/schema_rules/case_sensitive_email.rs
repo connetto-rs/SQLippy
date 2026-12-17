@@ -1,6 +1,7 @@
 //! Submodule providing the `CaseSensitiveEmail` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
@@ -33,7 +34,7 @@ use crate::{
         },
         literal_support::text_literal,
         name_support::names_email,
-        policy_support::{compared_fields, conjuncts, equated},
+        policy_support::{compared_fields, equated},
         type_support::underlying_type,
         typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
     },

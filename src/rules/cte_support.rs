@@ -3,6 +3,7 @@
 //! table expressions.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
 use std::{borrow::Cow, collections::HashMap, convert::Infallible, iter, ops::ControlFlow, ptr};
 
@@ -19,10 +20,7 @@ use sqlparser::ast::{
     TableAlias, TableFactor, TableWithJoins, Visitor, With,
 };
 
-use crate::rules::{
-    plpgsql_flow_support::rows_query,
-    policy_support::{conjuncts, equated},
-};
+use crate::rules::{plpgsql_flow_support::rows_query, policy_support::equated};
 
 /// The `WITH` items visible where a walk over a query stands, scoped as
 /// PostgreSQL scopes them.

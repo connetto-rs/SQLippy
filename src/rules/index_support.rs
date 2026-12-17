@@ -2,6 +2,7 @@
 //! shared by the rules that ask whether PostgreSQL can find rows without
 //! reading a whole table.
 
+use sqlparser_expr_eval::predicate::is_column_reference;
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
 
@@ -19,10 +20,7 @@ use sqlparser::ast::{
     BinaryOperator, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query, TableFactor,
 };
 
-use crate::rules::{
-    policy_support::{equated, is_column_reference},
-    statement_support::OwnLevel,
-};
+use crate::rules::{policy_support::equated, statement_support::OwnLevel};
 
 /// The name an index's expressions qualify the columns of `table` with.
 pub(crate) fn index_target<DB: DatabaseLike>(table: &DB::Table) -> TargetName<'_> {

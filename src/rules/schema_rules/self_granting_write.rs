@@ -6,6 +6,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, PolicyLike, TableLike},
 };
 use sqlparser::ast::{BinaryOperator, CreatePolicyType, Expr};
+use sqlparser_expr_eval::predicate::is_column_reference;
 
 use crate::{
     deployment::{Declaration, Deployment},
@@ -18,8 +19,7 @@ use crate::{
         grant_support::withheld,
         null_support::may_hold_null,
         policy_support::{
-            Command, Stage, applied, covers, holds_sublink_or_call, is_column_reference,
-            policy_roles, reads_row,
+            Command, Stage, applied, covers, holds_sublink_or_call, policy_roles, reads_row,
         },
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},

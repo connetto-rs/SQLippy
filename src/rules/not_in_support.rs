@@ -2,6 +2,7 @@
 //! reporting it.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -24,7 +25,6 @@ use crate::rules::{
         extracts_part, find_null_passing_argument, may_hold_null, strictness,
         yields_value_for_values,
     },
-    policy_support::conjuncts,
 };
 
 /// One `NOT IN`, or `<> ALL` over an array.

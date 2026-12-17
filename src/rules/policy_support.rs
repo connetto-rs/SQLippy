@@ -1,7 +1,10 @@
 //! Facts about row-level security policies shared by the policy rules.
 
 use sql_traits::utils::walk::Walk;
-use sqlparser_expr_eval::syntax::unnest;
+use sqlparser_expr_eval::{
+    predicate::{conjuncts, is_column_reference},
+    syntax::unnest,
+};
 use std::{borrow::Cow, collections::BTreeSet, mem, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -242,16 +245,6 @@ pub(crate) fn client_roles<'db, DB: DatabaseLike>(
 /// The acting role for a declared role, or `PUBLIC` for `None`.
 pub(crate) fn acting<R>(role: Option<&R>) -> ActingRole<'_, R> {
     role.map_or(ActingRole::Public, ActingRole::Declared)
-}
-
-/// Removes casts and parentheses from an expression.
-pub(crate) fn unwrapped(mut expression: &Expr) -> &Expr {
-    loop {
-        match expression {
-            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => expression = inner,
-            _ => return expression,
-        }
-    }
 }
 
 /// Whether `policy` applies to a caller holding the roles `held`.
@@ -548,16 +541,6 @@ where
     Ok(!known)
 }
 
-/// The operands of the `AND` chain of an expression.
-pub(crate) fn conjuncts(expression: &Expr) -> Vec<&Expr> {
-    chain(expression, &BinaryOperator::And)
-}
-
-/// The operands of the `OR` chain of an expression.
-pub(crate) fn disjuncts(expression: &Expr) -> Vec<&Expr> {
-    chain(expression, &BinaryOperator::Or)
-}
-
 /// The operand pairs the equality `conjunct` equates, one for `left =
 /// right` and one per field for a row-value equality `(l1, ..., ln) = (r1,
 /// ..., rn)`, which holds exactly when every pair of fields is equal.
@@ -624,27 +607,6 @@ pub(crate) fn only_equalities(expression: &Expr) -> Option<Vec<(&Expr, &Expr)>> 
         .into_iter()
         .all(|conjunct| push_equated(conjunct, &mut pairs))
         .then_some(pairs)
-}
-
-/// The operands of the `operator` chain of an expression, through
-/// parentheses.
-fn chain<'e>(expression: &'e Expr, operator: &BinaryOperator) -> Vec<&'e Expr> {
-    match expression {
-        Expr::Nested(inner) => chain(inner, operator),
-        Expr::BinaryOp { left, op, right } if op == operator => {
-            let mut operands = chain(left, operator);
-            operands.extend(chain(right, operator));
-            operands
-        }
-        _ => vec![expression],
-    }
-}
-
-pub(crate) fn is_column_reference(expression: &Expr) -> bool {
-    matches!(
-        expression,
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-    )
 }
 
 /// Whether the expression reads the current or session role, `user` being

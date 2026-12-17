@@ -2,6 +2,10 @@
 //! from the declarations, the ladders of the schema and the bodies of the
 //! set-returning `LANGUAGE sql` helpers the sets call.
 
+use sqlparser_expr_eval::predicate::{
+    aliased_columns, column_of, filters_nothing, limits_nothing, parameter_ordinal, projected_row,
+    reads_column_or_parameter, select_members,
+};
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, ops::ControlFlow, ptr, rc::Rc};
 
 use sql_traits::{
@@ -22,10 +26,6 @@ use crate::{
     deployment::{Deployment, fully_unfolded},
     rules::{
         existence_oracle_support::{identifier, resolves_alike},
-        implication_support::{
-            aliased_columns, column_of, filters_nothing, limits_nothing, parameter_ordinal,
-            projected_row, reads_column_or_parameter, select_members,
-        },
         ladder_support::{Ladders, called, defaulted_arguments, listed_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_query_body, sql_set_body},

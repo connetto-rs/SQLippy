@@ -1,5 +1,6 @@
 //! Submodule providing the `SubjectSettableAttribute` rule.
 
+use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference};
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -18,10 +19,7 @@ use crate::{
     rules::{
         authority_support::{TableColumn, authority_columns, credential_compared, is_literal},
         grant_support::withheld,
-        policy_support::{
-            Command, Stage, applied, conjuncts, covers, disjuncts, equated, is_column_reference,
-            policy_roles,
-        },
+        policy_support::{Command, Stage, applied, covers, equated, policy_roles},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };

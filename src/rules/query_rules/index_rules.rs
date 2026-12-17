@@ -8,6 +8,7 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, TableLike},
 };
 use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Statement};
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference};
 
 use crate::{
     error::Interruption,
@@ -17,7 +18,7 @@ use crate::{
             Side, comparison_sides, defeats_index, expression_indexed, indexed, leading, wrapping,
         },
         key_support::{Instance, instances},
-        policy_support::{conjuncts, equalities, is_column_reference},
+        policy_support::equalities,
         statement_support::{
             Finding, OwnLevel, check_queries, check_query_selects, check_selects, reads_outer,
             report, root_query,

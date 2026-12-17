@@ -1,5 +1,6 @@
 //! Submodule providing the `AuthorityAttributeWritableBelowThreshold` rule.
 
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::{borrow::Cow, marker::PhantomData, ops::ControlFlow};
 
 use sql_traits::{
@@ -23,9 +24,7 @@ use crate::{
         function_body_support::{function_body, parameter},
         function_reach_support::policy_functions,
         grant_support::withheld,
-        policy_support::{
-            Command, Stage, applied, conjuncts, equated, sql_query_body, walked_clauses,
-        },
+        policy_support::{Command, Stage, applied, equated, sql_query_body, walked_clauses},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };

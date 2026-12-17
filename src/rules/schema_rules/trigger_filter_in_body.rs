@@ -1,5 +1,6 @@
 //! Submodule providing the `TriggerFilterInBody` rule.
 
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -24,7 +25,6 @@ use crate::{
         cte_support::stored_table,
         not_in_support::projects_aggregate,
         plpgsql_flow_support::plpgsql_block,
-        policy_support::conjuncts,
         trigger_support::{evaluated, last_name, row, row_trigger, stored},
         volatility_support::volatility_in,
         walk_support::canonical,

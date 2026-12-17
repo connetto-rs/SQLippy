@@ -1,5 +1,6 @@
 //! Submodule providing the `ForeignKeyBrokenBeforeRepair` rule.
 
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
@@ -28,7 +29,7 @@ use crate::{
         cte_support::stored_table,
         key_support::{equality_keys, key_pairs},
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
-        policy_support::{conjuncts, equated},
+        policy_support::equated,
         trigger_support::{fires_on_insert, last_name, row_trigger, stored},
         walk_support::canonical,
     },

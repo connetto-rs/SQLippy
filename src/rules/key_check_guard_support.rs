@@ -7,6 +7,7 @@
 //! meets a condition, on every path that keeps the row, holds every checked
 //! row to that condition.
 
+use sqlparser_expr_eval::predicate::is_column_reference;
 use std::{borrow::Cow, mem, ops::ControlFlow, ptr};
 
 use sql_traits::{
@@ -32,7 +33,7 @@ use crate::{
         function_rules::collision,
         key_support::key_pairs,
         plpgsql_flow_support::{FlowState, FlowVisitor, walk_block},
-        policy_support::{acting, client_roles, is_column_reference, sets_only_search_path},
+        policy_support::{acting, client_roles, sets_only_search_path},
         trigger_support::{
             Written, evaluated, fires_for_clients, names_record, new_field, new_field_write,
             new_fields_as_query_columns, row, row_trigger, shadows_new, stored, table_column,

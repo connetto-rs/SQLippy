@@ -2,7 +2,14 @@
 //! exists, shared by the foreign key and unique key existence oracles.
 
 use sql_traits::utils::walk::Walk;
-use sqlparser_expr_eval::syntax::unnest;
+use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference, unwrapped};
+use sqlparser_expr_eval::{
+    predicate::{
+        Columns, Condition, Operand, clause_implies, column_of, exclusion, filters_nothing,
+        is_column, membership, query_members, reads_column_or_parameter, witnessed, yields_per_row,
+    },
+    syntax::unnest,
+};
 use std::{
     borrow::Cow,
     cell::{Cell, OnceCell, RefCell},
@@ -21,6 +28,7 @@ use sql_traits::{
         Outcomes, RowGate, RowSecurity, RowStatement, RowVersion, TargetName, WrittenCall,
     },
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, TableLike},
+    utils::admits,
     utils::identifier_resolution::normalize_identifier,
     utils::walk::{walk, walk_expressions, walk_mut, walk_relations},
 };
@@ -43,19 +51,13 @@ use crate::{
         cte_support::{WithScopes, modifies_data, stored_table},
         grant_support::schema_of,
         helper_set_support::{HelperSets, bound_body, recursive_walk, yielding_arms},
-        implication_support::{
-            Columns, Condition, Operand, admits, clause_implies, column_of, exclusion,
-            filters_nothing, is_column, membership, query_members, reads_column_or_parameter,
-            witnessed, yields_per_row,
-        },
         key_support::{equality_keys, instances, named},
         ladder_support::{called, defaulted_arguments, defaulted_relation_arguments},
         null_support::may_hold_null,
         policy_read_support::{reads_every_row, sublink_reads},
         policy_support::{
-            acting, client_roles, conjuncts, disjuncts, equated, evaluates_every_term,
-            is_column_reference, is_contradiction, is_tautology, sets_only_search_path,
-            sql_set_body, unwrapped,
+            acting, client_roles, equated, evaluates_every_term, is_contradiction, is_tautology,
+            sets_only_search_path, sql_set_body,
         },
         row_equality_support::{ColumnPairs, RowEqualities, TableFacts},
     },
@@ -1479,6 +1481,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             |condition| is_tautology(self.database, self.parent, condition),
             |condition| reading.gate_implies(restrictive, permissive, condition),
         )
+        .map(|refused| refused.is_none())
     }
 
     /// Whether `clause` draws the key from the rows of a set-returning
@@ -4239,6 +4242,7 @@ impl<DB: DatabaseLike> Reading<'_, '_, DB> {
 
 impl<DB: DatabaseLike> Columns for Reading<'_, '_, DB> {
     type Tested = u64;
+    type Error = LookupError;
 
     fn is_set_within(&self, narrower: &Expr, wider: &Expr) -> Result<bool, LookupError> {
         self.confinement.is_set_within(narrower, wider)

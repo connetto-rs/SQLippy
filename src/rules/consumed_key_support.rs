@@ -1,5 +1,6 @@
 //! Keys an `AFTER` row trigger takes out of the set a check admits them from.
 
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference, unwrapped};
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -29,8 +30,7 @@ use crate::{
         plpgsql_flow_support::{FlowState, FlowVisitor, Untracked, walk_block},
         policy_read_support::reads_every_row,
         policy_support::{
-            acting, client_roles, conjuncts, equated, is_column_reference, is_contradiction,
-            only_equalities, sets_only_search_path, unwrapped,
+            acting, client_roles, equated, is_contradiction, only_equalities, sets_only_search_path,
         },
         trigger_support::{
             WritesTable, evaluated, fires_for_clients, fires_on_insert, names_new_field, new_field,

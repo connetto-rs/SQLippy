@@ -1,6 +1,7 @@
 //! Submodule providing the `NilUuidSentinel` rule.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{errors::LookupError, traits::DatabaseLike, utils::walk::walk};
@@ -17,7 +18,7 @@ use crate::{
         expression_site_support::{ExpressionFinder, check_schema, check_statement},
         function_reach_support::{calls_builtin, split},
         literal_support::string_value,
-        policy_support::{compared_fields, conjuncts},
+        policy_support::compared_fields,
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };

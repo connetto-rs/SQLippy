@@ -3,6 +3,7 @@
 //! through an index.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference};
 use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::HashMap, ops::ControlFlow};
 
@@ -19,9 +20,7 @@ use crate::{
     rules::{
         authority_support::is_literal,
         index_support::{Side, comparison_sides},
-        policy_support::{
-            conjuncts, derives_from_caller, equated, holds_caller, is_column_reference,
-        },
+        policy_support::{derives_from_caller, equated, holds_caller},
     },
 };
 

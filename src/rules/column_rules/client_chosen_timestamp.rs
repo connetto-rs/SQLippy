@@ -1,5 +1,6 @@
 //! Submodule providing the `ClientChosenTimestamp` rule.
 
+use sqlparser_expr_eval::predicate::is_column_reference;
 use sqlparser_expr_eval::syntax::unnest;
 use std::{ops::ControlFlow, time::Duration};
 
@@ -27,7 +28,6 @@ use crate::{
         clock_support::{bound_clock, is_clock, upper_bound},
         closed_set_support::names_column,
         expression_site_support::is_null_literal,
-        policy_support::is_column_reference,
         trigger_support::{
             Written, fires_for_clients, names_record, new_field_write, shadows_new, stored,
         },

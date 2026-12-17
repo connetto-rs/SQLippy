@@ -2,6 +2,7 @@
 //! keys.
 
 use sql_traits::utils::walk::Walk;
+use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
 
 use sql_traits::{
@@ -25,7 +26,7 @@ use crate::{
         key_support::{
             Instance, determined, equalities, equality_keys, instances, named, order_of, references,
         },
-        policy_support::{conjuncts, equated, may_aggregate},
+        policy_support::{equated, may_aggregate},
         statement_support::{
             Finding, OwnLevel, check_queries, check_scoped_selects, check_selects, is_random,
             report, row_limit,

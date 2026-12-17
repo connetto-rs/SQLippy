@@ -214,7 +214,7 @@ pub(crate) fn reads_outer<DB: DatabaseLike>(
                         .zip(full.scope_for_select(select));
                     scopes.map_or(Ok(()), |(inner, outer)| {
                         OwnLevel::new(|expression: &Expr| {
-                            if crate::rules::policy_support::is_column_reference(expression)
+                            if sqlparser_expr_eval::predicate::is_column_reference(expression)
                                 && inner.resolve_column_definition(expression)?.is_none()
                             {
                                 reads |= outer
