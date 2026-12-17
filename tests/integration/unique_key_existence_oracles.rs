@@ -4,10 +4,11 @@
 use std::fmt::Write;
 
 use crate::common::{
-    GRANTED_RESOURCES, KINDED_SOURCE, MATERIALIZED_SOURCE, chained_items, edited,
-    itemized_granted_resources, joined_resources, kinded_source_excluding,
+    GRANTED_RESOURCES, KINDED_SOURCE, MATCHING_RESOURCE, MATERIALIZED_SOURCE, chained_items,
+    edited, itemized_granted_resources, joined_resources, kinded_source_excluding,
     kinded_source_leaving_open, materialized_source_keeping, materialized_source_left_open,
-    materialized_source_reading, organizations_item,
+    materialized_source_reading, organization_grants, organization_principal, organizations_item,
+    resource_check,
 };
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
@@ -4087,5 +4088,241 @@ fn only_a_before_update_trigger_writing_the_contained_key_keeps_the_update_repor
     assert_eq!(
         triggered("NEW.id := NEW.id + 1"),
         ["slots.slots_id_role_id_key"]
+    );
+}
+
+/// Objects of every finding on [`organization_grants`] keyed by
+/// `(resource_id, grantee)`, with `extra` appended.
+fn narrowed_grants(extra: &str) -> Vec<String> {
+    objects_under(
+        organization_principal(),
+        &organization_grants("resource_id, grantee", extra),
+    )
+}
+
+#[test]
+fn a_key_whose_confined_column_a_trigger_matches_to_the_referenced_row_is_clean() {
+    for check in [
+        resource_check("", "INSERT", MATCHING_RESOURCE),
+        resource_check("SECURITY INVOKER", "INSERT OR UPDATE", MATCHING_RESOURCE),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT FROM resources WHERE (org_id) = NEW.org_id AND NEW.resource_id = id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM public.resources
+             WHERE public.resources.id = NEW.resource_id AND resources.org_id = NEW.org_id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT resource.* FROM resources AS resource
+             WHERE (resource.org_id, resource.id) = (NEW.org_id, NEW.resource_id)
+               AND resource.org_id IS NOT NULL",
+        ),
+    ] {
+        assert_eq!(narrowed_grants(&check), Vec::<String>::new(), "{check}");
+    }
+    let updating = "GRANT UPDATE (resource_id) ON grants TO app;
+        CREATE POLICY grants_update ON grants FOR UPDATE TO app
+            USING (org_id = (SELECT authz.caller_org()))
+            WITH CHECK (org_id = (SELECT authz.caller_org()));";
+    assert_eq!(
+        narrowed_grants(&format!(
+            "{updating} {}",
+            resource_check("", "INSERT OR UPDATE OF resource_id", MATCHING_RESOURCE)
+        )),
+        Vec::<String>::new()
+    );
+    let findings = reported_under(
+        organization_principal(),
+        &organization_grants(
+            "resource_id, grantee",
+            &format!(
+                "{updating} {}",
+                resource_check("", "INSERT", MATCHING_RESOURCE)
+            ),
+        ),
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].1.contains("'app' through UPDATE") && !findings[0].1.contains("INSERT"),
+        "{}",
+        findings[0].1
+    );
+}
+
+#[test]
+fn a_key_whose_confined_column_no_trigger_matches_to_the_referenced_row_is_reported() {
+    let reported = ["grants.grants_pkey"];
+    assert_eq!(narrowed_grants(""), reported);
+    for check in [
+        // Read with every row in view, the check runs before the insert
+        // policy and tells the writer which organization holds a resource.
+        resource_check("SECURITY DEFINER", "INSERT", MATCHING_RESOURCE),
+        resource_check("", "UPDATE", MATCHING_RESOURCE),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM resources resource WHERE resource.id = NEW.resource_id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM resources resource WHERE resource.org_id = NEW.org_id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM resources resource
+             WHERE resource.id = NEW.resource_id OR resource.org_id = NEW.org_id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM (VALUES (NEW.resource_id, NEW.org_id)) resource (id, org_id)
+             WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
+        ),
+        format!(
+            "CREATE FUNCTION authz.claimed_resources() RETURNS TABLE (org_id UUID, id UUID)
+                 LANGUAGE sql STABLE AS $$ SELECT org_id, id FROM grants $$;
+             {}",
+            resource_check(
+                "",
+                "INSERT",
+                "SELECT 1 FROM authz.claimed_resources() resource
+                 WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
+            )
+        ),
+        // An aggregate yields a row whether or not one matches.
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT count(*) FROM resources resource
+             WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM resources resource
+             WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id
+             UNION ALL SELECT 1",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM resources resource, grants other
+             WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id",
+        ),
+        resource_check(
+            "",
+            "INSERT",
+            "SELECT 1 FROM grants other
+             WHERE other.resource_id = NEW.resource_id AND other.org_id = NEW.org_id",
+        ),
+    ] {
+        assert_eq!(narrowed_grants(&check), reported, "{check}");
+    }
+    let conditional = MATCHING_RESOURCE.replace(
+        "WHERE",
+        "WHERE NEW.grantee IS NOT DISTINCT FROM NEW.org_id OR",
+    );
+    assert_eq!(
+        narrowed_grants(&resource_check("", "INSERT", &conditional)),
+        reported
+    );
+    let schema = organization_grants(
+        "resource_id, grantee",
+        &resource_check("", "INSERT", MATCHING_RESOURCE),
+    );
+    for edits in [
+        [(
+            "REFERENCES resources (org_id, id)",
+            "REFERENCES resources (org_id, id) DEFERRABLE",
+        )],
+        [(
+            "FOREIGN KEY (org_id, resource_id) REFERENCES resources (org_id, id)",
+            "FOREIGN KEY (resource_id) REFERENCES resources (id)",
+        )],
+        // A stored grant holding no organization escapes the foreign key.
+        [("org_id UUID NOT NULL,\n", "org_id UUID,\n")],
+        [(
+            "FOR EACH ROW EXECUTE",
+            "FOR EACH ROW WHEN (NEW.grantee <> NEW.org_id) EXECUTE",
+        )],
+    ] {
+        assert_eq!(
+            objects_under(organization_principal(), &edited(&schema, &edits)),
+            reported,
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_trigger_admitting_only_matched_rows_or_none_clears_the_key() {
+    for trigger in [
+        "CREATE FUNCTION authz.grant_matches_resource() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.org_id IS NOT NULL AND EXISTS (SELECT 1 FROM resources resource
+                 WHERE resource.id = NEW.resource_id AND resource.org_id = NEW.org_id) THEN
+                 RETURN NEW;
+             END IF;
+             RAISE EXCEPTION 'grant organization differs from its resource';
+         END
+         $$;",
+        "CREATE FUNCTION authz.grant_matches_resource() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN NULL;
+         END
+         $$;",
+    ] {
+        assert_eq!(
+            narrowed_grants(&format!(
+                "{trigger} CREATE TRIGGER grants_match_resource BEFORE INSERT ON grants
+                     FOR EACH ROW EXECUTE FUNCTION authz.grant_matches_resource();"
+            )),
+            Vec::<String>::new(),
+            "{trigger}"
+        );
+    }
+    // An update leaving the foreign key's columns keeps the stored row's match.
+    assert_eq!(
+        narrowed_grants(&format!(
+            "GRANT UPDATE (grantee) ON grants TO app;
+             CREATE POLICY grants_update ON grants FOR UPDATE TO app
+                 USING (org_id = (SELECT authz.caller_org()))
+                 WITH CHECK (org_id = (SELECT authz.caller_org()));
+             {}",
+            resource_check("", "INSERT", MATCHING_RESOURCE)
+        )),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_unique_index_whose_confined_column_a_trigger_matches_is_clean() {
+    let schema = |trigger: &str| {
+        organization_grants(
+            "resource_id, org_id, grantee",
+            &format!(
+                "CREATE UNIQUE INDEX grants_resource_grantee ON grants (resource_id, grantee);
+                 {trigger}"
+            ),
+        )
+    };
+    assert_eq!(
+        objects_under(organization_principal(), &schema("")),
+        ["grants.grants_resource_grantee"]
+    );
+    assert_eq!(
+        objects_under(
+            organization_principal(),
+            &schema(&resource_check("", "INSERT", MATCHING_RESOURCE))
+        ),
+        Vec::<String>::new()
     );
 }

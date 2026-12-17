@@ -1,6 +1,9 @@
 //! Primary keys strictly containing another unique key, observed through the
 //! public constrainer API.
 
+use crate::common::{
+    MATCHING_RESOURCE, organization_grants, organization_principal, resource_check,
+};
 use crate::rule_findings::findings;
 use sqlippy::prelude::*;
 
@@ -299,5 +302,63 @@ fn a_primary_key_with_no_narrower_unique_key_passes() {
         "CREATE TABLE entries (id INT, kind TEXT);",
     ] {
         assert_eq!(reported(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+/// Messages of every finding on [`organization_grants`] keyed by
+/// `(resource_id, org_id, grantee)` under `deployment`, with `extra`
+/// appended and `app` an app role.
+fn organization_findings(deployment: Deployment, extra: &str) -> Vec<String> {
+    let mut constrainer: GenericConstrainer<ParserDB> = SuperkeyPrimaryKey::default().into();
+    constrainer.set_deployment(deployment.with_app_role("app"));
+    findings(
+        &constrainer,
+        "superkey_primary_key",
+        &format!(
+            "CREATE ROLE app; {}",
+            organization_grants("resource_id, org_id, grantee", extra)
+        ),
+    )
+    .into_iter()
+    .map(|(_, _, message)| message)
+    .collect()
+}
+
+#[test]
+fn a_column_whose_removal_lets_a_writer_probe_hidden_rows_stays_in_the_key() {
+    assert_eq!(
+        organization_findings(organization_principal(), ""),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        organization_findings(
+            organization_principal(),
+            &resource_check("SECURITY DEFINER", "INSERT", MATCHING_RESOURCE)
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_column_a_trigger_matches_to_the_referenced_row_is_reported() {
+    for (deployment, extra) in [
+        (
+            organization_principal(),
+            resource_check("", "INSERT", MATCHING_RESOURCE),
+        ),
+        // The wider key already tells the writer as much.
+        (
+            Deployment::default(),
+            "CREATE POLICY grants_hidden ON grants AS RESTRICTIVE FOR SELECT TO app USING (false);"
+                .to_owned(),
+        ),
+    ] {
+        let messages = organization_findings(deployment, &extra);
+        assert_eq!(messages.len(), 1, "{extra}");
+        assert!(
+            messages[0].contains("'org_id' fixed by (resource_id) through 'resources'"),
+            "{}",
+            messages[0]
+        );
     }
 }

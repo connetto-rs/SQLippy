@@ -15,6 +15,8 @@ use crate::{
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
+use super::unique_key_existence_oracle::{Probe, kept_keys, probes};
+
 rule_definition!(
     /// Struct defining a rule that reports a primary key strictly containing
     /// another unique key of the same table, or holding a column the other
@@ -33,6 +35,15 @@ rule_definition!(
     /// identical values as equal. A deferrable foreign key fixes the column
     /// once it is checked, which the finding states. Several fixed columns
     /// are removed one at a time, each fixed by the columns still left.
+    ///
+    /// The foreign key fixes the column of a row being written only once it
+    /// is checked, after PostgreSQL checks unique keys. A column stays in the
+    /// key when the narrowed key would let a client role learn whether a row
+    /// it cannot read holds it, through a role and command the primary key
+    /// does not, as
+    /// [`UniqueKeyExistenceOracle`](crate::prelude::UniqueKeyExistenceOracle)
+    /// decides, which a `BEFORE` row trigger matching the column to the
+    /// referenced row averts.
     ///
     /// # Example
     ///
@@ -124,11 +135,12 @@ struct Determined<'db, DB: DatabaseLike> {
 /// The first column of `key` that the rest of `key` fixes through one of
 /// `references`, whose pair maps the column outside a unique key of the
 /// referenced table while pairs from the rest of `key` reach every column of
-/// that unique key.
+/// that unique key, and whose removal `admits` accepts for the narrowed key.
 fn determined<'db, DB: DatabaseLike>(
     references: &[CheckedReference<'db, DB>],
     key: &[&'db DB::Column],
-) -> Option<Determined<'db, DB>> {
+    mut admits: impl FnMut(&[&'db DB::Column]) -> Result<bool, LookupError>,
+) -> Result<Option<Determined<'db, DB>>, LookupError> {
     for reference in references {
         for &(column, target) in &reference.pairs {
             if !key.contains(&column) {
@@ -154,17 +166,36 @@ fn determined<'db, DB: DatabaseLike>(
                         .iter()
                         .any(|&(host, parent)| parent == *referenced && determinant.contains(&host))
                 });
-                if covered {
-                    return Some(Determined {
+                if !covered {
+                    continue;
+                }
+                let narrowed: Vec<&DB::Column> =
+                    key.iter().copied().filter(|&kept| kept != column).collect();
+                if admits(&narrowed)? {
+                    return Ok(Some(Determined {
                         column,
                         determinant,
                         foreign_key: reference.foreign_key,
-                    });
+                    }));
                 }
             }
         }
     }
-    None
+    Ok(None)
+}
+
+/// Whether `narrowed` probes no hidden row through a role and command that
+/// `wide` does not already.
+fn opens_nothing(narrowed: &[Probe], wide: &[Probe]) -> bool {
+    narrowed.iter().all(|probe| {
+        wide.iter().any(|known| {
+            known.role == probe.role
+                && probe
+                    .commands
+                    .iter()
+                    .all(|command| known.commands.contains(command))
+        })
+    })
 }
 
 /// The columns of `columns`, comma separated.
@@ -213,9 +244,23 @@ impl<DB: DatabaseLike> SuperkeyPrimaryKey<DB> {
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
         let references = checked_references(database, table, primary_key)?;
+        let deployment = reporter.deployment();
+        let mut probed = None;
         let mut key = primary_key.to_vec();
         let mut removed = Vec::new();
-        while let Some(found) = determined(&references, &key) {
+        while let Some(found) = determined(&references, &key, |narrowed| {
+            let (kept, wide) = if let Some(probed) = &probed {
+                probed
+            } else {
+                let kept = kept_keys(database, table)?;
+                let wide = probes(database, deployment, table, primary_key, true, &kept)?;
+                probed.insert((kept, wide))
+            };
+            Ok(opens_nothing(
+                &probes(database, deployment, table, narrowed, true, kept)?,
+                wide,
+            ))
+        })? {
             key.retain(|&column| column != found.column);
             removed.push(found);
         }

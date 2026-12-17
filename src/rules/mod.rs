@@ -157,6 +157,7 @@ mod statement_support;
 mod trigger_support;
 mod type_support;
 mod typed_site_support;
+mod verified_column_support;
 mod volatility_support;
 mod walk_support;
 mod walked_relation_support;
