@@ -6,6 +6,8 @@ mod schema_change_in_function;
 pub use schema_change_in_function::SchemaChangeInFunction;
 mod definer_without_search_path;
 pub use definer_without_search_path::DefinerWithoutSearchPath;
+mod definer_without_owner;
+pub use definer_without_owner::DefinerWithoutOwner;
 mod definer_temporary_schema_not_last;
 pub use definer_temporary_schema_not_last::DefinerTemporarySchemaNotLast;
 mod definer_path_creatable_schema;

@@ -56,6 +56,7 @@ rule_icons! {
     "restrictive_without_permissive" => FaPersonCircleXmark,
     "definer_temporary_schema_not_last" => FaHourglassEnd,
     "definer_without_search_path" => FaSignsPost,
+    "definer_without_owner" => FaCrown,
     "invoker_without_search_path" => FaSignsPost,
     "function_without_safe_search_path" => FaSignsPost,
     "unqualified_name_under_unsafe_search_path" => FaSignsPost,
