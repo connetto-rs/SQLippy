@@ -11,7 +11,7 @@ use sqlparser::ast::{
     ArgMode, ContextModifier, CreateAggregateArgs, CreateFunction, CreateFunctionBody,
     CreateProcedureBody, DataType, DiscardObject, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionDefinitionSetParam, FunctionSetValue, Ident, ObjectName,
-    ObjectNamePart, OperateFunctionArg, Reset, SchemaName, Set, Statement, Value, Visitor,
+    ObjectNamePart, OperateFunctionArg, ResetConfig, SchemaName, Set, Statement, Value, Visitor,
 };
 
 use super::expression_site_support::parse_body;
@@ -38,7 +38,12 @@ fn string_literal(expression: &Expr) -> Option<&str> {
     let Expr::Value(literal) = expression else {
         return None;
     };
-    match &literal.value {
+    string_value(&literal.value)
+}
+
+/// The text of a string `value`, or `None` for a value that is no string.
+pub(crate) fn string_value(value: &Value) -> Option<&str> {
+    match value {
         Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => Some(text),
         Value::DollarQuotedString(text) => Some(&text.value),
         _ => None,
@@ -603,9 +608,11 @@ impl ScriptState {
             }
             Statement::Reset(reset)
                 if match &reset.reset {
-                    Reset::ALL => true,
-                    Reset::ConfigurationParameter(name) => is_search_path(name),
-                    Reset::SessionAuthorization => false,
+                    ResetConfig::ALL => true,
+                    ResetConfig::ConfigName(name) => is_search_path(name),
+                    ResetConfig::TimeZone
+                    | ResetConfig::TransactionIsolationLevel
+                    | ResetConfig::SessionAuthorization => false,
                 } =>
             {
                 self.set_path(false, false);

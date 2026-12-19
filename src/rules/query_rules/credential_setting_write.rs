@@ -5,7 +5,8 @@ use std::ops::ControlFlow;
 use sql_traits::{traits::DatabaseLike, utils::walk::walk};
 use sqlparser::{
     ast::{
-        DiscardObject, Expr, Function, ObjectName, Reset, ResetStatement, Set, Statement, Visitor,
+        DiscardObject, Expr, Function, ObjectName, ResetConfig, ResetStatement, Set, Statement,
+        Visitor,
     },
     keywords::Keyword,
     tokenizer::{Token, Word},
@@ -113,9 +114,11 @@ impl Sought for Credentials {
         match statement {
             Statement::Set(Set::SingleAssignment { variable, .. })
             | Statement::Reset(ResetStatement {
-                reset: Reset::ConfigurationParameter(variable),
+                reset: ResetConfig::ConfigName(variable),
             }) => self.key(&setting_name(variable)),
-            Statement::Reset(ResetStatement { reset: Reset::ALL })
+            Statement::Reset(ResetStatement {
+                reset: ResetConfig::ALL,
+            })
             | Statement::Discard {
                 object_type: DiscardObject::ALL,
             } => Some(Write::All),

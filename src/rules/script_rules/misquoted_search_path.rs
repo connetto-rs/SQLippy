@@ -2,15 +2,15 @@
 
 use sql_traits::traits::DatabaseLike;
 use sqlparser::ast::{
-    AlterFunctionAction, AlterFunctionOperation, AlterRoleOperation, Expr, FunctionSetValue, Set,
-    SetConfigValue, Statement,
+    AlterFunctionAction, AlterFunctionOperation, AlterRoleOperation, ConfigurationSet, Expr,
+    FunctionSetValue, Set, Statement,
 };
 
 use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::script_support::{is_search_path, misquoted_path},
+    rules::script_support::{is_search_path, misquoted_path, string_value},
     traits::{Constrainer, GenericConstrainer, Reporter, ScriptRule},
 };
 
@@ -86,14 +86,23 @@ fn misquoted_values(statement: &Statement) -> Vec<&str> {
             _ => Vec::new(),
         },
         Statement::AlterRole {
-            operation:
-                AlterRoleOperation::Set {
-                    config_name,
-                    config_value: SetConfigValue::Value(value),
-                    ..
-                },
+            operation: AlterRoleOperation::Set { config, .. },
             ..
-        } if is_search_path(config_name) => vec![std::slice::from_ref(value)],
+        } => match config {
+            ConfigurationSet::Parameter(param) if is_search_path(&param.name) => {
+                match &param.value {
+                    FunctionSetValue::Values(values) => vec![values.as_slice()],
+                    _ => Vec::new(),
+                }
+            }
+            ConfigurationSet::Schema(schema) => {
+                return string_value(&schema.value)
+                    .filter(|name| name.contains(','))
+                    .into_iter()
+                    .collect();
+            }
+            _ => Vec::new(),
+        },
         _ => Vec::new(),
     };
     values.into_iter().filter_map(misquoted_path).collect()

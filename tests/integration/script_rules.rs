@@ -340,13 +340,17 @@ fn a_misquoted_path_is_reported_where_it_is_set() {
         "SET search_path = 'pg_catalog, pg_temp';",
         "CREATE FUNCTION f() RETURNS INT LANGUAGE sql SET search_path = \"pg_catalog, pg_temp\" AS 'SELECT 1';",
         "CREATE ROLE r; ALTER ROLE r SET search_path = \"pg_catalog, pg_temp\";",
+        "CREATE ROLE r; ALTER ROLE r SET SCHEMA 'pg_catalog, pg_temp';",
     ] {
         assert_eq!(findings(sql), ["\"pg_catalog, pg_temp\""], "{sql}");
     }
-    assert_eq!(
-        findings("SET search_path = \"app\", pg_temp;"),
-        Vec::<String>::new()
-    );
+    for sql in [
+        "SET search_path = \"app\", pg_temp;",
+        "ALTER ROLE ALL SET search_path = \"$user\", public, postgis;",
+        "CREATE ROLE r; ALTER ROLE r SET SCHEMA 'app';",
+    ] {
+        assert_eq!(findings(sql), Vec::<String>::new(), "{sql}");
+    }
 }
 
 #[test]
