@@ -10158,6 +10158,16 @@ fn the_default_constrainer_runs_the_function_rules_at_their_group_levels() {
                 "doc_count()".to_owned()
             ),
             (
+                "definer_without_owner".to_owned(),
+                Level::Warn,
+                "doc_count()".to_owned()
+            ),
+            (
+                "definer_without_owner".to_owned(),
+                Level::Warn,
+                "unpinned()".to_owned()
+            ),
+            (
                 "definer_without_search_path".to_owned(),
                 Level::Deny,
                 "unpinned()".to_owned()
