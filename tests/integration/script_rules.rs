@@ -348,6 +348,8 @@ fn a_misquoted_path_is_reported_where_it_is_set() {
         "SET search_path = \"app\", pg_temp;",
         "ALTER ROLE ALL SET search_path = \"$user\", public, postgis;",
         "CREATE ROLE r; ALTER ROLE r SET SCHEMA 'app';",
+        "CREATE ROLE r; ALTER ROLE r SET search_path TO DEFAULT;",
+        "CREATE ROLE r; ALTER ROLE r SET TIME ZONE 'UTC';",
     ] {
         assert_eq!(findings(sql), Vec::<String>::new(), "{sql}");
     }
