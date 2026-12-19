@@ -149,3 +149,59 @@ fn the_rule_is_inactive_until_a_cluster_bootstrap_is_declared() {
             .is_ok()
     );
 }
+
+/// A live server read once after the bootstrap and again after the
+/// migrations reports what the migrations changed.
+#[test]
+fn a_live_cluster_read_before_the_migrations_is_the_bootstrap() {
+    use diesel::{PgConnection, connection::SimpleConnection};
+    use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder};
+
+    fn read(connection: &mut PgConnection) -> PgDieselDatabase {
+        PgDieselDatabase::try_from(
+            PgDieselDatabaseBuilder::default()
+                .connection(connection)
+                .catalog("catalog")
+                .schema("public"),
+        )
+        .expect("live catalog loads")
+    }
+
+    let (_container, mut connection) = crate::live_catalog::postgres();
+    connection
+        .batch_execute(BOOTSTRAP)
+        .expect("bootstrap applies");
+    let cluster = read(&mut connection);
+    connection
+        .batch_execute(
+            "CREATE TABLE documents (id INT PRIMARY KEY);
+             GRANT SELECT ON documents TO authenticated;
+             CREATE ROLE reporting NOLOGIN;
+             ALTER ROLE anon BYPASSRLS;
+             GRANT authenticated TO reporting;
+             ALTER ROLE anon SET statement_timeout = '1s';",
+        )
+        .expect("migration applies");
+    let mut constrainer: GenericConstrainer<PgDieselDatabase> =
+        RoleDefinedInSchema::default().into();
+    constrainer.set_rule_level("role_defined_in_schema", Level::Warn);
+    constrainer.set_deployment(Deployment::default().with_cluster_bootstrap(&cluster));
+    let mut objects: Vec<String> = constrainer
+        .diagnostics(&read(&mut connection))
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected failure: {other}"),
+        })
+        .collect();
+    objects.sort();
+    assert_eq!(
+        objects,
+        [
+            "anon",
+            "anon SET statement_timeout",
+            "authenticated TO reporting",
+            "reporting",
+        ]
+    );
+}

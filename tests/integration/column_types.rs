@@ -108,7 +108,7 @@ fn casts_calls_and_declared_types_elsewhere_are_reported() {
              CREATE TABLE t (at TIMESTAMPTZ DEFAULT now()::timestamptz(0), lunch TIME DEFAULT CURRENT_TIME,
                amount NUMERIC CHECK (amount::money > 0::money));
              ALTER TABLE t ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY p ON t USING (at > '2020-01-01'::timestamp);
+             CREATE POLICY p ON t USING (at > now()::timestamp);
              CREATE VIEW v AS SELECT at::date, '{}'::json AS doc, '{}'::json[] AS docs, now()::timetz AS clock FROM t;
              CREATE MATERIALIZED VIEW mv AS SELECT CAST(at AS TIMESTAMP) FROM t;
              CREATE FUNCTION f(x CHAR(3)) RETURNS JSON LANGUAGE sql
@@ -213,4 +213,32 @@ fn the_default_constrainer_applies_each_group() {
             ("json_type".to_owned(), Level::Warn),
         ]
     );
+}
+
+/// PostgreSQL stores every literal of a policy cast to the type it read it
+/// as, so a live catalog reports the cast of an expression and leaves the
+/// literal to the column it is compared with.
+#[test]
+fn a_live_policy_reports_expression_casts_and_not_literal_casts() {
+    use pg_diesel::PgDieselDatabase;
+
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        "CREATE TABLE t (at TIMESTAMP, zoned TIMESTAMPTZ);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY literal ON t USING (at > '2020-01-01');
+         CREATE POLICY expression ON t USING (zoned::timestamp > now()::timestamp);",
+    );
+    let constrainer: GenericConstrainer<PgDieselDatabase> =
+        TimestampWithoutTimeZone::default().into();
+    let mut found: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected failure: {other}"),
+        })
+        .collect();
+    found.sort();
+    assert_eq!(found, ["t.at", "t.expression", "t.expression"]);
 }
