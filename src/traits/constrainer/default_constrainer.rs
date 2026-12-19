@@ -19,7 +19,7 @@ use crate::{
         CurrentTimeEquality, DeadBranch, DeadPermissivePolicy, DecidedBranch,
         DeferredCheckDeletedRow, DefinerMaintainedColumnClientWritable, DefinerPathCreatableSchema,
         DefinerSchemaWithoutDefaultRevoke, DefinerTakesActingUser, DefinerTemporarySchemaNotLast,
-        DefinerWithoutSearchPath, DenyListPolicy, DiscardedTypeModifier,
+        DefinerWithoutOwner, DefinerWithoutSearchPath, DenyListPolicy, DiscardedTypeModifier,
         DistinctOverReferencedSide, DuplicateCheck, DuplicateColumnAssignment, DuplicateColumnDoc,
         DuplicateColumnNameInExtensionGraph, DuplicateConstraintDoc, DuplicateForeignKey,
         DuplicateFunctionDoc, DuplicateIndex, DuplicatePolicy, DuplicateTableDoc,
@@ -171,10 +171,11 @@ impl<DB: DatabaseLike + 'static> Default for DefaultConstrainer<DB> {
             constrainer.register_foreign_key_rule_with_floor(rule, Level::Allow);
         }
         register_schema_rules(&mut constrainer);
-        let function_rules: [Box<dyn FunctionRule<Database = DB>>; 24] = [
+        let function_rules: [Box<dyn FunctionRule<Database = DB>>; 25] = [
             Box::new(ImpureImmutableFunction::default()),
             Box::new(WritingNonVolatileFunction::default()),
             Box::new(DefinerWithoutSearchPath::default()),
+            Box::new(DefinerWithoutOwner::default()),
             Box::new(InvokerWithoutSearchPath::default()),
             Box::new(FunctionWithoutSafeSearchPath::default()),
             Box::new(DefinerTemporarySchemaNotLast::default()),

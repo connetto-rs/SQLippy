@@ -40,6 +40,7 @@ mod definer_creatable_schemas;
 mod definer_default_privileges;
 mod definer_functions;
 mod definer_maintained_columns;
+mod definer_owners;
 mod discarded_type_modifiers;
 mod documentation;
 mod duplicate_column_assignments;
