@@ -11,13 +11,13 @@ use crate::{
         AutovacuumDisabledTable, BeforeTriggerWritesOtherTable, BinarySendFailure,
         BlankPaddedCharacter, BooleanStateWithoutTime, CascadeIntoRowLevelSecurityTable,
         CaseSensitiveEmail, CaseWithoutMatch, CatalogNameAsText, ChildWithoutRowLevelSecurity,
-        ClientChosenTimestamp, ClientRoleBypassesRowLevelSecurity, ClientWrittenCounterKey,
-        ClientWrittenScaledNumeric, ClosedSetAsText, ComputedFloatEquality,
-        ConditionalCreationWithoutTrustedSchema, ContradictoryChecks, CopiedColumnThroughSuperkey,
-        CorrelatedPolicySubquery, CredentialFreeWrite, CredentialPatternPolicy,
-        CredentialSettingWrite, CrossTenantCap, CteShadowsRelation, CurrentTimeEquality,
-        DeadBranch, DeadPermissivePolicy, DecidedBranch, DeferredCheckDeletedRow,
-        DefinerMaintainedColumnClientWritable, DefinerPathCreatableSchema,
+        ClientChosenTimestamp, ClientRoleBypassesRowLevelSecurity, ClientRoleTimeZone,
+        ClientWrittenCounterKey, ClientWrittenScaledNumeric, ClosedSetAsText,
+        ComputedFloatEquality, ConditionalCreationWithoutTrustedSchema, ContradictoryChecks,
+        CopiedColumnThroughSuperkey, CorrelatedPolicySubquery, CredentialFreeWrite,
+        CredentialPatternPolicy, CredentialSettingWrite, CrossTenantCap, CteShadowsRelation,
+        CurrentTimeEquality, DeadBranch, DeadPermissivePolicy, DecidedBranch,
+        DeferredCheckDeletedRow, DefinerMaintainedColumnClientWritable, DefinerPathCreatableSchema,
         DefinerSchemaWithoutDefaultRevoke, DefinerTakesActingUser, DefinerTemporarySchemaNotLast,
         DefinerWithoutSearchPath, DenyListPolicy, DiscardedTypeModifier,
         DistinctOverReferencedSide, DuplicateCheck, DuplicateColumnAssignment, DuplicateColumnDoc,
@@ -364,7 +364,7 @@ fn register_query_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCon
     reason = "one registration line per built-in schema rule"
 )]
 fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericConstrainer<DB>) {
-    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 107] = [
+    let schema_rules: [Box<dyn SchemaRule<Database = DB>>; 108] = [
         Box::new(DuplicateIndex::default()),
         Box::new(NullableConcatenation::default()),
         Box::new(RedundantTerm::default()),
@@ -437,6 +437,7 @@ fn register_schema_rules<DB: DatabaseLike + 'static>(constrainer: &mut GenericCo
         Box::new(OwnerRightsView::default()),
         Box::new(ClientRoleBypassesRowLevelSecurity::default()),
         Box::new(SettableMembershipInBypassingRole::default()),
+        Box::new(ClientRoleTimeZone::default()),
         Box::new(RoleDefinedInSchema::default()),
         Box::new(GrantOptionToClientRole::default()),
         Box::new(SelfAssertedClaimPolicy::default()),

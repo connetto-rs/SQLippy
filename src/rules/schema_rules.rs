@@ -105,6 +105,8 @@ mod client_role_bypass;
 pub use client_role_bypass::{
     ClientRoleBypassesRowLevelSecurity, SettableMembershipInBypassingRole,
 };
+mod client_role_time_zone;
+pub use client_role_time_zone::ClientRoleTimeZone;
 mod unused_cte;
 pub use unused_cte::UnusedCte;
 mod cte_shadows_relation;

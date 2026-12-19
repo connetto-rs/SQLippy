@@ -18,6 +18,7 @@ mod catalog_checks;
 mod catalogue_objects;
 mod client_chosen_timestamps;
 mod client_grants;
+mod client_role_time_zones;
 mod closed_domains;
 mod cluster_roles;
 mod column_types;

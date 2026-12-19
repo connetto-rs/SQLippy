@@ -24,9 +24,9 @@ use dioxus_free_icons::icons::fa_solid_icons::{
     FaShieldHalved, FaShuffle, FaSignature, FaSignsPost, FaSitemap, FaSkull, FaSliders,
     FaSnowflake, FaSort, FaSpellCheck, FaSquareMinus, FaSquareRootVariable, FaStopwatch, FaSyringe,
     FaTable, FaTableList, FaTag, FaTags, FaTextHeight, FaTextWidth, FaThumbtack, FaToggleOff,
-    FaTowerBroadcast, FaTrashCan, FaTriangleExclamation, FaUnderline, FaUserCheck, FaUserGear,
-    FaUserNinja, FaUserPen, FaUserSlash, FaUserTag, FaUsers, FaWandMagicSparkles, FaWater,
-    FaWaterLadder,
+    FaTowerBroadcast, FaTrashCan, FaTriangleExclamation, FaUnderline, FaUserCheck, FaUserClock,
+    FaUserGear, FaUserNinja, FaUserPen, FaUserSlash, FaUserTag, FaUsers, FaWandMagicSparkles,
+    FaWater, FaWaterLadder,
 };
 
 /// Defines `RuleIcon`, rendering the icon each listed rule name maps to, and
@@ -139,6 +139,7 @@ rule_icons! {
     "role_defined_in_schema" => FaServer,
     "session_time_zone_dependence" => FaEarthEurope,
     "settable_membership_in_bypassing_role" => FaPeopleArrowsLeftRight,
+    "client_role_time_zone" => FaUserClock,
     "subject_settable_attribute" => FaSliders,
     "authority_attribute_writable_below_threshold" => FaSliders,
     "cross_tenant_cap" => FaSliders,
