@@ -375,6 +375,7 @@ fn the_default_constrainer_runs_the_grant_rules_at_their_group_levels() {
             "unscoped_unique_constraint_on_row_level_security_table",
             "client_role_bypasses_row_level_security",
             "settable_membership_in_bypassing_role",
+            "client_role_time_zone",
             "self_asserted_claim_policy",
             "self_granting_write",
             "subject_settable_attribute",
