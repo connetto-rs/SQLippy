@@ -158,7 +158,7 @@ fn the_standard_form_and_other_subqueries_are_not_reported() {
 }
 
 #[test]
-fn spellings_are_reported_wherever_the_schema_writes_them() {
+fn spellings_are_reported_in_text_bodies_and_not_in_printed_sites() {
     assert_eq!(
         schema_messages(
             "CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT ids(owner));
@@ -174,19 +174,7 @@ fn spellings_are_reported_wherever_the_schema_writes_them() {
         ),
         [
             format!(
-                "View 'v' uses `id IN (SELECT ids(owner))` in place of `id IN (SELECT * FROM ids(owner))`, {PROBLEM}."
-            ),
-            format!(
-                "Materialized view 'mv' uses `id IN (SELECT ids(owner))` in place of `id IN (SELECT * FROM ids(owner))`, {PROBLEM}."
-            ),
-            format!(
-                "Policy 'p' on 't' uses `id IN (SELECT ids(owner))` in place of `id IN (SELECT * FROM ids(owner))` in its USING clause, {PROBLEM}."
-            ),
-            format!(
                 "Function 'f()' uses `id IN (SELECT ids(owner))` in place of `id IN (SELECT * FROM ids(owner))`, {PROBLEM}."
-            ),
-            format!(
-                "Function 'g(INT)' uses `y IN (SELECT ids(y))` in place of `y IN (SELECT * FROM ids(y))`, {PROBLEM}."
             ),
             format!(
                 "Function 'h(INT)' uses `y IN (SELECT ids(y))` in place of `y IN (SELECT * FROM ids(y))`, {PROBLEM}."

@@ -12,7 +12,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        expression_site_support::{ExpressionFinder, check_schema, check_statement},
+        expression_site_support::{ExpressionFinder, check_statement, check_text_bodies},
         set_call_support::{SetCall, bare_select, item_expression},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -28,9 +28,11 @@ use crate::{
 /// order, one naming them out of order with the tested row reordered to
 /// match, and one naming only some of them with the columns it leaves
 /// untested. A list computing a value from a column is not reported. The
-/// rule reads views, materialized views, policies, SQL and PL/pgSQL
-/// function bodies and, as a query rule, statements, and does not run on
-/// SQLite, which has no set-returning functions of its own.
+/// rule reads SQL and PL/pgSQL function bodies written as text and, as a
+/// query rule, statements. Views, policies, checks and the bodies
+/// PostgreSQL binds at creation reach a catalog as the server prints them,
+/// so their spelling is not the author's and is not read. The rule does not
+/// run on SQLite, which has no set-returning functions of its own.
 ///
 /// # Example
 ///
@@ -42,12 +44,14 @@ use crate::{
 /// let schema = "CREATE TABLE t (id INT);
 ///     CREATE FUNCTION ids() RETURNS SETOF INT LANGUAGE sql AS $$ SELECT 1 $$;";
 /// let selected = ParserDB::parse(&PostgreSqlDialect {}, &format!(
-///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT ids());"
+///     "{schema} CREATE FUNCTION f() RETURNS SETOF INT LANGUAGE sql
+///         AS $$ SELECT id FROM t WHERE id IN (SELECT ids()) $$;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&selected).is_err());
 /// let standard = ParserDB::parse(&PostgreSqlDialect {}, &format!(
-///     "{schema} CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT * FROM ids());"
+///     "{schema} CREATE FUNCTION f() RETURNS SETOF INT LANGUAGE sql
+///         AS $$ SELECT id FROM t WHERE id IN (SELECT * FROM ids()) $$;"
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&standard).is_ok());
@@ -239,7 +243,7 @@ impl<DB: DatabaseLike> SchemaRule for SetCallSpelling<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_schema(&Finder, database, reporter)
+        check_text_bodies(&Finder, database, reporter)
     }
 }
 

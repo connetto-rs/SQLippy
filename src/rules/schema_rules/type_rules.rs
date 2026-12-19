@@ -162,7 +162,9 @@ const WIKI: Option<&str> = Some("https://wiki.postgresql.org/wiki/Don%27t_Do_Thi
 
 type_rule!(
     /// Struct defining a rule that reports `timestamp` without time zone,
-    /// in column, domain and function types and in casts.
+    /// in column, domain and function types and in casts. A literal's cast in
+    /// a policy clause is not reported, since PostgreSQL stores every literal
+    /// there cast to the type it read it as.
     ///
     /// The rule does not run on SQLite, which stores timestamp text without time-zone conversion.
     ///

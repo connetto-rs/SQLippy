@@ -11,8 +11,12 @@ use sqlparser::ast::{BinaryOperator, Expr, Visitor};
 use crate::{
     deployment::{Declaration, Deployment},
     engine::Engine,
-    error::{Interruption, PolicyClause, PolicySite},
+    error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::{
+        function_reach_support::calls_catalog, ladder_support::listed_arguments,
+        policy_support::walked_clauses,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -25,8 +29,12 @@ use crate::{
 /// clause is judged with its subqueries, and the credential may stand under
 /// casts or parentheses. The negated forms are not reported, since a wildcard
 /// there hides rows, nor a credential on the matched side or passed through a
-/// function first, such as one escaping its wildcards. The rule is inactive
-/// until the deployment declares a credential.
+/// function first, such as one escaping its wildcards. The clause judged is
+/// the one PostgreSQL stores, which spells `LIKE` and `ILIKE` as `~~` and
+/// `~~*`, `SIMILAR TO` as `~` over `similar_to_escape`, and an `ESCAPE`
+/// clause of `LIKE` as `like_escape`, so a credential is declared the way the
+/// stored clause spells it. The rule is inactive until the deployment
+/// declares a credential.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
@@ -120,6 +128,23 @@ impl CredentialPatterns<'_> {
     }
 }
 
+/// The pattern under the call PostgreSQL stores an `ESCAPE` clause or a
+/// `SIMILAR TO` pattern as, `like_escape` under `~~` and `~~*` and
+/// `similar_to_escape` under `~`, or `pattern` itself.
+fn escaped<'e>(operator: &BinaryOperator, pattern: &'e Expr) -> &'e Expr {
+    let escape = match operator {
+        BinaryOperator::PGLikeMatch | BinaryOperator::PGILikeMatch => "like_escape",
+        BinaryOperator::PGRegexMatch => "similar_to_escape",
+        _ => return pattern,
+    };
+    match pattern {
+        Expr::Function(call) if calls_catalog(call, escape) => listed_arguments(call)
+            .and_then(|arguments| arguments.first().copied())
+            .unwrap_or(pattern),
+        _ => pattern,
+    }
+}
+
 impl Visitor for CredentialPatterns<'_> {
     type Break = ();
 
@@ -140,12 +165,20 @@ impl Visitor for CredentialPatterns<'_> {
             ..
         }
         | Expr::BinaryOp {
-            op: BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexIMatch,
+            op:
+                BinaryOperator::PGRegexMatch
+                | BinaryOperator::PGRegexIMatch
+                | BinaryOperator::PGLikeMatch
+                | BinaryOperator::PGILikeMatch,
             right: pattern,
             ..
         }) = expr
         else {
             return ControlFlow::Continue(());
+        };
+        let pattern = match expr {
+            Expr::BinaryOp { op, .. } => escaped(op, pattern),
+            _ => pattern,
         };
         if self.is_credential(pattern) {
             self.found.push(expr.to_string());
@@ -166,10 +199,7 @@ impl<DB: DatabaseLike> TableRule for CredentialPatternPolicy<DB> {
         for policy in table.policies(database)? {
             let mut sites: Vec<PolicySite<DB>> = Vec::new();
             let mut matches = Vec::new();
-            for (clause, expression) in [
-                (PolicyClause::Using, policy.written_using(database)?),
-                (PolicyClause::WithCheck, policy.written_check(database)?),
-            ] {
+            for (clause, expression) in walked_clauses(database, policy)? {
                 let Some(expression) = expression else {
                     continue;
                 };

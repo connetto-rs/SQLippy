@@ -411,7 +411,10 @@ impl Deployment {
     ///
     /// A schema checked under this declaration is the bootstrap followed by
     /// the database-local schema, so the rules resolving roles see the
-    /// cluster's roles.
+    /// cluster's roles. On a live server `cluster` is a catalog read after
+    /// the bootstrap and before the migrations, on the server the schema is
+    /// then read from, since roles belong to the whole server and a read
+    /// after the migrations already holds the roles they create.
     ///
     /// # Example
     ///

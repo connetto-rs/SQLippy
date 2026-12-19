@@ -109,3 +109,66 @@ fn other_uses_of_the_credential_are_not_reported() {
         assert_eq!(messages(&clause), Vec::<String>::new(), "{clause}");
     }
 }
+
+/// PostgreSQL stores `LIKE`, `ILIKE`, `SIMILAR TO` and `ESCAPE` as operators
+/// and calls, which a live catalog hands back, and the negated forms stay
+/// unreported there.
+#[test]
+fn stored_spellings_of_a_live_catalog_are_reported() {
+    use pg_diesel::PgDieselDatabase;
+
+    const STORED_EMAIL: &str = "current_setting('app.email'::TEXT, true)";
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        &format!(
+            "CREATE TABLE docs (owner_email TEXT);
+             CREATE POLICY a ON docs USING (owner_email LIKE {EMAIL});
+             CREATE POLICY b ON docs USING (owner_email ILIKE {EMAIL});
+             CREATE POLICY c ON docs USING (owner_email SIMILAR TO {EMAIL});
+             CREATE POLICY d ON docs USING (owner_email LIKE {EMAIL} ESCAPE '#');
+             CREATE POLICY e ON docs USING (owner_email SIMILAR TO {EMAIL} ESCAPE '#');
+             CREATE POLICY f ON docs USING (owner_email ~* {EMAIL});
+             CREATE POLICY g ON docs USING (owner_email NOT LIKE {EMAIL});
+             CREATE POLICY h ON docs USING (owner_email NOT ILIKE {EMAIL});
+             CREATE POLICY i ON docs USING (owner_email NOT SIMILAR TO {EMAIL});"
+        ),
+    );
+    let mut constrainer: GenericConstrainer<PgDieselDatabase> =
+        CredentialPatternPolicy::default().into();
+    constrainer.set_deployment(
+        Deployment::default()
+            .with_credential(STORED_EMAIL)
+            .expect("credential parses"),
+    );
+    let mut found: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.message().to_owned(),
+            other => panic!("unexpected failure {other}"),
+        })
+        .collect();
+    found.sort();
+    let expected: Vec<String> = [
+        ("a", format!("owner_email ~~ {STORED_EMAIL}")),
+        ("b", format!("owner_email ~~* {STORED_EMAIL}")),
+        ("c", format!("owner_email ~ similar_to_escape({STORED_EMAIL})")),
+        (
+            "d",
+            format!("owner_email ~~ like_escape({STORED_EMAIL}, '#'::TEXT)"),
+        ),
+        (
+            "e",
+            format!("owner_email ~ similar_to_escape({STORED_EMAIL}, '#'::TEXT)"),
+        ),
+        ("f", format!("owner_email ~* {STORED_EMAIL}")),
+    ]
+    .into_iter()
+    .map(|(policy, matched)| {
+        format!(
+            "Policy '{policy}' on 'docs' matches against the credential as a pattern in `{matched}`, so wildcards in the credential match rows meant for other callers."
+        )
+    })
+    .collect();
+    assert_eq!(found, expected);
+}

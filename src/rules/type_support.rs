@@ -10,7 +10,7 @@ use sql_traits::{
     structs::TargetName,
     traits::{
         CheckConstraintLike, ColumnLike, DataTypeLike, DatabaseLike, DomainLike, FunctionLike,
-        PolicyLike, TableLike, UserDefinedTypeLike, ViewLike,
+        TableLike, UserDefinedTypeLike, ViewLike,
     },
     utils::walk::walk,
 };
@@ -23,7 +23,11 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::{deployment::Deployment, error::PolicyClause, rules::grant_support::is_client_written};
+use crate::{
+    deployment::Deployment,
+    error::PolicyClause,
+    rules::{grant_support::is_client_written, policy_support::walked_clauses},
+};
 
 /// A type or temporal construct a type rule reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,19 +206,37 @@ pub(crate) fn cast_applies_modifier(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether `expression`, under parentheses and a sign, is a literal.
+fn is_constant(mut expression: &Expr) -> bool {
+    loop {
+        match expression {
+            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => expression = inner,
+            Expr::Value(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// Collects the flawed casts, typed literals and `CURRENT_TIME` calls of a
 /// node.
 #[derive(Default)]
-struct WrittenTypes(Vec<(TypeFlaw, String)>);
+struct WrittenTypes {
+    found: Vec<(TypeFlaw, String)>,
+    /// Whether the node is a stored policy clause, where PostgreSQL casts
+    /// every literal to the type it read it as, written or not.
+    stored: bool,
+}
 
 impl Visitor for WrittenTypes {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
         match expression {
+            Expr::Cast { expr, .. } if self.stored && is_constant(expr) => {}
+            Expr::TypedString(_) if self.stored => {}
             Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }) => {
                 let written = data_type.to_string();
-                self.0.extend(
+                self.found.extend(
                     written_flaws(data_type)
                         .into_iter()
                         .map(|flaw| (flaw, written.clone())),
@@ -229,7 +251,7 @@ impl Visitor for WrittenTypes {
                         .and_then(|part| part.as_ident())
                         .is_some_and(|ident| ident.value.eq_ignore_ascii_case("current_time")) =>
             {
-                self.0
+                self.found
                     .push((TypeFlaw::TimeWithTimeZone, expression.to_string()));
             }
             _ => {}
@@ -242,7 +264,19 @@ impl Visitor for WrittenTypes {
 fn written_in<V: Walk + ?Sized>(node: &V) -> Vec<(TypeFlaw, String)> {
     let mut found = WrittenTypes::default();
     let _ = walk(node, &mut found);
-    found.0
+    found.found
+}
+
+/// The flawed constructs of a stored policy clause, whose literal casts are
+/// left out because the stored form does not tell them from the type
+/// PostgreSQL gave an uncast literal.
+fn stored_in(clause: &Expr) -> Vec<(TypeFlaw, String)> {
+    let mut found = WrittenTypes {
+        found: Vec::new(),
+        stored: true,
+    };
+    let _ = walk(clause, &mut found);
+    found.found
 }
 
 /// The place a flawed construct sits.
@@ -317,13 +351,10 @@ pub(crate) fn type_uses<'db, DB: DatabaseLike>(
             );
         }
         for policy in table.policies(database)? {
-            for (clause, expression) in [
-                (PolicyClause::Using, policy.written_using(database)?),
-                (PolicyClause::WithCheck, policy.written_check(database)?),
-            ] {
+            for (clause, expression) in walked_clauses(database, policy)? {
                 add(
                     TypeSite::Policy(table, policy, clause),
-                    expression.map_or_default(written_in),
+                    expression.map_or_default(stored_in),
                 );
             }
         }

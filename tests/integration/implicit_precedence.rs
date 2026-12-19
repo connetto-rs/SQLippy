@@ -6,16 +6,12 @@ use sqlparser::dialect::SQLiteDialect;
 
 const SCHEMA: &str = "CREATE TABLE t (a INT, b INT, c INT, x INT, y INT, ts TIMESTAMP);";
 
-/// Returns the messages for a query or a view expression.
-fn messages(expression: &str, view: bool) -> Vec<String> {
+/// Returns the messages for a query filtering on `expression`.
+fn messages(expression: &str) -> Vec<String> {
     let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
     let query = format!("SELECT a FROM t WHERE {expression}");
-    let diagnostics = if view {
-        constrainer.diagnostics(&parse(&format!("{SCHEMA} CREATE VIEW v AS {query}")))
-    } else {
-        constrainer.statement_diagnostics(&parse(SCHEMA), &statement(&query))
-    };
-    diagnostics
+    constrainer
+        .statement_diagnostics(&parse(SCHEMA), &statement(&query))
         .into_iter()
         .map(|error| match error {
             Error::Violation(violation) => violation.message().to_owned(),
@@ -24,9 +20,9 @@ fn messages(expression: &str, view: bool) -> Vec<String> {
         .collect()
 }
 
-/// Mixed operators require grouping in queries and views.
+/// Mixed operators require grouping in statements.
 #[test]
-fn mixed_operators_are_reported_in_queries_and_views() {
+fn mixed_operators_are_reported_in_statements() {
     for expression in [
         "a AND b OR c",
         "a OR b AND c",
@@ -53,12 +49,7 @@ fn mixed_operators_are_reported_in_queries_and_views() {
         "a::TEXT || b::TEXT IS NORMALIZED",
         "a::TEXT || b::TEXT IS NOT NFC NORMALIZED",
     ] {
-        for view in [false, true] {
-            assert!(
-                !messages(expression, view).is_empty(),
-                "{expression}, view={view}"
-            );
-        }
+        assert!(!messages(expression).is_empty(), "{expression}");
     }
 }
 
@@ -112,19 +103,14 @@ fn exempt_layers_and_delimiters_are_accepted() {
         "CAST(a AS INT) + b",
         "a::TEXT COLLATE \"C\" || b::TEXT",
     ] {
-        for view in [false, true] {
-            assert!(
-                messages(expression, view).is_empty(),
-                "{expression}, view={view}"
-            );
-        }
+        assert!(messages(expression).is_empty(), "{expression}");
     }
 }
 
 /// The suggested grouping preserves the parsed expression.
 #[test]
 fn finding_names_both_operators_and_explicit_grouping() {
-    let found = messages("a AND b OR c", false);
+    let found = messages("a AND b OR c");
     assert_eq!(found.len(), 1);
     for fragment in ["`a AND b OR c`", "`AND`", "`OR`", "`(a AND b) OR c`"] {
         assert!(found[0].contains(fragment), "{found:?}");
@@ -134,28 +120,14 @@ fn finding_names_both_operators_and_explicit_grouping() {
 /// Every ungrouped operand of one operator is parenthesized in one suggestion.
 #[test]
 fn one_finding_groups_every_operand() {
-    for view in [false, true] {
-        let found = messages("a AND b OR c AND x", view);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].contains("`(a AND b) OR (c AND x)`"), "{found:?}");
-    }
+    let found = messages("a AND b OR c AND x");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("`(a AND b) OR (c AND x)`"), "{found:?}");
 }
 
-/// SQLite schemas use the grouping produced by their parser.
+/// Text function bodies are read, and the sites a catalog prints are not.
 #[test]
-fn sqlite_schema_reports_mixed_operators() {
-    let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
-    let database = ParserDB::parse(
-        &SQLiteDialect {},
-        "CREATE TABLE t (a INT); CREATE VIEW v AS SELECT 'a' || 1 + 2 FROM t;",
-    )
-    .unwrap();
-    assert_eq!(constrainer.diagnostics(&database).len(), 1);
-}
-
-/// Schema expression sites share the same rule.
-#[test]
-fn schema_expression_sites_require_grouping() {
+fn text_bodies_are_read_and_printed_sites_are_not() {
     let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
     let database = parse(&format!(
         "{SCHEMA}
@@ -166,7 +138,7 @@ fn schema_expression_sites_require_grouping() {
         CREATE FUNCTION g(a INT, b INT, c INT) RETURNS INT LANGUAGE plpgsql AS $$
         BEGIN RETURN a & b + c; END $$;"
     ));
-    assert_eq!(constrainer.diagnostics(&database).len(), 5);
+    assert_eq!(constrainer.diagnostics(&database).len(), 2);
 }
 
 /// SQLite pattern operators and binary `IS` share the comparison exemptions.
@@ -201,16 +173,35 @@ fn sqlite_pattern_operators_follow_comparison_layers() {
                 expected,
                 "{expression}"
             );
-            let view = ParserDB::parse(
-                &SQLiteDialect {},
-                &format!("{SCHEMA} CREATE VIEW v AS {query}"),
-            )
-            .unwrap();
-            assert_eq!(
-                constrainer.diagnostics(&view).len(),
-                expected,
-                "{expression}"
-            );
         }
     }
+}
+
+/// A live catalog hands back views, policies, checks and bound bodies as the
+/// server prints them, so only the text body is read.
+#[test]
+fn a_live_catalog_is_read_in_its_text_bodies_alone() {
+    use pg_diesel::PgDieselDatabase;
+
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        "CREATE TABLE t (a BOOL, b BOOL, c BOOL, CHECK (a AND b OR c));
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON t USING (a AND b OR c);
+         CREATE VIEW v AS SELECT a AND b OR c FROM t;
+         CREATE FUNCTION bound(a BOOL, b BOOL, c BOOL) RETURNS BOOL LANGUAGE sql
+           RETURN a AND b OR c;
+         CREATE FUNCTION text(a BOOL, b BOOL, c BOOL) RETURNS BOOL LANGUAGE sql
+           AS $$ SELECT a AND b OR c $$;",
+    );
+    let constrainer: GenericConstrainer<PgDieselDatabase> = ImplicitPrecedence::default().into();
+    let found: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected failure {other}"),
+        })
+        .collect();
+    assert_eq!(found, ["text(boolean, boolean, boolean)"]);
 }

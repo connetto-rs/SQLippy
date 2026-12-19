@@ -9,7 +9,7 @@ use sqlparser::ast::{BinaryOperator, Expr, Statement, UnaryOperator, Visitor};
 use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::expression_site_support::{ExpressionFinder, check_schema, check_statement},
+    rules::expression_site_support::{ExpressionFinder, check_statement, check_text_bodies},
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 
@@ -30,9 +30,10 @@ use crate::{
 /// delimits, such as a call argument, an `IN` list element or a `CASE`
 /// branch. Two comparisons, as in `a = b = c` or `a IS NULL = b`, are
 /// reported. The grouping judged is the one the schema's parser produced.
-/// The rule reads views, materialized views, policies, table check
-/// constraints, SQL and PL/pgSQL function bodies and, as a query rule,
-/// statements.
+/// The rule reads SQL and PL/pgSQL function bodies written as text and, as
+/// a query rule, statements. Views, policies, checks and the bodies
+/// PostgreSQL binds at creation reach a catalog as the server prints them,
+/// with parentheses of its own, so they are not read.
 ///
 /// # Example
 ///
@@ -43,12 +44,14 @@ use crate::{
 /// let constrainer: GenericConstrainer<ParserDB> = ImplicitPrecedence::default().into();
 /// let implicit = ParserDB::parse(
 ///     &PostgreSqlDialect {},
-///     "CREATE TABLE t (a BOOL, b BOOL, c BOOL); CREATE VIEW v AS SELECT a AND b OR c FROM t;",
+///     "CREATE TABLE t (a BOOL, b BOOL, c BOOL);
+///      CREATE FUNCTION f() RETURNS SETOF BOOL LANGUAGE sql AS $$ SELECT a AND b OR c FROM t $$;",
 /// ).unwrap();
 /// assert!(!constrainer.diagnostics(&implicit).is_empty());
 /// let explicit = ParserDB::parse(
 ///     &PostgreSqlDialect {},
-///     "CREATE TABLE t (a BOOL, b BOOL, c BOOL); CREATE VIEW v AS SELECT (a AND b) OR c FROM t;",
+///     "CREATE TABLE t (a BOOL, b BOOL, c BOOL);
+///      CREATE FUNCTION f() RETURNS SETOF BOOL LANGUAGE sql AS $$ SELECT (a AND b) OR c FROM t $$;",
 /// ).unwrap();
 /// assert!(constrainer.diagnostics(&explicit).is_empty());
 /// ```
@@ -468,7 +471,7 @@ impl<DB: DatabaseLike> SchemaRule for ImplicitPrecedence<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_schema(&Finder, database, reporter)
+        check_text_bodies(&Finder, database, reporter)
     }
 }
 

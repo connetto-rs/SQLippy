@@ -154,27 +154,70 @@ pub(crate) fn check_schema<DB: DatabaseLike>(
             }
         }
     }
-    let functions = database
-        .functions()
-        .filter(|function| function.target_name().schema() != Some("pg_catalog"));
-    for function in functions {
-        let mut found = Vec::new();
-        for statement in body_statements(function) {
-            found.extend(finder.find_in_body(database, function, &statement)?);
-        }
+    for function in user_functions(database) {
+        let mut found = text_body_findings(finder, database, function)?;
         if let Ok(Some(body)) = function.body_expression(database) {
             found.extend(finder.find_in_body(database, function, body.as_ref())?);
         }
-        for (found, _) in found {
-            reporter.function(
-                function,
-                format!(
-                    "Function '{}' uses {found}, {problem}.",
-                    signature(function, database)
-                ),
-                resolution.to_owned(),
-            )?;
-        }
+        report_function(finder, database, function, found, reporter)?;
+    }
+    Ok(())
+}
+
+/// Reports the findings of SQL and PL/pgSQL function bodies written as text,
+/// the one schema site a catalog keeps as written. PostgreSQL prints views,
+/// policies, checks and the bodies it binds at creation from their parsed
+/// form, so their spelling is its own.
+pub(crate) fn check_text_bodies<DB: DatabaseLike>(
+    finder: &impl ExpressionFinder,
+    database: &DB,
+    reporter: &mut Reporter<'_, DB>,
+) -> Result<(), Interruption> {
+    for function in user_functions(database) {
+        let found = text_body_findings(finder, database, function)?;
+        report_function(finder, database, function, found, reporter)?;
+    }
+    Ok(())
+}
+
+/// The functions of `database` outside `pg_catalog`.
+fn user_functions<DB: DatabaseLike>(database: &DB) -> impl Iterator<Item = &DB::Function> {
+    database
+        .functions()
+        .filter(|function| function.target_name().schema() != Some("pg_catalog"))
+}
+
+/// The findings of the statements the text body of `function` runs.
+fn text_body_findings<DB: DatabaseLike>(
+    finder: &impl ExpressionFinder,
+    database: &DB,
+    function: &DB::Function,
+) -> Result<Vec<(String, String)>, LookupError> {
+    let mut found = Vec::new();
+    for statement in body_statements(function) {
+        found.extend(finder.find_in_body(database, function, &statement)?);
+    }
+    Ok(found)
+}
+
+/// Reports each of `found` on `function`.
+fn report_function<DB: DatabaseLike>(
+    finder: &impl ExpressionFinder,
+    database: &DB,
+    function: &DB::Function,
+    found: Vec<(String, String)>,
+    reporter: &mut Reporter<'_, DB>,
+) -> Result<(), Interruption> {
+    for (found, _) in found {
+        reporter.function(
+            function,
+            format!(
+                "Function '{}' uses {found}, {}.",
+                signature(function, database),
+                finder.problem()
+            ),
+            finder.resolution().to_owned(),
+        )?;
     }
     Ok(())
 }
