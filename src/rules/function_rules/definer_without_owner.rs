@@ -1,9 +1,6 @@
 //! Submodule providing the `DefinerWithoutOwner` rule.
 
-use sql_traits::{
-    structs::FunctionKind,
-    traits::{DatabaseLike, FunctionLike},
-};
+use sql_traits::traits::{DatabaseLike, FunctionLike};
 use sqlparser::ast::FunctionSecurity;
 
 use crate::{
@@ -97,19 +94,14 @@ impl<DB: DatabaseLike> FunctionRule for DefinerWithoutOwner<DB> {
         {
             return Ok(());
         }
-        let (noun, command) = if function.kind(database)? == FunctionKind::Procedure {
-            ("procedure", "PROCEDURE")
-        } else {
-            ("function", "FUNCTION")
-        };
         let signature = signature(function, database);
         reporter.function(
             function,
             format!(
-                "`SECURITY DEFINER` {noun} '{signature}' has no owner the schema names, so it runs with the rights of the role the schema runs as."
+                "`SECURITY DEFINER` function '{signature}' has no owner the schema names, so it runs with the rights of the role the schema runs as."
             ),
             format!(
-                "ALTER {command} {signature} OWNER TO a role the schema creates and grants only what the body needs."
+                "ALTER FUNCTION {signature} OWNER TO a role the schema creates and grants only what the body needs."
             ),
         )
     }
