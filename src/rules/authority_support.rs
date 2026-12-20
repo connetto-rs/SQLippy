@@ -38,7 +38,7 @@ pub(crate) struct AuthorityColumns {
 }
 
 /// Whether the expression is a declared credential, parenthesised, cast or
-/// selected alone.
+/// selected alone with or without an alias.
 pub(crate) fn is_credential_value(deployment: &Deployment, expression: &Expr) -> bool {
     match expression {
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => {
@@ -46,7 +46,8 @@ pub(crate) fn is_credential_value(deployment: &Deployment, expression: &Expr) ->
         }
         Expr::Subquery(query) => matches!(query.body.as_ref(), SetExpr::Select(select)
             if select.from.is_empty()
-                && matches!(select.projection.as_slice(), [SelectItem::UnnamedExpr(item)]
+                && matches!(select.projection.as_slice(),
+                    [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }]
                     if is_credential_value(deployment, item))),
         _ => deployment.is_credential(expression),
     }

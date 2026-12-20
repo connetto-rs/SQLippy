@@ -198,3 +198,54 @@ fn the_rule_is_pedantic_and_waits_for_a_credential() {
             .any(|inactive| inactive.rule().name == "definer_takes_acting_user")
     );
 }
+
+/// The objects the rule reports on PostgreSQL 18 read through `pg_diesel`,
+/// for a documents table whose policy holds `clause` and a definer taking
+/// the acting user.
+fn live_reported(clause: &str) -> Vec<String> {
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        &format!(
+            "CREATE ROLE probe_client;
+             CREATE TABLE documents (owner text);
+             ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON documents TO probe_client;
+             CREATE POLICY own ON documents TO probe_client USING ({clause});
+             CREATE FUNCTION user_documents(target_user text) RETURNS SETOF text LANGUAGE sql SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp AS $$ SELECT owner FROM public.documents WHERE owner = target_user $$;
+             GRANT EXECUTE ON FUNCTION user_documents(text) TO probe_client;"
+        ),
+    );
+    let mut constrainer: GenericConstrainer<pg_diesel::PgDieselDatabase> =
+        DefinerTakesActingUser::default().into();
+    constrainer.set_deployment(
+        Deployment::default()
+            .with_app_role("probe_client")
+            .with_credential("current_setting('app.user_id', true)")
+            .expect("credential parses"),
+    );
+    constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected diagnostic {other}"),
+        })
+        .collect()
+}
+
+#[test]
+fn live_postgres_reads_the_credential_postgresql_stores_with_an_alias() {
+    assert_eq!(
+        live_reported("owner = (SELECT current_setting('app.user_id', true))"),
+        ["user_documents(text)"]
+    );
+}
+
+#[test]
+fn live_postgres_reads_the_credential_postgresql_stores_with_a_cast_argument() {
+    assert_eq!(
+        live_reported("owner = current_setting('app.user_id', true)"),
+        ["user_documents(text)"]
+    );
+}

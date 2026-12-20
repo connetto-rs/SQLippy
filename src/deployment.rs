@@ -4,15 +4,19 @@
 use std::{
     borrow::Cow,
     fmt::{self, Display},
+    mem::discriminant,
+    ops::ControlFlow,
+    ptr,
     time::Duration,
 };
 
-use sql_traits::{prelude::ParserDB, traits::DatabaseLike};
+use sql_traits::{prelude::ParserDB, traits::DatabaseLike, utils::walk::walk_expressions_mut};
 use sqlparser::{
     ast::Expr,
     dialect::PostgreSqlDialect,
     parser::{Parser, ParserError},
 };
+use sqlparser_expr_eval::predicate::through_kept_casts;
 
 use crate::vocabulary::Vocabulary;
 
@@ -220,6 +224,29 @@ fn parse_expression(expression: &str) -> Result<Expr, ParserError> {
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(expression)?
         .parse_expr()
+}
+
+/// `expression` with every parenthesis and every cast that keeps its
+/// operand's constant value removed, at any depth.
+fn without_kept_casts(mut expression: Expr) -> Expr {
+    let _ = walk_expressions_mut(&mut expression, |node| {
+        let kept = through_kept_casts(node);
+        if !ptr::eq(kept, node) {
+            *node = kept.clone();
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expression
+}
+
+/// Whether two expressions are the same call, the same operation or else
+/// the same kind of expression, so that only those are compared in full.
+fn same_head(left: &Expr, right: &Expr) -> bool {
+    match (left, right) {
+        (Expr::Function(left), Expr::Function(right)) => left.name == right.name,
+        (Expr::BinaryOp { op: left, .. }, Expr::BinaryOp { op: right, .. }) => left == right,
+        _ => discriminant(left) == discriminant(right),
+    }
 }
 
 /// `set` unfolded by `unfolded` until it gives no other spelling or one it
@@ -573,16 +600,19 @@ impl Deployment {
     /// `current_setting('app.user_id', true)` or `auth.uid()`, which reads
     /// `NULL` for a caller holding no credential.
     ///
-    /// The expression is matched as written, so a policy must spell it the
-    /// same way, and a deployment whose credential can read `''` declares it
-    /// wrapped in `NULLIF(..., '')`.
+    /// The expression is matched as written up to parentheses and the casts
+    /// that keep a constant's value, such as the `'app.user_id'::TEXT`
+    /// PostgreSQL stores, so a policy must otherwise spell it the same way,
+    /// and a deployment whose credential can read `''` declares it wrapped in
+    /// `NULLIF(..., '')`.
     ///
     /// # Errors
     ///
     /// Returns the parser error when `expression` is not one PostgreSQL SQL
     /// expression.
     pub fn with_credential(mut self, expression: &str) -> Result<Self, ParserError> {
-        self.credentials.push(parse_expression(expression)?);
+        self.credentials
+            .push(without_kept_casts(parse_expression(expression)?));
         Ok(self)
     }
 
@@ -1089,10 +1119,16 @@ impl Deployment {
             .map(|readable| &readable.condition)
     }
 
-    /// Returns whether `expression` is a declared credential, as written.
+    /// Returns whether `expression` is a declared credential, as written up
+    /// to parentheses and the casts that keep a constant's value.
     #[must_use]
     pub fn is_credential(&self, expression: &Expr) -> bool {
-        self.credentials.entries().contains(expression)
+        let credentials = self.credentials.entries();
+        let head = through_kept_casts(expression);
+        credentials
+            .iter()
+            .any(|credential| same_head(credential, head))
+            && credentials.contains(&without_kept_casts(head.clone()))
     }
 
     /// Returns the declared credential expressions.
