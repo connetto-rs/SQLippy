@@ -3,7 +3,7 @@
 //! `row IN (SELECT * FROM call)` they read as.
 
 use sqlparser_expr_eval::syntax::unnest;
-use std::{borrow::Cow, ops::ControlFlow, sync::LazyLock};
+use std::{borrow::Cow, convert::Infallible, ops::ControlFlow, sync::LazyLock};
 
 use sql_traits::{
     errors::LookupError,
@@ -274,9 +274,9 @@ pub(crate) fn listing_every_column<DB: DatabaseLike>(
     }
 
     impl VisitorMut for Starred<'_> {
-        type Break = ();
+        type Break = Infallible;
 
-        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Infallible> {
             if self.listing.contains(&self.visited)
                 && let SetExpr::Select(select) = query.body.as_mut()
             {
@@ -306,9 +306,7 @@ pub(crate) fn listing_every_column<DB: DatabaseLike>(
             visited: 0,
             listing: &listings.listing,
         },
-    ) else {
-        unreachable!("selecting `*` never breaks the walk")
-    };
+    );
     Ok(Some(starred))
 }
 
@@ -391,4 +389,60 @@ fn same(ident: &Ident, value: &str, quoted: bool) -> bool {
         value,
         quoted,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use sql_traits::{errors::LookupError, prelude::*};
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::listing_every_column;
+
+    /// `condition` as [`listing_every_column`] writes it over a schema
+    /// declaring `pairs()`, printed.
+    fn listed(condition: &str) -> Result<Option<String>, LookupError> {
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE FUNCTION pairs() RETURNS TABLE (a INT, b INT) LANGUAGE sql STABLE
+               AS $$ SELECT 1, 2 $$;",
+        )
+        .expect("the schema parses");
+        let expression = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(condition)
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("the condition parses");
+        Ok(listing_every_column(&database, &expression)?.map(|listed| listed.to_string()))
+    }
+
+    #[test]
+    fn a_subquery_listing_every_column_of_a_call_in_order_selects_every_column() {
+        for (condition, expected) in [
+            (
+                "(x, y) IN (SELECT a, b FROM pairs())",
+                Some("(x, y) IN (SELECT * FROM pairs())"),
+            ),
+            (
+                "(x, y) IN (SELECT p.c, p.d FROM pairs() p(c, d) WHERE p.c > 0)",
+                Some("(x, y) IN (SELECT * FROM pairs() p (c, d) WHERE p.c > 0)"),
+            ),
+            ("(x, y) IN (SELECT b, a FROM pairs())", None),
+            ("x IN (SELECT a FROM pairs())", None),
+            ("(x, y) IN (SELECT a AS a, b FROM pairs())", None),
+            ("(x, y) IN (SELECT * FROM pairs())", None),
+        ] {
+            assert_eq!(
+                listed(condition).expect("the call resolves").as_deref(),
+                expected,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_naming_an_unresolvable_function_fails_the_lookup() {
+        assert!(matches!(
+            listed("(x, y) IN (SELECT a, b FROM elsewhere.public.pairs())"),
+            Err(LookupError::InvalidObjectName { .. })
+        ));
+    }
 }
