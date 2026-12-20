@@ -200,13 +200,15 @@ fn the_rule_is_pedantic_and_waits_for_a_credential() {
 }
 
 /// The objects the rule reports on PostgreSQL 18 read through `pg_diesel`,
-/// for a documents table whose policy holds `clause` and a definer taking
-/// the acting user.
-fn live_reported(clause: &str) -> Vec<String> {
+/// for a deployment declaring `credential`, a documents table whose policy
+/// holds `clause` and a definer taking the acting user.
+fn live_reported(credential: &str, clause: &str) -> Vec<String> {
     let (_container, database) = crate::live_catalog::catalog(
         "public",
         &format!(
             "CREATE ROLE probe_client;
+             CREATE SCHEMA auth;
+             CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT '{{}}'::jsonb $$;
              CREATE TABLE documents (owner text);
              ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
              GRANT SELECT ON documents TO probe_client;
@@ -221,7 +223,7 @@ fn live_reported(clause: &str) -> Vec<String> {
     constrainer.set_deployment(
         Deployment::default()
             .with_app_role("probe_client")
-            .with_credential("current_setting('app.user_id', true)")
+            .with_credential(credential)
             .expect("credential parses"),
     );
     constrainer
@@ -237,7 +239,10 @@ fn live_reported(clause: &str) -> Vec<String> {
 #[test]
 fn live_postgres_reads_the_credential_postgresql_stores_with_an_alias() {
     assert_eq!(
-        live_reported("owner = (SELECT current_setting('app.user_id', true))"),
+        live_reported(
+            "current_setting('app.user_id', true)",
+            "owner = (SELECT current_setting('app.user_id', true))"
+        ),
         ["user_documents(text)"]
     );
 }
@@ -245,7 +250,18 @@ fn live_postgres_reads_the_credential_postgresql_stores_with_an_alias() {
 #[test]
 fn live_postgres_reads_the_credential_postgresql_stores_with_a_cast_argument() {
     assert_eq!(
-        live_reported("owner = current_setting('app.user_id', true)"),
+        live_reported(
+            "current_setting('app.user_id', true)",
+            "owner = current_setting('app.user_id', true)"
+        ),
+        ["user_documents(text)"]
+    );
+}
+
+#[test]
+fn live_postgres_reads_the_claim_credential_postgresql_stores_with_a_cast_key() {
+    assert_eq!(
+        live_reported("auth.jwt() ->> 'sub'", "owner = (auth.jwt() ->> 'sub')"),
         ["user_documents(text)"]
     );
 }
