@@ -568,6 +568,80 @@ fn a_key_pair_the_read_policy_does_not_project_together_is_reported() {
     }
 }
 
+/// Endpoints keyed by an app, whose rows `app` reads where its organization
+/// is among the rows `read` yields and inserts where it is among the rows
+/// `check` yields, each a subquery over `organizations_with('admin')`.
+fn app_wake_endpoints(read: &str, check: &str) -> String {
+    format!(
+        "CREATE TABLE organizations (namespace_id uuid NOT NULL, id uuid NOT NULL,
+           PRIMARY KEY (namespace_id, id));
+         CREATE TABLE memberships (organization_namespace_id uuid NOT NULL,
+           organization_id uuid NOT NULL, user_id text NOT NULL, role text NOT NULL,
+           PRIMARY KEY (organization_namespace_id, organization_id, user_id),
+           FOREIGN KEY (organization_namespace_id, organization_id)
+             REFERENCES organizations (namespace_id, id));
+         CREATE FUNCTION organizations_with(wanted text) RETURNS TABLE (namespace_id uuid, id uuid)
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+           SELECT membership.organization_namespace_id, membership.organization_id
+           FROM public.memberships membership
+           WHERE membership.user_id = current_setting('app.user_id', true) AND membership.role = wanted
+         $$;
+         CREATE TABLE apps (namespace_id uuid NOT NULL, id uuid NOT NULL,
+           organization_namespace_id uuid NOT NULL, organization_id uuid NOT NULL,
+           PRIMARY KEY (namespace_id, id),
+           UNIQUE (organization_namespace_id, organization_id, namespace_id, id),
+           FOREIGN KEY (organization_namespace_id, organization_id)
+             REFERENCES organizations (namespace_id, id));
+         GRANT SELECT ON apps TO app;
+         CREATE TABLE app_wake_endpoints (app_namespace_id uuid NOT NULL, app_id uuid NOT NULL,
+           organization_namespace_id uuid NOT NULL, organization_id uuid NOT NULL,
+           wake_url text NOT NULL, PRIMARY KEY (app_namespace_id, app_id),
+           FOREIGN KEY (organization_namespace_id, organization_id, app_namespace_id, app_id)
+             REFERENCES apps (organization_namespace_id, organization_id, namespace_id, id)
+             ON DELETE CASCADE);
+         ALTER TABLE app_wake_endpoints ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT ON app_wake_endpoints TO app;
+         CREATE POLICY readable ON app_wake_endpoints FOR SELECT TO app
+           USING ((organization_namespace_id, organization_id) IN ({read}));
+         CREATE POLICY writable ON app_wake_endpoints FOR INSERT TO app
+           WITH CHECK ((organization_namespace_id, organization_id) IN ({check})
+             AND (organization_namespace_id, organization_id, app_namespace_id, app_id)
+               IN (SELECT organization_namespace_id, organization_id, namespace_id, id FROM apps));"
+    )
+}
+
+#[test]
+fn a_key_confined_by_every_helper_column_projected_by_name_is_clean() {
+    let deployment = Deployment::default()
+        .with_credential("current_setting('app.user_id', true)")
+        .unwrap();
+    for helper in [
+        "SELECT * FROM organizations_with('admin')",
+        "SELECT * FROM organizations_with('admin'::text)",
+        "SELECT * FROM organizations_with('admin') organizations_with(namespace_id, id)",
+        "SELECT namespace_id, id FROM organizations_with('admin')",
+        "SELECT namespace_id, id FROM organizations_with('admin') organizations_with(namespace_id, id)",
+        "SELECT organizations_with.namespace_id, organizations_with.id FROM organizations_with('admin') organizations_with(namespace_id, id)",
+        "SELECT organizations_with.namespace_id, organizations_with.id FROM organizations_with('admin'::text) organizations_with(namespace_id, id)",
+    ] {
+        assert_eq!(
+            objects_under(deployment.clone(), &app_wake_endpoints(helper, helper)),
+            Vec::<String>::new(),
+            "{helper}"
+        );
+    }
+    assert_eq!(
+        objects_under(
+            deployment,
+            &app_wake_endpoints(
+                "SELECT * FROM organizations_with('admin')",
+                "SELECT id, namespace_id FROM organizations_with('admin')"
+            )
+        ),
+        ["app_wake_endpoints.app_wake_endpoints_pkey"]
+    );
+}
+
 #[test]
 fn a_key_drawn_from_the_seed_of_a_recursive_helper_it_is_read_through_is_clean() {
     let walked = "CREATE FUNCTION walked_resources() RETURNS SETOF INT LANGUAGE sql STABLE

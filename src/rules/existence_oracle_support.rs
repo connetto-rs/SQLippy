@@ -60,6 +60,7 @@ use crate::{
             sets_only_search_path, sql_set_body,
         },
         row_equality_support::{ColumnPairs, RowEqualities, TableFacts},
+        set_call_support::listing_every_column,
     },
 };
 
@@ -670,6 +671,9 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     written_row: Option<u64>,
     /// The helper arms each clause reads, by the clause's address.
     helpers: RefCell<HashMap<*const Expr, Option<Rc<HelperArms<'a, DB>>>>>,
+    /// Each policy clause as [`listing_every_column`] writes it, by the
+    /// clause's address, held here so that [`Self::helpers`] may key it.
+    listings: RefCell<HashMap<*const Expr, Option<Rc<Expr>>>>,
     /// Which sets lie within which.
     sets: HelperSets<'a, DB>,
     /// Triggers taking each held key out of the sets a check may draw it
@@ -805,6 +809,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             principal_columns: 0,
             written_row: None,
             helpers: RefCell::new(HashMap::new()),
+            listings: RefCell::new(HashMap::new()),
             sets: HelperSets::new(database),
             consumptions: Vec::new(),
             reading: RefCell::new(Vec::new()),
@@ -1454,7 +1459,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// `restrictive` and `guards` and one of `permissive` when it holds any.
     /// A row meeting a condition whose rows the permissive policies are
     /// declared to admit passes them. Policies `role` may not evaluate pass
-    /// no row.
+    /// no row. Each clause and condition is read as [`Self::listed`] writes
+    /// it.
     fn reads_matched_rows(
         &self,
         restrictive: &[&Expr],
@@ -1469,19 +1475,55 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if !evaluates_every_term(self.database, role, gates)? {
             return Ok(false);
         }
+        let held: Vec<&Expr> = restrictive.iter().copied().chain(guards).collect();
+        let held_listings = self.listed_each(&held)?;
+        let held = Self::as_listed(&held, &held_listings);
+        let permissive_listings = self.listed_each(permissive)?;
+        let permissive = Self::as_listed(permissive, &permissive_listings);
         let reading = Reading {
             confinement: self,
             role,
-            guards,
         };
         admits(
             gates,
             &reading,
             &self.readable,
             |condition| is_tautology(self.database, self.parent, condition),
-            |condition| reading.gate_implies(restrictive, permissive, condition),
+            |condition| match self.listed(condition.original)? {
+                Some(listed) => {
+                    reading.gate_implies(&held, &permissive, &Condition::new(&reading, &listed))
+                }
+                None => reading.gate_implies(&held, &permissive, condition),
+            },
         )
         .map(|refused| refused.is_none())
+    }
+
+    /// `clause` as [`listing_every_column`] writes it, read once per clause,
+    /// or `None` when it holds no subquery listing every column of a call.
+    fn listed(&self, clause: &Expr) -> Result<Option<Rc<Expr>>, LookupError> {
+        let address: *const Expr = clause;
+        if let Some(cached) = self.listings.borrow().get(&address) {
+            return Ok(cached.clone());
+        }
+        let found = listing_every_column(self.database, clause)?.map(Rc::new);
+        self.listings.borrow_mut().insert(address, found.clone());
+        Ok(found)
+    }
+
+    /// [`Self::listed`] of each of `clauses`.
+    fn listed_each(&self, clauses: &[&Expr]) -> Result<Vec<Option<Rc<Expr>>>, LookupError> {
+        clauses.iter().map(|clause| self.listed(clause)).collect()
+    }
+
+    /// Each of `clauses` as its counterpart in `listings`, which
+    /// [`Self::listed_each`] read of them, writes it.
+    fn as_listed<'e>(clauses: &[&'e Expr], listings: &'e [Option<Rc<Expr>>]) -> Vec<&'e Expr> {
+        clauses
+            .iter()
+            .zip(listings)
+            .map(|(clause, listed)| listed.as_deref().unwrap_or(clause))
+            .collect()
     }
 
     /// Whether `clause` draws the key from the rows of a set-returning
@@ -4192,26 +4234,24 @@ struct Reading<'c, 'a, DB: DatabaseLike> {
     confinement: &'c Confinement<'a, DB>,
     /// The role the helpers a check calls run for, or `None` for no role.
     role: Option<&'a DB::Role>,
-    /// Conditions every written row whose key is checked meets besides its
-    /// gate, as restrictive terms do.
-    guards: &'c [Expr],
 }
 
 impl<DB: DatabaseLike> Reading<'_, '_, DB> {
     /// Whether every written row meeting each of `restrictive` and one of
-    /// `permissive`, when it holds any, meets `condition`, because a guard,
-    /// a restrictive clause or every permissive one implies it, or each of
-    /// its conjuncts. A clause may assume the guards and restrictive clauses
-    /// beside it.
+    /// `permissive`, when it holds any, meets `condition`, because a
+    /// restrictive clause or every permissive one implies it, or each of its
+    /// conjuncts. A clause may assume the restrictive clauses beside it.
     fn gate_implies(
         &self,
         restrictive: &[&Expr],
         permissive: &[&Expr],
         condition: &Condition<'_, u64>,
     ) -> Result<bool, LookupError> {
-        let held: Vec<&Expr> = restrictive.iter().copied().chain(self.guards).collect();
-        let context: Vec<&Expr> = held.iter().flat_map(|clause| conjuncts(clause)).collect();
-        for clause in &held {
+        let context: Vec<&Expr> = restrictive
+            .iter()
+            .flat_map(|clause| conjuncts(clause))
+            .collect();
+        for clause in restrictive {
             if clause_implies(self, clause, condition, &context)? {
                 return Ok(true);
             }
