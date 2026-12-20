@@ -34,6 +34,12 @@ use crate::{
 /// `redundant_term` reports a term is left to it, and one whose minimal form
 /// is a constant is left to the tautology and contradiction rules.
 ///
+/// PostgreSQL prints `x IS NOT DISTINCT FROM y` as
+/// `NOT (x IS DISTINCT FROM y)` in the views, policies, checks, defaults,
+/// index predicates and function bodies it parses at creation, so there a
+/// form differing only in that spelling is not reported. Statements and
+/// function bodies written as text keep the author's spelling and get it.
+///
 /// # Example
 ///
 /// ```rust

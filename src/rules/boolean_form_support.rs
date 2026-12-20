@@ -6,7 +6,7 @@ use sql_traits::utils::walk::Walk;
 use sql_traits::{
     errors::LookupError,
     structs::{
-        Assumption, EmbeddedSql, ExpressionContext, ExpressionScope, ExpressionTruth,
+        Assumption, EmbeddedSql, ExpressionContext, ExpressionScope, ExpressionTruth, FunctionBody,
         IdentifierCase, Outcomes, PlPgSqlSiteRole, Raising,
     },
     traits::{
@@ -51,6 +51,17 @@ pub(crate) enum Shape {
     DropsTerms,
     /// A shorter form that reads every term, clippy's `nonminimal_bool`.
     KeepsTerms,
+}
+
+/// Whose spelling an expression has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    /// The author's, as statements and function bodies written as text keep
+    /// it.
+    Written,
+    /// The server's, as PostgreSQL prints the views, policies, checks and
+    /// bodies it parsed at creation.
+    Printed,
 }
 
 impl Shape {
@@ -148,10 +159,40 @@ fn clauses_may_simplify<N: Walk + ?Sized>(node: &N, filters: bool, value_sites: 
     found && visited.is_ok()
 }
 
+/// `form` as PostgreSQL prints it, each `x IS NOT DISTINCT FROM y` it
+/// writes over its connectives as `NOT (x IS DISTINCT FROM y)`.
+fn as_printed(form: Expr) -> Expr {
+    match form {
+        Expr::Nested(inner) => Expr::Nested(Box::new(as_printed(*inner))),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => Expr::BinaryOp {
+            left: Box::new(as_printed(*left)),
+            op,
+            right: Box::new(as_printed(*right)),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(as_printed(*expr)),
+        },
+        Expr::IsNotDistinctFrom(left, right) => Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(Expr::Nested(Box::new(Expr::IsDistinctFrom(left, right)))),
+        },
+        other => other,
+    }
+}
+
 /// The minimal form of `expression` at `site`, reading each term through
 /// `read`. None for an expression already minimal, one whose minimal form
 /// is a constant, which the tautology and contradiction rules report, and
-/// one no path reaches.
+/// one no path reaches. An expression in the `Printed` spelling also has
+/// none when PostgreSQL prints its minimal form as the expression.
 ///
 /// # Errors
 ///
@@ -159,6 +200,7 @@ fn clauses_may_simplify<N: Walk + ?Sized>(node: &N, filters: bool, value_sites: 
 fn simpler_form(
     expression: &Expr,
     site: Site,
+    spelling: Spelling,
     read: &Read<'_>,
     volatile: &Volatile<'_>,
 ) -> Result<Option<SimplerForm>, LookupError> {
@@ -204,9 +246,14 @@ fn simpler_form(
     if matches!(form, Expr::Value(_)) {
         return Ok(None);
     }
+    let written = expression.to_string();
+    let form_text = form.to_string();
+    if spelling == Spelling::Printed && as_printed(form).to_string() == written {
+        return Ok(None);
+    }
     Ok(Some(SimplerForm {
-        written: expression.to_string(),
-        form: form.to_string(),
+        written,
+        form: form_text,
         dropped,
     }))
 }
@@ -220,6 +267,7 @@ fn simpler_form(
 /// Returns the lookup errors reading a clause.
 fn clause_forms<N: Walk + ?Sized>(
     node: &N,
+    spelling: Spelling,
     read: &Read<'_>,
     volatile: &Volatile<'_>,
     judged: Option<&Judged<'_>>,
@@ -240,7 +288,7 @@ fn clause_forms<N: Walk + ?Sized>(
         if !wanted {
             return Ok(());
         }
-        let Some(form) = simpler_form(expression, site, read, volatile)? else {
+        let Some(form) = simpler_form(expression, site, spelling, read, volatile)? else {
             return Ok(());
         };
         if let Some(judged) = judged
@@ -264,6 +312,7 @@ fn clause_forms<N: Walk + ?Sized>(
 fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
     context: &ExpressionContext<'_, '_, DB>,
     node: &N,
+    spelling: Spelling,
     values: bool,
 ) -> Result<Vec<(&'static str, SimplerForm)>, LookupError> {
     let read = |expression: &Expr| context.truth_under(expression, &[]).map(Some);
@@ -275,7 +324,7 @@ fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
         );
         Ok(!site.redundant_terms(expression, Outcomes::TRUE)?.is_empty())
     };
-    clause_forms(node, &read, &volatile, Some(&judged), values)
+    clause_forms(node, spelling, &read, &volatile, Some(&judged), values)
 }
 
 /// Reports the simpler forms of the checks of `table`, each read under the
@@ -305,8 +354,9 @@ fn report_checks<DB: DatabaseLike>(
         let volatile = |expression: &Expr| {
             runs_volatile_in(database, &ExpressionScope::Table(table), case, expression)
         };
-        let Some(form) = simpler_form(expression, Site::Check, &read, &volatile)?
-            .filter(|form| shape.wants(form))
+        let Some(form) =
+            simpler_form(expression, Site::Check, Spelling::Printed, &read, &volatile)?
+                .filter(|form| shape.wants(form))
         else {
             continue;
         };
@@ -367,6 +417,12 @@ pub(crate) fn report_table<DB: DatabaseLike>(
         );
         Ok::<_, LookupError>(!site.redundant_terms(expression, Outcomes::TRUE)?.is_empty())
     };
+    let wanted_form = |expression: &Expr, site: Site| {
+        Ok::<_, LookupError>(
+            simpler_form(expression, site, Spelling::Printed, &read, &volatile)?
+                .filter(|form| shape.wants(form)),
+        )
+    };
     for column in table.columns(database)? {
         for (place, expression) in [
             ("its default", column.default_expression()),
@@ -375,9 +431,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
             let Some(expression) = expression else {
                 continue;
             };
-            if let Some(form) = simpler_form(expression, Site::Value, &read, &volatile)?
-                .filter(|form| shape.wants(form))
-            {
+            if let Some(form) = wanted_form(expression, Site::Value)? {
                 let subject = format!("Column '{table_name}.{}'", column.column_name());
                 reporter.column(column, form.message(&subject, place), form.resolution())?;
             }
@@ -392,9 +446,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
             let Some(expression) = expression else {
                 continue;
             };
-            let Some(form) = simpler_form(expression, Site::Filter, &read, &volatile)?
-                .filter(|form| shape.wants(form))
-            else {
+            let Some(form) = wanted_form(expression, Site::Filter)? else {
                 continue;
             };
             if judged(expression)? {
@@ -419,9 +471,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
         let Some(predicate) = index.predicate() else {
             continue;
         };
-        let Some(form) = simpler_form(predicate, Site::Filter, &read, &volatile)?
-            .filter(|form| shape.wants(form))
-        else {
+        let Some(form) = wanted_form(predicate, Site::Filter)? else {
             continue;
         };
         if judged(predicate)? {
@@ -474,8 +524,9 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
             let volatile = |expression: &Expr| {
                 Ok(domain.function_volatility(database, expression, case)? == Volatility::Volatile)
             };
-            let Some(form) = simpler_form(expression, Site::Check, &read, &volatile)?
-                .filter(|form| shape.wants(form))
+            let Some(form) =
+                simpler_form(expression, Site::Check, Spelling::Printed, &read, &volatile)?
+                    .filter(|form| shape.wants(form))
             else {
                 continue;
             };
@@ -500,7 +551,7 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
         }
         let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
         let subject = format!("View '{}'", view.view_name());
-        for (place, form) in context_forms(&context, view.definition(), true)? {
+        for (place, form) in context_forms(&context, view.definition(), Spelling::Printed, true)? {
             if !shape.wants(&form) {
                 continue;
             }
@@ -513,7 +564,7 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
         }
         let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
         let subject = format!("Materialized view '{}'", view.view_name());
-        for (place, form) in context_forms(&context, view.definition(), true)? {
+        for (place, form) in context_forms(&context, view.definition(), Spelling::Printed, true)? {
             if !shape.wants(&form) {
                 continue;
             }
@@ -545,6 +596,11 @@ fn report_function<DB: DatabaseLike>(
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
     let plpgsql = function.stored_language().as_deref() == Some("plpgsql");
+    let spelling = if matches!(function.written_body(), Some(FunctionBody::Text(_))) {
+        Spelling::Written
+    } else {
+        Spelling::Printed
+    };
     let value_sites: &[Site] = if plpgsql { &[] } else { &[Site::Value] };
     let scope = ExpressionScope::FunctionBody(function);
     let mut found: Vec<(String, SimplerForm)> = Vec::new();
@@ -564,7 +620,7 @@ fn report_function<DB: DatabaseLike>(
                     database,
                     IdentifierCase::Folded,
                 )?;
-                context_forms(&context, statement, !plpgsql)?
+                context_forms(&context, statement, spelling, !plpgsql)?
             }
             BodyNode::Expression(expression) => {
                 if !may_simplify(expression, Site::Value)
@@ -581,10 +637,12 @@ fn report_function<DB: DatabaseLike>(
                 let read = |expression: &Expr| context.truth_under(expression, &[]).map(Some);
                 let volatile = |expression: &Expr| runs_volatile(&context, expression);
                 let mut forms = Vec::new();
-                if let Some(form) = simpler_form(expression, Site::Value, &read, &volatile)? {
+                if let Some(form) =
+                    simpler_form(expression, Site::Value, spelling, &read, &volatile)?
+                {
                     forms.push(("its returned value", form));
                 }
-                forms.extend(context_forms(&context, expression, true)?);
+                forms.extend(context_forms(&context, expression, spelling, true)?);
                 forms
             }
         };
@@ -637,13 +695,15 @@ fn plpgsql_forms<DB: DatabaseLike>(
                     }
                     (None, _) => ("a value".to_owned(), Site::Value),
                 };
-                if let Some(form) = simpler_form(expression, kind, &read, &volatile)? {
+                if let Some(form) =
+                    simpler_form(expression, kind, Spelling::Written, &read, &volatile)?
+                {
                     found.push((place, form));
                 }
-                clause_forms(expression, &read, &volatile, None, true)?
+                clause_forms(expression, Spelling::Written, &read, &volatile, None, true)?
             }
             EmbeddedSql::Statement(statement) => {
-                clause_forms(statement, &read, &volatile, None, true)?
+                clause_forms(statement, Spelling::Written, &read, &volatile, None, true)?
             }
         };
         found.extend(
@@ -677,7 +737,7 @@ pub(crate) fn report_statement<DB: DatabaseLike>(
         database,
         IdentifierCase::Folded,
     )?;
-    for (place, form) in context_forms(&context, statement, true)? {
+    for (place, form) in context_forms(&context, statement, Spelling::Written, true)? {
         if !shape.wants(&form) {
             continue;
         }
