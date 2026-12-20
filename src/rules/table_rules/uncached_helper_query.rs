@@ -21,6 +21,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         function_body_support::{BodyNode, function_body},
+        function_reach_support::is_builtin,
         function_rules::readable,
         inline_support::{inlined_in_expression, inlined_in_from},
         policy_support::{reads_row, walked_clauses},
@@ -195,7 +196,7 @@ impl<'db, DB: DatabaseLike> Relations<'db, DB> {
             return Ok(*reads);
         }
         self.known.insert(function, false);
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(self.database, function) {
             return Ok(false);
         }
         let mut reads = !readable(function.referenced_relations(self.database))?.is_empty();

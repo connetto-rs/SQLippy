@@ -24,6 +24,7 @@ use crate::{
         clause_support::{Clause, visit_clauses},
         expression_site_support::is_null_literal,
         function_body_support::{BodyNode, function_body},
+        function_reach_support::is_builtin,
         function_rules::readable,
         plpgsql_site_support::{CASE, condition_keyword, plpgsql_sites, selected},
         table_rules::redundant_term::{Site as TermSite, assumed, guaranteed_checks},
@@ -571,12 +572,10 @@ pub(crate) fn report_schema<DB: DatabaseLike>(
             reporter.materialized_view(view, form.message(&subject, place), form.resolution())?;
         }
     }
-    for function in database.functions().filter(|function| {
-        !matches!(
-            function.target_name().schema(),
-            Some("pg_catalog" | "information_schema")
-        )
-    }) {
+    for function in database
+        .functions()
+        .filter(|function| !is_builtin(database, function))
+    {
         report_function(database, function, shape, reporter)?;
     }
     Ok(())

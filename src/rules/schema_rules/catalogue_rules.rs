@@ -16,6 +16,7 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicyClause, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::function_reach_support::is_builtin,
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 
@@ -267,7 +268,7 @@ fn named<DB: DatabaseLike>(database: &DB) -> Result<Vec<Named<'_, DB>>, LookupEr
     found.extend(
         database
             .functions()
-            .filter(|function| function.target_name().schema() != Some("pg_catalog"))
+            .filter(|function| !is_builtin(database, function))
             .map(Named::Function),
     );
     Ok(found)

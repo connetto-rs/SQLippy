@@ -16,7 +16,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::function_reach_support::reaches_function,
+    rules::function_reach_support::{is_builtin, reaches_function},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -226,7 +226,8 @@ pub(super) fn unpinned_reaching_site<DB: DatabaseLike>(
     database: &DB,
     function: &DB::Function,
 ) -> Result<Option<String>, LookupError> {
-    if function.security_mode() == FunctionSecurity::Definer
+    if is_builtin(database, function)
+        || function.security_mode() == FunctionSecurity::Definer
         || function.body_is_bound()
         || function.search_path(database)?.is_some()
     {

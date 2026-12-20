@@ -8,8 +8,7 @@ use sql_traits::{
         Raising,
     },
     traits::{
-        CheckConstraintLike, DatabaseLike, DomainLike, FunctionLike, IndexLike, PolicyLike,
-        TableLike, ViewLike,
+        CheckConstraintLike, DatabaseLike, DomainLike, IndexLike, PolicyLike, TableLike, ViewLike,
     },
 };
 use sqlparser::ast::{Expr, Statement};
@@ -22,6 +21,7 @@ use crate::{
     rules::{
         clause_support::{Clause, visit_clauses},
         function_body_support::{BodyNode, function_body},
+        function_reach_support::is_builtin,
     },
     traits::{
         Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule, TableRule,
@@ -254,12 +254,10 @@ impl<DB: DatabaseLike> SchemaRule for RedundantTerm<DB> {
                 reporter.materialized_view(view, finding.message(&owner), finding.resolution())?;
             }
         }
-        for function in database.functions().filter(|function| {
-            !matches!(
-                function.target_name().schema(),
-                Some("pg_catalog" | "information_schema")
-            )
-        }) {
+        for function in database
+            .functions()
+            .filter(|function| !is_builtin(database, function))
+        {
             let scope = ExpressionScope::FunctionBody(function);
             let mut findings = Vec::new();
             function_body(database, function, |node| -> Result<(), LookupError> {

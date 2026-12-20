@@ -26,7 +26,10 @@ use sqlparser::{
 use crate::{
     deployment::Deployment,
     error::PolicyClause,
-    rules::{grant_support::is_client_written, policy_support::walked_clauses},
+    rules::{
+        function_reach_support::is_builtin, grant_support::is_client_written,
+        policy_support::walked_clauses,
+    },
 };
 
 /// A type or temporal construct a type rule reports.
@@ -381,7 +384,7 @@ pub(crate) fn type_uses<'db, DB: DatabaseLike>(
     }
     let declared = database
         .functions()
-        .filter(|function| function.target_name().schema() != Some("pg_catalog"));
+        .filter(|function| !is_builtin(database, function));
     for function in declared {
         add(
             TypeSite::Function(function),

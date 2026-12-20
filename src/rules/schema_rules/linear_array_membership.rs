@@ -23,6 +23,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         expression_site_support::body_statements,
+        function_reach_support::is_builtin,
         index_support::{
             Side, comparison_sides, expression_indexed, indexed, indexed_behind, relation,
         },
@@ -1023,7 +1024,7 @@ impl<DB: DatabaseLike> SchemaRule for LinearArrayMembership<DB> {
         }
         let functions = database
             .functions()
-            .filter(|function| function.target_name().schema() != Some("pg_catalog"));
+            .filter(|function| !is_builtin(database, function));
         for function in functions {
             let mut found = Vec::new();
             for statement in body_statements(function) {

@@ -268,7 +268,7 @@ fn an_undocumented_function_or_procedure_is_reported_by_its_signature() {
              COMMENT ON PROCEDURE sweep IS 'Sweeps nothing.';
              CREATE FUNCTION pg_catalog.internal_twice(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a * 2';"
         ),
-        ["thrice(INT)", "tidy()"]
+        ["internal_twice(INT)", "thrice(INT)", "tidy()"]
     );
 }
 

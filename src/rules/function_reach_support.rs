@@ -11,7 +11,7 @@ use std::{
 use sql_traits::{
     errors::LookupError,
     structs::FunctionBody,
-    traits::{DatabaseLike, FunctionLike, PolicyLike, TableLike},
+    traits::{CatalogOrigin, DatabaseLike, FunctionLike, PolicyLike, TableLike},
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk,
 };
@@ -25,6 +25,11 @@ use sqlparser::{
 };
 
 use crate::{engine::Engine, rules::grant_support::schema_of, traits::reporter::signature};
+
+/// Whether the database's own catalog supplies `function`.
+pub(crate) fn is_builtin<DB: DatabaseLike>(database: &DB, function: &DB::Function) -> bool {
+    function.origin(database) == CatalogOrigin::Builtin
+}
 
 /// Whether a bound root reaches `target` through its callees.
 pub(crate) fn reaches_function<DB: DatabaseLike>(
@@ -63,7 +68,7 @@ fn visit_reachable<'database, DB: DatabaseLike>(
         if visit(function) {
             return Ok(true);
         }
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(database, function) {
             continue;
         }
         match function.referenced_functions(database) {
@@ -98,7 +103,7 @@ pub(crate) fn policy_functions<DB: DatabaseLike>(
     }
     let mut functions = Vec::new();
     visit_reachable(database, pending, |function| {
-        if function.target_name().schema() != Some("pg_catalog") {
+        if !is_builtin(database, function) {
             functions.push(function);
         }
         false

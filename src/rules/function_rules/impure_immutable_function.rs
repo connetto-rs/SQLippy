@@ -7,7 +7,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::function_rules::unreadable_body,
+    rules::{function_reach_support::is_builtin, function_rules::unreadable_body},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -90,9 +90,7 @@ impl<DB: DatabaseLike> FunctionRule for ImpureImmutableFunction<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.volatility() != FunctionBehavior::Immutable
-            || function.target_name().schema() == Some("pg_catalog")
-        {
+        if function.volatility() != FunctionBehavior::Immutable || is_builtin(database, function) {
             return Ok(());
         }
         let read = function

@@ -269,10 +269,18 @@ fn permitted_and_unreadable_bodies_are_skipped() {
         "CREATE FUNCTION f() RETURNS INT LANGUAGE sql STABLE AS 'SELECT n FROM audit';",
         "CREATE FUNCTION f() RETURNS VOID LANGUAGE sql STABLE AS 'not valid sql';",
         "CREATE FUNCTION f() RETURNS VOID LANGUAGE plpgsql STABLE AS 'not valid plpgsql';",
-        "CREATE FUNCTION pg_catalog.f() RETURNS VOID LANGUAGE sql STABLE AS 'INSERT INTO audit VALUES (5)';",
     ] {
         assert!(findings(function).is_empty(), "{function}");
     }
+}
+
+#[test]
+fn a_write_the_schema_declares_in_pg_catalog_is_reported() {
+    let found = findings(
+        "CREATE FUNCTION pg_catalog.f() RETURNS VOID LANGUAGE sql STABLE AS 'INSERT INTO audit VALUES (5)';",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("INSERT"), "{found:?}");
 }
 
 #[test]

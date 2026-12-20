@@ -20,6 +20,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
+        function_reach_support::is_builtin,
         grant_support::{ClientRoles, function_callers, grantee_list, grants_privilege, schema_of},
         policy_support::{acting, client_roles, selects_every_column},
     },
@@ -113,8 +114,7 @@ impl<DB: DatabaseLike> SchemaRule for SecurityDefinerFunctionExposed<DB> {
     ) -> Result<(), Interruption> {
         let deployment = reporter.deployment();
         let definers = database.functions().filter(|function| {
-            function.security_mode() == FunctionSecurity::Definer
-                && function.target_name().schema() != Some("pg_catalog")
+            function.security_mode() == FunctionSecurity::Definer && !is_builtin(database, function)
         });
         for function in definers {
             let target = function.target_name();
@@ -201,8 +201,7 @@ impl<DB: DatabaseLike> SchemaRule for DefinerSchemaWithoutDefaultRevoke<DB> {
     ) -> Result<(), Interruption> {
         let mut checked: Vec<(String, Option<&str>)> = Vec::new();
         let definers = database.functions().filter(|function| {
-            function.security_mode() == FunctionSecurity::Definer
-                && function.target_name().schema() != Some("pg_catalog")
+            function.security_mode() == FunctionSecurity::Definer && !is_builtin(database, function)
         });
         for function in definers {
             let target = function.target_name();

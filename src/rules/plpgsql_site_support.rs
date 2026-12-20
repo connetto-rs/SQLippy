@@ -9,13 +9,16 @@ use sql_traits::{
 };
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr};
 
-use crate::{error::Interruption, rules::function_rules::readable};
+use crate::{
+    error::Interruption,
+    rules::{function_reach_support::is_builtin, function_rules::readable},
+};
 
 /// How the rules reading PL/pgSQL truth compare identifiers.
 pub(crate) const CASE: IdentifierCase = IdentifierCase::Folded;
 
 /// The PL/pgSQL body of `function`, none for a body that does not parse or
-/// is written in another language, and for a function of `pg_catalog`.
+/// is written in another language, and for one of PostgreSQL's own functions.
 ///
 /// # Errors
 ///
@@ -24,7 +27,7 @@ pub(crate) fn plpgsql_body<'db, DB: DatabaseLike>(
     database: &'db DB,
     function: &'db DB::Function,
 ) -> Result<Option<PlPgSqlSites<'db, DB>>, Interruption> {
-    if function.target_name().schema() == Some("pg_catalog") {
+    if is_builtin(database, function) {
         return Ok(None);
     }
     Ok(readable(function.plpgsql_sites(database).map(Some))?)

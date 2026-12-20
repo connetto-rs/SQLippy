@@ -12,7 +12,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::expression_site_support::body_statements,
+    rules::{expression_site_support::body_statements, function_reach_support::is_builtin},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -145,7 +145,7 @@ impl<DB: DatabaseLike> FunctionRule for WritingNonVolatileFunction<DB> {
         if !matches!(
             volatility,
             FunctionBehavior::Stable | FunctionBehavior::Immutable
-        ) || function.target_name().schema() == Some("pg_catalog")
+        ) || is_builtin(database, function)
         {
             return Ok(());
         }

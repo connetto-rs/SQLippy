@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, rc::Rc};
 
-use sql_traits::traits::{DatabaseLike, FunctionLike};
+use sql_traits::traits::DatabaseLike;
 use sqlparser::{
     ast::Statement,
     dialect::PostgreSqlDialect,
@@ -16,6 +16,7 @@ use crate::{
     rules::{
         command_text_support::{CommandText, site_texts},
         expression_site_support::parsed_body_statements,
+        function_reach_support::is_builtin,
     },
     traits::{
         Constrainer, FunctionRule, GenericConstrainer, Reporter,
@@ -365,7 +366,7 @@ impl<DB: DatabaseLike> FunctionRule for SchemaChangeInFunction<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(database, function) {
             return Ok(());
         }
         let statements: Vec<Vec<Token>> = Self::texts(database, function)?

@@ -7,7 +7,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::type_support::describe,
+    rules::{function_reach_support::is_builtin, type_support::describe},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -21,7 +21,7 @@ use crate::{
 /// PostgreSQL discards as well. A domain over the modified type keeps its
 /// bound, since PostgreSQL coerces a value to the domain. Modifiers of a type
 /// whose modifier the database does not model are not read, and PostgreSQL's
-/// own functions in `pg_catalog` are not reported.
+/// own functions are not reported.
 ///
 /// The rule does not run on SQLite, which has no stored functions.
 ///
@@ -96,7 +96,7 @@ impl<DB: DatabaseLike> FunctionRule for DiscardedTypeModifier<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(database, function) {
             return Ok(());
         }
         let mut sites = Vec::new();
