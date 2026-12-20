@@ -471,7 +471,7 @@ checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 [[package]]
 name = "diesel"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#f9e730dd731db1c07038faa2f43f2987e6b16149"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#4f22ee939f6a5e89e97cbf90e28ca75e7a6b5264"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "diesel_attribute_parser"
 version = "0.1.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#f9e730dd731db1c07038faa2f43f2987e6b16149"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#4f22ee939f6a5e89e97cbf90e28ca75e7a6b5264"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -507,7 +507,7 @@ dependencies = [
 [[package]]
 name = "diesel_derives"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#f9e730dd731db1c07038faa2f43f2987e6b16149"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#4f22ee939f6a5e89e97cbf90e28ca75e7a6b5264"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -520,7 +520,7 @@ dependencies = [
 [[package]]
 name = "diesel_table_macro_syntax"
 version = "0.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#f9e730dd731db1c07038faa2f43f2987e6b16149"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#4f22ee939f6a5e89e97cbf90e28ca75e7a6b5264"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -566,7 +566,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 [[package]]
 name = "dsl_auto_type"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#f9e730dd731db1c07038faa2f43f2987e6b16149"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#4f22ee939f6a5e89e97cbf90e28ca75e7a6b5264"
 dependencies = [
  "darling",
  "either",
@@ -601,7 +601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1604,7 +1604,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#39b323d5a1efb37a219a0741216682171123f43f"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#95adffa306ed019d8dcf7b7abcd895ade84f4c84"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -1614,7 +1614,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#39b323d5a1efb37a219a0741216682171123f43f"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#95adffa306ed019d8dcf7b7abcd895ade84f4c84"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1630,7 +1630,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#39b323d5a1efb37a219a0741216682171123f43f"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#95adffa306ed019d8dcf7b7abcd895ade84f4c84"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1963,7 +1963,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2388,7 +2388,7 @@ checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 [[package]]
 name = "sqlstate"
 version = "0.2.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#f9e730dd731db1c07038faa2f43f2987e6b16149"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#4f22ee939f6a5e89e97cbf90e28ca75e7a6b5264"
 
 [[package]]
 name = "stable_deref_trait"

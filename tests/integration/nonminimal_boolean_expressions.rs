@@ -131,6 +131,46 @@ fn a_negated_comparison_is_reported_as_its_converse_wherever_it_sits() {
 }
 
 #[test]
+fn a_printed_clause_differing_only_in_the_spelling_of_is_not_distinct_from_is_not_reported() {
+    assert_eq!(
+        reported(
+            "CREATE TABLE t (a BOOLEAN, b BOOLEAN, x INT, y INT);
+             CREATE POLICY p ON t USING (NOT (x IS DISTINCT FROM y));
+             CREATE POLICY s ON t USING (NOT (a OR b OR NOT (x IS DISTINCT FROM y)));
+             CREATE POLICY q ON t USING (a AND NOT (x IS DISTINCT FROM y));
+             CREATE POLICY r ON t USING (NOT (x < y) AND NOT (x IS DISTINCT FROM y));
+             CREATE FUNCTION f() RETURNS SETOF INT LANGUAGE sql
+                 AS $$ SELECT 1 FROM t WHERE NOT (t.x IS DISTINCT FROM t.y) $$;"
+        ),
+        [
+            finding(
+                "f()",
+                "NOT (t.x IS DISTINCT FROM t.y)",
+                "t.x IS NOT DISTINCT FROM t.y"
+            ),
+            finding(
+                "t.r",
+                "NOT (x < y) AND NOT (x IS DISTINCT FROM y)",
+                "x >= y AND x IS NOT DISTINCT FROM y"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_script_where_clause_differing_only_in_the_spelling_of_is_not_distinct_from_is_reported() {
+    let constrainer: GenericConstrainer<ParserDB> = NonminimalBooleanExpression::default().into();
+    let database =
+        ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t (x INT, y INT);").unwrap();
+    let found = statement_findings(
+        &constrainer,
+        &database,
+        "DELETE FROM t WHERE NOT (x IS DISTINCT FROM y)",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
 fn a_term_redundant_term_reports_is_left_to_it() {
     assert_eq!(
         reported(
@@ -219,4 +259,27 @@ fn live_schema_expressions_are_reported() {
         .collect();
     objects.sort();
     assert_eq!(objects, ["t.c", "t.i", "t.p", "u"]);
+}
+
+#[test]
+fn live_clauses_written_is_not_distinct_from_are_not_reported() {
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        "CREATE TABLE documents (owner INTEGER, editor INTEGER,
+             CHECK (owner IS NOT DISTINCT FROM editor OR editor IS NULL));
+         ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON documents USING (owner IS NOT DISTINCT FROM 1);
+         CREATE INDEX owned ON documents (owner) WHERE owner IS NOT DISTINCT FROM editor;
+         CREATE VIEW owned_documents AS SELECT owner FROM documents WHERE owner IS NOT DISTINCT FROM editor;
+         CREATE FUNCTION same(a INTEGER, b INTEGER) RETURNS BOOLEAN LANGUAGE sql
+             RETURN a IS NOT DISTINCT FROM b;",
+    );
+    let constrainer: GenericConstrainer<PgDieselDatabase> =
+        NonminimalBooleanExpression::default().into();
+    let diagnostics: Vec<String> = constrainer
+        .diagnostics(&database)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(diagnostics, Vec::<String>::new());
 }
