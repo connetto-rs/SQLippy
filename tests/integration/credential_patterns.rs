@@ -172,3 +172,100 @@ fn stored_spellings_of_a_live_catalog_are_reported() {
     .collect();
     assert_eq!(found, expected);
 }
+
+/// A credential among the patterns of `LIKE ANY` or `ILIKE ANY` over an
+/// array is matched as a pattern too, and the negated forms are not reported.
+#[test]
+fn a_credential_in_a_quantified_array_is_reported() {
+    for (clause, matched) in [
+        (
+            format!("USING (owner_email LIKE ANY (ARRAY[{EMAIL}]))"),
+            format!("owner_email LIKE ANY (ARRAY[{EMAIL}])"),
+        ),
+        (
+            format!("USING (owner_email ILIKE ANY (ARRAY[{EMAIL}]))"),
+            format!("owner_email ILIKE ANY (ARRAY[{EMAIL}])"),
+        ),
+        (
+            format!("USING (owner_email LIKE ANY (ARRAY['%@example.com', ({EMAIL})::TEXT]))"),
+            format!("owner_email LIKE ANY (ARRAY['%@example.com', ({EMAIL})::TEXT])"),
+        ),
+        (
+            format!("USING (owner_email ~~ ANY (ARRAY[{EMAIL}]))"),
+            format!("owner_email ~~ ANY(ARRAY[{EMAIL}])"),
+        ),
+        (
+            format!("USING (owner_email ~~* ALL (ARRAY[{EMAIL}]))"),
+            format!("owner_email ~~* ALL(ARRAY[{EMAIL}])"),
+        ),
+    ] {
+        assert_eq!(
+            messages(&clause),
+            [format!(
+                "Policy 'own' on 'docs' matches against the credential as a pattern in `{matched}`, so wildcards in the credential match rows meant for other callers."
+            )],
+            "{clause}"
+        );
+    }
+    for clause in [
+        format!("USING (owner_email NOT LIKE ANY (ARRAY[{EMAIL}]))"),
+        format!("USING (owner_email !~~ ANY (ARRAY[{EMAIL}]))"),
+        format!("USING (owner_email !~~* ALL (ARRAY[{EMAIL}]))"),
+        format!("USING (owner_email = ANY (ARRAY[{EMAIL}]))"),
+        "USING (owner_email LIKE ANY (ARRAY['%@example.com', '%@example.org']))".to_owned(),
+    ] {
+        assert_eq!(messages(&clause), Vec::<String>::new(), "{clause}");
+    }
+}
+
+/// PostgreSQL stores `LIKE ANY`, `ILIKE ANY` and `LIKE ALL` over an array as
+/// `~~` and `~~*` under `ANY` and `ALL`, which a live catalog hands back.
+#[test]
+fn stored_quantified_matches_of_a_live_catalog_are_reported() {
+    use pg_diesel::PgDieselDatabase;
+
+    const STORED_EMAIL: &str = "current_setting('app.email'::TEXT, true)";
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        &format!(
+            "CREATE TABLE docs (owner_email TEXT);
+             CREATE POLICY a ON docs USING (owner_email LIKE ANY (ARRAY[{EMAIL}]));
+             CREATE POLICY b ON docs USING (owner_email ILIKE ANY (ARRAY['%@example.com', {EMAIL}]));
+             CREATE POLICY c ON docs USING (owner_email LIKE ALL (ARRAY[{EMAIL}]));
+             CREATE POLICY d ON docs USING (owner_email NOT LIKE ANY (ARRAY[{EMAIL}]));
+             CREATE POLICY e ON docs USING (owner_email NOT ILIKE ALL (ARRAY[{EMAIL}]));"
+        ),
+    );
+    let mut constrainer: GenericConstrainer<PgDieselDatabase> =
+        CredentialPatternPolicy::default().into();
+    constrainer.set_deployment(
+        Deployment::default()
+            .with_credential(STORED_EMAIL)
+            .expect("credential parses"),
+    );
+    let mut found: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.message().to_owned(),
+            other => panic!("unexpected failure {other}"),
+        })
+        .collect();
+    found.sort();
+    let expected: Vec<String> = [
+        ("a", format!("owner_email ~~ ANY(ARRAY[{STORED_EMAIL}])")),
+        (
+            "b",
+            format!("owner_email ~~* ANY(ARRAY['%@example.com'::TEXT, {STORED_EMAIL}])"),
+        ),
+        ("c", format!("owner_email ~~ ALL(ARRAY[{STORED_EMAIL}])")),
+    ]
+    .into_iter()
+    .map(|(policy, matched)| {
+        format!(
+            "Policy '{policy}' on 'docs' matches against the credential as a pattern in `{matched}`, so wildcards in the credential match rows meant for other callers."
+        )
+    })
+    .collect();
+    assert_eq!(found, expected);
+}
