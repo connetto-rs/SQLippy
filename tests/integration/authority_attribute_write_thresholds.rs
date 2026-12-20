@@ -59,6 +59,35 @@ fn write_at_or_below_arm_is_reported() {
 }
 
 #[test]
+fn a_threshold_read_through_the_projection_postgresql_prints_is_reported() {
+    let printed = |threshold: &str| {
+        schema(threshold).replace(
+            &format!("SELECT docs_with('{threshold}')"),
+            &format!("SELECT docs_with('{threshold}'::role) AS docs_with"),
+        )
+    };
+    assert_eq!(findings(&printed("writer")), 1);
+    assert_eq!(findings(&printed("admin")), 0);
+}
+
+#[test]
+fn a_live_catalog_threshold_is_reported() {
+    let (_container, database) = crate::live_catalog::catalog("public", &schema("writer"));
+    let mut constrainer: GenericConstrainer<pg_diesel::PgDieselDatabase> =
+        AuthorityAttributeWritableBelowThreshold::default().into();
+    constrainer.set_deployment(Deployment::example());
+    let objects: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected diagnostic {other}"),
+        })
+        .collect();
+    assert_eq!(objects, ["docs.writers_can_share"]);
+}
+
+#[test]
 fn write_above_arm_passes() {
     assert_eq!(findings(&schema("admin")), 0);
 }
@@ -214,7 +243,6 @@ fn membership_requires_a_literal_bound_from_a_scalar_helper_projection() {
         "SELECT docs_with('writer') UNION SELECT docs_with('writer')",
         "SELECT docs_with('writer') FROM docs",
         "SELECT docs_with('writer') WHERE true",
-        "SELECT docs_with('writer') AS allowed",
         "SELECT docs_with('writer'), 1",
         "SELECT docs_with(min_role => 'writer')",
         "SELECT docs_with(SELECT 'writer')",

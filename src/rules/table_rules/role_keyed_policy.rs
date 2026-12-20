@@ -23,6 +23,9 @@ use crate::{
 ///
 /// PostgreSQL resolves those names once, at `CREATE POLICY`, so the policy
 /// applies to whichever role ran the migration and never follows the caller.
+/// A catalog then holds the creating role in their place, so the rule
+/// judges explicit `CREATE POLICY` statements alone and reports nothing on a
+/// catalog read.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
