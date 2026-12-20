@@ -298,3 +298,34 @@ fn trail_declared_in_another_schema_is_still_audited() {
     constrainer.set_rule_level("unaudited_authority_table", Level::Deny);
     assert!(constrainer.validate_schema(&database).is_err());
 }
+
+#[test]
+fn live_postgres_reads_the_credential_postgresql_stores_with_an_alias() {
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        "CREATE ROLE probe_client;
+         CREATE TABLE uploads (uploader text);
+         ALTER TABLE uploads ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON uploads TO probe_client;
+         CREATE POLICY own ON uploads TO probe_client USING (uploader = (SELECT current_setting('app.user_id', true)));",
+    );
+    let mut constrainer: GenericConstrainer<pg_diesel::PgDieselDatabase> =
+        UnauditedAuthorityTable::default().into();
+    constrainer.set_deployment(
+        Deployment::default()
+            .with_app_role("probe_client")
+            .with_credential("current_setting('app.user_id', true)")
+            .expect("credential parses")
+            .with_audit_function("public", "record_audit", [WriteEvent::Insert]),
+    );
+    constrainer.set_rule_level("unaudited_authority_table", Level::Warn);
+    let objects: Vec<String> = constrainer
+        .diagnostics(&database)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected diagnostic {other}"),
+        })
+        .collect();
+    assert_eq!(objects, ["uploads"]);
+}
