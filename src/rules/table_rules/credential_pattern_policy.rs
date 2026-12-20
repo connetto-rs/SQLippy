@@ -7,16 +7,14 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{BinaryOperator, Expr, Visitor};
+use sqlparser_expr_eval::predicate::{pattern_match, quantified_pattern_match};
 
 use crate::{
     deployment::{Declaration, Deployment},
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{
-        function_reach_support::calls_catalog, ladder_support::listed_arguments,
-        policy_support::walked_clauses,
-    },
+    rules::policy_support::walked_clauses,
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -25,7 +23,9 @@ use crate::{
 ///
 /// `LIKE`, `ILIKE` and `SIMILAR TO` read `%` and `_` in their pattern as
 /// wildcards, and `~` and `~*` read a regular expression, so a caller whose
-/// credential holds `%` or `.*` matches the rows of every other caller. The
+/// credential holds `%` or `.*` matches the rows of every other caller. A
+/// credential among the `ARRAY[...]` patterns of `LIKE ANY` or `ILIKE ANY`,
+/// or of `~~` and `~~*` under `ANY` or `ALL`, is reported the same way. The
 /// clause is judged with its subqueries, and the credential may stand under
 /// casts or parentheses. The negated forms are not reported, since a wildcard
 /// there hides rows, nor a credential on the matched side or passed through a
@@ -126,22 +126,27 @@ impl CredentialPatterns<'_> {
             }
         }
     }
-}
 
-/// The pattern under the call PostgreSQL stores an `ESCAPE` clause or a
-/// `SIMILAR TO` pattern as, `like_escape` under `~~` and `~~*` and
-/// `similar_to_escape` under `~`, or `pattern` itself.
-fn escaped<'e>(operator: &BinaryOperator, pattern: &'e Expr) -> &'e Expr {
-    let escape = match operator {
-        BinaryOperator::PGLikeMatch | BinaryOperator::PGILikeMatch => "like_escape",
-        BinaryOperator::PGRegexMatch => "similar_to_escape",
-        _ => return pattern,
-    };
-    match pattern {
-        Expr::Function(call) if calls_catalog(call, escape) => listed_arguments(call)
-            .and_then(|arguments| arguments.first().copied())
-            .unwrap_or(pattern),
-        _ => pattern,
+    /// Whether `expr` is a match, not negated, against a declared credential
+    /// as its pattern or among its patterns.
+    fn matches_credential(&self, expr: &Expr) -> bool {
+        if let Some(matched) = pattern_match(expr) {
+            return !matched.negated && self.is_credential(matched.pattern);
+        }
+        if let Some(matched) = quantified_pattern_match(expr) {
+            return !matched.negated
+                && matched.elements().is_some_and(|patterns| {
+                    patterns.iter().any(|pattern| self.is_credential(pattern))
+                });
+        }
+        match expr {
+            Expr::BinaryOp {
+                op: BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexIMatch,
+                right,
+                ..
+            } => self.is_credential(right),
+            _ => false,
+        }
     }
 }
 
@@ -149,38 +154,7 @@ impl Visitor for CredentialPatterns<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        let (Expr::Like {
-            negated: false,
-            pattern,
-            ..
-        }
-        | Expr::ILike {
-            negated: false,
-            pattern,
-            ..
-        }
-        | Expr::SimilarTo {
-            negated: false,
-            pattern,
-            ..
-        }
-        | Expr::BinaryOp {
-            op:
-                BinaryOperator::PGRegexMatch
-                | BinaryOperator::PGRegexIMatch
-                | BinaryOperator::PGLikeMatch
-                | BinaryOperator::PGILikeMatch,
-            right: pattern,
-            ..
-        }) = expr
-        else {
-            return ControlFlow::Continue(());
-        };
-        let pattern = match expr {
-            Expr::BinaryOp { op, .. } => escaped(op, pattern),
-            _ => pattern,
-        };
-        if self.is_credential(pattern) {
+        if self.matches_credential(expr) {
             self.found.push(expr.to_string());
         }
         ControlFlow::Continue(())
