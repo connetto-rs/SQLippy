@@ -132,6 +132,34 @@ fn wrapped_row_dependent_constant_and_sublink_calls_pass() {
 }
 
 #[test]
+fn row_constructors_are_not_calls_but_calls_inside_them_are_reported() {
+    assert_eq!(
+        calls(
+            "CREATE POLICY compared ON docs USING (ROW(owner, team) < ROW('a', 1));
+             CREATE POLICY tested ON docs USING (ROW('a', 1) IS NOT NULL);
+             CREATE POLICY holding ON docs USING (ROW(owner, team) = ROW(current_setting('app.user_id', true), 1));",
+        ),
+        [("current_setting('app.user_id', true)".to_owned(), false)]
+    );
+}
+
+#[test]
+fn a_stored_row_comparison_is_not_reported() {
+    let (_container, database) = crate::live_catalog::catalog(
+        "public",
+        "CREATE TABLE t (a INT, b INT); ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING ((a, b) < (1, 2));",
+    );
+    let constrainer: GenericConstrainer<pg_diesel::PgDieselDatabase> =
+        UncachedPolicyCall::default().into();
+    let diagnostics: Vec<String> = constrainer
+        .diagnostics(&database)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(diagnostics, Vec::<String>::new());
+}
+
+#[test]
 fn a_call_beside_a_literal_without_a_known_stored_value_is_still_reported() {
     assert_eq!(
         calls(

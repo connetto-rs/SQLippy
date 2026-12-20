@@ -9,7 +9,7 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{Expr, FunctionArguments, FunctionBehavior, Query, Visitor};
-use sqlparser_expr_eval::Volatility;
+use sqlparser_expr_eval::{Volatility, predicate::is_row_call};
 
 use crate::{
     engine::Engine,
@@ -59,6 +59,9 @@ impl<DB: DatabaseLike> RowIndependentCalls<'_, '_, '_, DB> {
         let Expr::Function(call) = expression else {
             return Ok(());
         };
+        if is_row_call(expression) {
+            return Ok(());
+        }
         if matches!(
             call.args,
             FunctionArguments::None | FunctionArguments::Subquery(_)
