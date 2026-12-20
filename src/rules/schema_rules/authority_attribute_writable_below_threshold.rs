@@ -183,7 +183,14 @@ fn bound<DB: DatabaseLike>(
     if !select.from.is_empty() || select.selection.is_some() {
         return Ok(None);
     }
-    let [SelectItem::UnnamedExpr(Expr::Function(call))] = select.projection.as_slice() else {
+    let [
+        SelectItem::UnnamedExpr(Expr::Function(call))
+        | SelectItem::ExprWithAlias {
+            expr: Expr::Function(call),
+            ..
+        },
+    ] = select.projection.as_slice()
+    else {
         return Ok(None);
     };
     let FunctionArguments::List(arguments) = &call.args else {
