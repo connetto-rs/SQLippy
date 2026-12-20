@@ -9,12 +9,13 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::function_reach_support::is_builtin,
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
 rule_definition!(
     /// Struct defining a rule that reports a function or procedure without
-    /// documentation. PostgreSQL's own functions in `pg_catalog` and the
+    /// documentation. PostgreSQL's own functions and the
     /// functions an extension creates are not reported.
     ///
     /// The rule does not run on SQLite, which has no stored functions.
@@ -64,9 +65,7 @@ impl<DB: DatabaseLike> FunctionRule for MissingFunctionDoc<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.target_name().schema() == Some("pg_catalog")
-            || function.function_doc(database)?.is_some()
-        {
+        if is_builtin(database, function) || function.function_doc(database)?.is_some() {
             return Ok(());
         }
         let (noun, command) = if function.kind(database)? == FunctionKind::Procedure {

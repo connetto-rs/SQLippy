@@ -14,7 +14,10 @@ use sql_traits::{
 
 use crate::{
     error::{Interruption, PolicySite},
-    rules::{expression_site_support::body_statements, policy_support::walked_clauses},
+    rules::{
+        expression_site_support::body_statements, function_reach_support::is_builtin,
+        policy_support::walked_clauses,
+    },
     traits::{Reporter, reporter::signature},
 };
 
@@ -198,12 +201,9 @@ fn check_function_bodies<DB: DatabaseLike>(
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
     let problem = finder.problem();
-    let functions = database.functions().filter(|function| {
-        !matches!(
-            function.target_name().schema(),
-            Some("pg_catalog" | "information_schema")
-        )
-    });
+    let functions = database
+        .functions()
+        .filter(|function| !is_builtin(database, function));
     for function in functions {
         let scope = ExpressionScope::FunctionBody(function);
         let mut findings = Vec::new();

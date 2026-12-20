@@ -22,7 +22,7 @@ use sqlparser_plpgsql::{
 
 use crate::{
     error::{Interruption, PolicySite},
-    rules::policy_support::walked_clauses,
+    rules::{function_reach_support::is_builtin, policy_support::walked_clauses},
     traits::{Reporter, reporter::signature},
 };
 
@@ -180,11 +180,11 @@ pub(crate) fn check_text_bodies<DB: DatabaseLike>(
     Ok(())
 }
 
-/// The functions of `database` outside `pg_catalog`.
+/// The functions of `database` other than PostgreSQL's own.
 fn user_functions<DB: DatabaseLike>(database: &DB) -> impl Iterator<Item = &DB::Function> {
     database
         .functions()
-        .filter(|function| function.target_name().schema() != Some("pg_catalog"))
+        .filter(|function| !is_builtin(database, function))
 }
 
 /// The findings of the statements the text body of `function` runs.

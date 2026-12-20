@@ -21,7 +21,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::function_rules::readable,
+    rules::{function_reach_support::is_builtin, function_rules::readable},
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -289,7 +289,7 @@ impl<DB: DatabaseLike> FunctionRule for PlpgsqlAmbiguousName<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(database, function) {
             return Ok(());
         }
         let Some(Collision {

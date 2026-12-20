@@ -9,7 +9,10 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::interval_class_support::{Classes, column_classes, domain_classes, type_classes},
+    rules::{
+        function_reach_support::is_builtin,
+        interval_class_support::{Classes, column_classes, domain_classes, type_classes},
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
 
@@ -173,7 +176,7 @@ impl<DB: DatabaseLike> SchemaRule for UnrestrictedIntervalUnits<DB> {
             )?;
         }
         for function in database.functions() {
-            if function.target_name().schema() == Some("pg_catalog") {
+            if is_builtin(database, function) {
                 continue;
             }
             let mut sites = Vec::new();

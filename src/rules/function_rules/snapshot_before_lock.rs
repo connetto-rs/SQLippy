@@ -25,7 +25,7 @@ use crate::{
     rules::{
         cte_support::stored_table,
         expression_site_support::body_statements,
-        function_reach_support::{calls_catalog, literal_key},
+        function_reach_support::{calls_catalog, is_builtin, literal_key},
         literal_support::text_literal,
         plpgsql_flow_support::{FlowState, FlowVisitor, plpgsql_block, walk_block},
         trigger_support::evaluated,
@@ -287,7 +287,7 @@ impl<DB: DatabaseLike> Fragment<'_, DB> {
         let written = call.to_string();
         self.calls.extend(
             functions
-                .filter(|function| function.target_name().schema() != Some("pg_catalog"))
+                .filter(|function| !is_builtin(self.database, function))
                 .map(|function| (written.clone(), function)),
         );
     }
@@ -579,7 +579,7 @@ impl<DB: DatabaseLike> FunctionRule for SnapshotBeforeLock<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(database, function) {
             return Ok(());
         }
         let volatility = function.volatility();

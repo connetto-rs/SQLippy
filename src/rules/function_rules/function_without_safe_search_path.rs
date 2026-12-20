@@ -9,6 +9,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::function_reach_support::is_builtin,
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -87,7 +88,7 @@ impl<DB: DatabaseLike> FunctionRule for FunctionWithoutSafeSearchPath<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if function.target_name().schema() == Some("pg_catalog")
+        if is_builtin(database, function)
             || super::resolves_as_definer::<DB>(function)
             || matches!(
                 function.kind(database)?,

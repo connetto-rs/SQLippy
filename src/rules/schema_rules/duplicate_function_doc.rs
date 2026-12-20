@@ -6,7 +6,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::documentation_support::repeated_documentation,
+    rules::{documentation_support::repeated_documentation, function_reach_support::is_builtin},
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
 
@@ -15,8 +15,8 @@ rule_definition!(
     /// same words as an earlier function of its schema with another name.
     /// Overloads of one name often share their documentation, as all six
     /// overloads of PostgreSQL's `abs` read `absolute value`, so they are not
-    /// compared with each other. PostgreSQL's own functions in `pg_catalog`
-    /// and the functions an extension creates are not reported.
+    /// compared with each other. PostgreSQL's own functions and the functions
+    /// an extension creates are not reported.
     ///
     /// The rule does not run on SQLite, which has no stored functions.
     ///
@@ -78,7 +78,7 @@ impl<DB: DatabaseLike> SchemaRule for DuplicateFunctionDoc<DB> {
         let mut schemas: Vec<Vec<(&DB::Function, &str)>> = Vec::new();
         for function in database.functions() {
             let target = function.target_name();
-            if target.schema() == Some("pg_catalog") {
+            if is_builtin(database, function) {
                 continue;
             }
             let Some(documentation) = function.function_doc(database)? else {

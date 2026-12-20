@@ -68,6 +68,7 @@ use crate::{
             stored_column, stored_relation, stored_table,
         },
         function_body_support::parameter as body_parameter,
+        function_reach_support::is_builtin,
         grant_support::{function_callers, granted_callers, schema_of},
         helper_set_support::HelperSets,
         implication_support::{alternatives, left_to_prove},
@@ -110,8 +111,8 @@ use super::plpgsql_ambiguous_name::collision;
 /// the privileges the schema leaves after both, with those a role inherits.
 /// A declared role that neither the schema nor its cluster bootstrap creates
 /// is not checked. SQL and PL/pgSQL bodies are read for the tables they
-/// touch, and so are the bodies of the functions they call outside
-/// `pg_catalog` and of those these call, since a callee runs as the owner or
+/// touch, and so are the bodies of the functions of the schema they call
+/// and of those these call, since a callee runs as the owner or
 /// as its own owner, never as the caller. A body whose tables cannot be
 /// known, such as C code or one running dynamic SQL through `EXECUTE`, is
 /// reported as well, since nothing shows it stays away from protected
@@ -225,7 +226,7 @@ use super::plpgsql_ambiguous_name::collision;
 /// alias renaming its columns confines nothing.
 /// Every function of the schema the body calls is held to the same test,
 /// except a `SECURITY DEFINER` function every caller may execute directly,
-/// which this rule judges on its own. Functions in `pg_catalog` besides
+/// which this rule judges on its own. PostgreSQL's own functions besides
 /// `set_config` are trusted.
 /// A `SECURITY DEFINER` function the callers may not execute counts too
 /// when neither it nor a function it reaches is `VOLATILE`, so none writes,
@@ -582,7 +583,7 @@ impl<DB: DatabaseLike> FunctionRule for ExposedDefinerOverProtectedTable<DB> {
 }
 
 /// Adds to `protected` each table with row-level security that `function`, or
-/// a function it reaches outside `pg_catalog`, reads or writes, skipping the
+/// a function of the schema it reaches, reads or writes, skipping the
 /// functions in `walked`, and answers whether it reaches any. The first body
 /// whose tables cannot be read goes to `unreadable`.
 fn protected_reach<'db, DB: DatabaseLike>(
@@ -593,7 +594,7 @@ fn protected_reach<'db, DB: DatabaseLike>(
     unreadable: &mut Option<LookupError>,
 ) -> Result<bool, LookupError> {
     let address = ptr::from_ref(function);
-    if function.target_name().schema() == Some("pg_catalog") || walked.contains(&address) {
+    if is_builtin(database, function) || walked.contains(&address) {
         return Ok(false);
     }
     walked.push(address);
@@ -759,7 +760,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             Err(error) => return Err(error),
         };
         for callee in callees {
-            let confined = if callee.target_name().schema() == Some("pg_catalog") {
+            let confined = if is_builtin(self.database, callee) {
                 callee.target_name().name() != "set_config"
             } else {
                 self.runs_for_every_caller(callee)?
@@ -899,7 +900,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             Err(error) => return Err(error),
         };
         for callee in callees {
-            let confined = if callee.target_name().schema() == Some("pg_catalog") {
+            let confined = if is_builtin(database, callee) {
                 callee.target_name().name() != "set_config"
             } else {
                 self.runs_for_every_caller(callee)? || self.confines(callee)?
@@ -926,7 +927,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if function.volatility() == FunctionBehavior::Volatile {
             return Ok(false);
         }
-        if function.target_name().schema() == Some("pg_catalog") {
+        if is_builtin(self.database, function) {
             return Ok(true);
         }
         let callees = match function.referenced_functions(self.database) {
@@ -2480,7 +2481,7 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
     ) -> Result<bool, LookupError> {
         let database = self.confinement.database;
         for function in database.functions_reached_by(call, IdentifierCase::Folded)? {
-            let otherwise = if function.target_name().schema() == Some("pg_catalog") {
+            let otherwise = if is_builtin(database, function) {
                 function.volatility() == FunctionBehavior::Volatile
             } else {
                 function.security_mode() != FunctionSecurity::Definer
@@ -5175,7 +5176,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     matches!(
                         definition,
                         ColumnDefinition::FunctionResult { function, .. }
-                            if function.target_name().schema() != Some("pg_catalog")
+                            if !is_builtin(database, function)
                     ) && binding
                         .entry()
                         .is_some_and(|entry| ptr::eq(entry.factor(), relation))
@@ -9266,7 +9267,7 @@ impl<'d, DB: DatabaseLike> UnderRole<'d, DB> {
         let database = self.database;
         let address = ptr::from_ref(function);
         let arguments = positional_arguments(call, function)?;
-        if function.target_name().schema() == Some("pg_catalog")
+        if is_builtin(database, function)
             || self.reading.contains(&address)
             || function.volatility() == FunctionBehavior::Volatile
             || function.returns_set()
@@ -9395,7 +9396,7 @@ fn yields_alike<DB: DatabaseLike>(
                     || reads_session_state(call)
                     || !reached(database, call).is_some_and(|functions| {
                         functions.iter().all(|function| {
-                            function.target_name().schema() == Some("pg_catalog")
+                            is_builtin(database, function)
                                 || function.security_mode() == FunctionSecurity::Definer
                         })
                     }) =>
@@ -9552,7 +9553,7 @@ fn helper_value<DB: DatabaseLike>(
     let [function] = reached(database, call)?[..] else {
         return None;
     };
-    if function.target_name().schema() == Some("pg_catalog")
+    if is_builtin(database, function)
         || function.returns_set()
         || !CallerBound::new(confinement, None, None)
             .invoked_alike(function)

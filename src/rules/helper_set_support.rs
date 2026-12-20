@@ -26,6 +26,7 @@ use crate::{
     deployment::{Deployment, fully_unfolded},
     rules::{
         existence_oracle_support::{identifier, resolves_alike},
+        function_reach_support::is_builtin,
         ladder_support::{Ladders, called, defaulted_arguments, listed_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_query_body, sql_set_body},
@@ -426,7 +427,7 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
             return Ok(false);
         }
         for function in called {
-            let admitted = if function.target_name().schema() == Some("pg_catalog") {
+            let admitted = if is_builtin(self.database, function) {
                 !(definer && reads_role(&function.stored_name(), arguments))
             } else {
                 !definer

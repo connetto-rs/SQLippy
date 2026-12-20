@@ -20,6 +20,7 @@ use crate::{
         authority_support::is_credential_value,
         cte_support::{WithScopes, join_constraint, same_name, stored_column, stored_table},
         function_body_support::{function_body, parameter},
+        function_reach_support::is_builtin,
         grant_support::schema_of,
         key_support::{
             checked_each_statement, checked_whenever_set, equality_keys, key_pairs, no_inheritors,
@@ -439,7 +440,10 @@ impl<DB: DatabaseLike> SchemaRule for CrossTenantCap<DB> {
         database: &DB,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
-        for function in database.functions() {
+        for function in database
+            .functions()
+            .filter(|function| !is_builtin(database, function))
+        {
             let path = function.search_path(database)?;
             let mut visitor = TenantJoins {
                 database,

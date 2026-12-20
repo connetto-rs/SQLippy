@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, OperandType},
-    traits::{ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, TableLike, ViewLike},
+    traits::{ColumnLike, DataTypeLike, DatabaseLike, TableLike, ViewLike},
     utils::walk::walk,
 };
 use sqlparser::ast::{BinaryOperator, Expr, Query, Statement, Visitor};
@@ -17,6 +17,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         function_body_support::{BodyNode, function_body},
+        function_reach_support::is_builtin,
         null_support::may_hold_null,
         statement_support::selects,
     },
@@ -308,12 +309,10 @@ impl<DB: DatabaseLike> SchemaRule for NullableConcatenation<DB> {
                 }
             }
         }
-        for function in database.functions().filter(|function| {
-            !matches!(
-                function.target_name().schema(),
-                Some("pg_catalog" | "information_schema")
-            )
-        }) {
+        for function in database
+            .functions()
+            .filter(|function| !is_builtin(database, function))
+        {
             let scope = ExpressionScope::FunctionBody(function);
             let mut findings = Vec::new();
             function_body(database, function, |node| -> Result<(), LookupError> {

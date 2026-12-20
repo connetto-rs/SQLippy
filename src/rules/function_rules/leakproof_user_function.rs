@@ -6,6 +6,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
+    rules::function_reach_support::is_builtin,
     traits::{Constrainer, FunctionRule, GenericConstrainer, Reporter, reporter::signature},
 };
 
@@ -17,8 +18,8 @@ use crate::{
 /// the caller cannot read. A body that raises an error or a notice naming an
 /// argument, or whose running time depends on one, discloses those rows.
 /// Whether a body is free of such channels cannot be read from its text, so
-/// every marking is reported for audit. PostgreSQL's own functions in
-/// `pg_catalog` are not reported.
+/// every marking is reported for audit. PostgreSQL's own functions are not
+/// reported.
 ///
 /// The rule does not run on SQLite, which has no stored functions.
 ///
@@ -90,7 +91,7 @@ impl<DB: DatabaseLike> FunctionRule for LeakproofUserFunction<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        if !function.is_leakproof() || function.target_name().schema() == Some("pg_catalog") {
+        if !function.is_leakproof() || is_builtin(database, function) {
             return Ok(());
         }
         let signature = signature(function, database);

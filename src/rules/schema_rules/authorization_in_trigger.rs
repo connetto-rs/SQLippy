@@ -33,7 +33,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        function_reach_support::reachable_functions,
+        function_reach_support::{is_builtin, reachable_functions},
         literal_support::text_literal,
         plpgsql_flow_support::plpgsql_block,
         policy_support::{Command, applied, sql_query_body},
@@ -139,9 +139,7 @@ impl<DB: DatabaseLike> Visitor for Helpers<'_, DB> {
         {
             Ok(reached) => {
                 for function in reached {
-                    if function.target_name().schema() != Some("pg_catalog")
-                        && !self.found.contains(&function)
-                    {
+                    if !is_builtin(self.database, function) && !self.found.contains(&function) {
                         self.found.push(function);
                     }
                 }
@@ -743,7 +741,7 @@ impl<DB: DatabaseLike> Visitor for ReachingCalls<'_, '_, DB> {
             if function == self.helper {
                 return ControlFlow::Break(None);
             }
-            if function.target_name().schema() == Some("pg_catalog") {
+            if is_builtin(self.database, function) {
                 continue;
             }
             let carries = if let Some(&carries) = self.carrying.get(function) {

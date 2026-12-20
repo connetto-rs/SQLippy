@@ -11,7 +11,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         function_body_support::function_body,
-        function_reach_support::{calls_catalog, literal_key},
+        function_reach_support::{calls_catalog, is_builtin, literal_key},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
 };
@@ -147,7 +147,10 @@ impl<DB: DatabaseLike> SchemaRule for RepeatedSettingRead<DB> {
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
         let mut readers = BTreeMap::<_, Vec<(&DB::Function, bool)>>::new();
-        for function in database.functions() {
+        for function in database
+            .functions()
+            .filter(|function| !is_builtin(database, function))
+        {
             let mut settings = Settings::default();
             function_body(
                 database,

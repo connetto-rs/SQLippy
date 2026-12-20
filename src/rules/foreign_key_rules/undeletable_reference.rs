@@ -25,6 +25,7 @@ use crate::{
     rules::{
         cte_support::stored_table,
         expression_site_support::{is_null_literal, parsed_body_statements},
+        function_reach_support::is_builtin,
         function_rules::unreadable_body,
         key_support::key_pairs,
         null_support::may_hold_null,
@@ -561,7 +562,7 @@ fn clears<DB: DatabaseLike>(
     let mut pending = vec![function];
     let mut visited = HashSet::new();
     while let Some(function) = pending.pop() {
-        if !visited.insert(function) || function.target_name().schema() == Some("pg_catalog") {
+        if !visited.insert(function) || is_builtin(database, function) {
             continue;
         }
         if body_clears(database, function, child, foreign_key)? {
@@ -597,7 +598,7 @@ fn may_clear<DB: DatabaseLike>(
     }
     let functions = database
         .functions()
-        .filter(|function| function.target_name().schema() != Some("pg_catalog"));
+        .filter(|function| !is_builtin(database, function));
     for function in functions {
         let executable = match role {
             Some(role) => function.can_execute(role, database)?,

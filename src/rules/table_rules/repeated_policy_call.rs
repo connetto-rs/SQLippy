@@ -14,7 +14,10 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::{policy_support::walked_clauses, volatility_support::runs_volatile},
+    rules::{
+        function_reach_support::is_builtin, policy_support::walked_clauses,
+        volatility_support::runs_volatile,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -71,10 +74,7 @@ impl<DB: DatabaseLike> Calls<'_, '_, '_, DB> {
         if reached.peek().is_none()
             || reached.any(|function| {
                 function.volatility() == FunctionBehavior::Volatile
-                    || matches!(
-                        function.target_name().schema(),
-                        Some("pg_catalog" | "information_schema")
-                    )
+                    || is_builtin(self.database, function)
             })
         {
             return Ok(());

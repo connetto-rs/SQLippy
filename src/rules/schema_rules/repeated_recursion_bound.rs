@@ -18,6 +18,7 @@ use crate::{
     rules::{
         cte_support::{RecursiveItem, same_name},
         expression_site_support::body_statements,
+        function_reach_support::is_builtin,
         literal_support::number_literal,
         policy_support::walked_clauses,
         statement_support::selects,
@@ -242,12 +243,9 @@ fn sites<DB: DatabaseLike>(database: &DB) -> Result<Vec<SiteBounds<'_, DB>>, Int
             }
         }
     }
-    let functions = database.functions().filter(|function| {
-        !matches!(
-            function.target_name().schema(),
-            Some("pg_catalog" | "information_schema")
-        )
-    });
+    let functions = database
+        .functions()
+        .filter(|function| !is_builtin(database, function));
     for function in functions {
         let mut bounds = bounds_of(&body_statements(function));
         if let Some(statements) = function.atomic_statements(database)? {
