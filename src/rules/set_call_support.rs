@@ -3,17 +3,19 @@
 //! `row IN (SELECT * FROM call)` they read as.
 
 use sqlparser_expr_eval::syntax::unnest;
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, ops::ControlFlow, sync::LazyLock};
 
 use sql_traits::{
     errors::LookupError,
     structs::{ColumnScope, IdentifierCase, QueryOutput, WrittenCall},
     traits::{DatabaseLike, FunctionLike},
+    utils::walk::{walk, walk_mut},
 };
 use sqlparser::{
     ast::{
         Expr, Function, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
-        ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value,
+        ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value, Visitor,
+        VisitorMut, WildcardAdditionalOptions,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -225,6 +227,128 @@ impl<'query> SetCall<'query> {
             self.factor
         )
     }
+}
+
+/// `expression` with each subquery whose select reads one set-returning call
+/// alone and lists every column the call returns once and in order, as
+/// [`lists_every_column`] reads it, selecting `*` in place of the list, or
+/// `None` when it holds no such subquery. The subquery yields the same rows
+/// and columns either way, and PostgreSQL stores `SELECT *` of a call as
+/// such a list.
+///
+/// # Errors
+///
+/// Returns the lookup error resolving a call or its columns raised.
+pub(crate) fn listing_every_column<DB: DatabaseLike>(
+    database: &DB,
+    expression: &Expr,
+) -> Result<Option<Expr>, LookupError> {
+    /// The positions, in walk order, of the queries listing every column.
+    struct Listings<'d, DB> {
+        database: &'d DB,
+        visited: usize,
+        listing: Vec<usize>,
+    }
+
+    impl<DB: DatabaseLike> Visitor for Listings<'_, DB> {
+        type Break = LookupError;
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<LookupError> {
+            if let SetExpr::Select(select) = query.body.as_ref() {
+                match lists_every_column(self.database, select) {
+                    Ok(true) => self.listing.push(self.visited),
+                    Ok(false) => {}
+                    Err(error) => return ControlFlow::Break(error),
+                }
+            }
+            self.visited += 1;
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Selects `*` in the queries at the positions in walk order `listing`
+    /// holds.
+    struct Starred<'l> {
+        visited: usize,
+        listing: &'l [usize],
+    }
+
+    impl VisitorMut for Starred<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            if self.listing.contains(&self.visited)
+                && let SetExpr::Select(select) = query.body.as_mut()
+            {
+                select.projection =
+                    vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
+            }
+            self.visited += 1;
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut listings = Listings {
+        database,
+        visited: 0,
+        listing: Vec::new(),
+    };
+    if let ControlFlow::Break(error) = walk(expression, &mut listings) {
+        return Err(error);
+    }
+    if listings.listing.is_empty() {
+        return Ok(None);
+    }
+    let mut starred = expression.clone();
+    let ControlFlow::Continue(()) = walk_mut(
+        &mut starred,
+        &mut Starred {
+            visited: 0,
+            listing: &listings.listing,
+        },
+    ) else {
+        unreachable!("selecting `*` never breaks the walk")
+    };
+    Ok(Some(starred))
+}
+
+/// Whether `select` reads one set-returning call alone and lists each column
+/// the call returns once and in order, without an alias, through a reference
+/// [`SetCall::column`] reads, so its rows and the names and order of its
+/// columns are those of `SELECT *` from the call.
+///
+/// # Errors
+///
+/// Returns the lookup error resolving the call or its columns raised.
+fn lists_every_column<DB: DatabaseLike>(
+    database: &DB,
+    select: &Select,
+) -> Result<bool, LookupError> {
+    let [from] = select.from.as_slice() else {
+        return Ok(false);
+    };
+    if !from.joins.is_empty()
+        || !select.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            )
+        })
+    {
+        return Ok(false);
+    }
+    let Some(call) = SetCall::of_factor(database, &from.relation)? else {
+        return Ok(false);
+    };
+    Ok(select.projection.len() == call.width()
+        && select
+            .projection
+            .iter()
+            .enumerate()
+            .all(|(position, item)| {
+                item_expression(item).and_then(|expression| call.column(expression))
+                    == Some(position)
+            }))
 }
 
 /// The select of `query` when it writes nothing beyond a select list, a

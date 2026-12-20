@@ -1091,6 +1091,65 @@ fn a_key_pair_a_recursive_helper_may_not_seed_is_reported() {
     }
 }
 
+/// The keys of resources onto organizations `app` reports, inserting a
+/// resource where its organization is among the rows `check` yields and
+/// reading an organization where it is among the rows `read` yields, each a
+/// subquery over `organizations_with('admin')`.
+fn organization_resources(read: &str, check: &str) -> Vec<String> {
+    objects_under(
+        Deployment::default().with_app_role("app"),
+        &format!(
+            "CREATE ROLE app;
+             CREATE TABLE memberships (organization_namespace_id uuid NOT NULL,
+               organization_id uuid NOT NULL, user_id text NOT NULL, role text NOT NULL,
+               PRIMARY KEY (organization_namespace_id, organization_id, user_id));
+             CREATE FUNCTION organizations_with(wanted text) RETURNS TABLE (namespace_id uuid, id uuid)
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+               SELECT membership.organization_namespace_id, membership.organization_id
+               FROM public.memberships membership
+               WHERE membership.user_id = current_setting('app.user_id', true) AND membership.role = wanted
+             $$;
+             CREATE TABLE organizations (namespace_id uuid NOT NULL, id uuid NOT NULL,
+               PRIMARY KEY (namespace_id, id));
+             ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY readable ON organizations FOR SELECT TO app
+               USING ((namespace_id, id) IN ({read}));
+             GRANT SELECT ON organizations TO app;
+             CREATE TABLE resources (id uuid PRIMARY KEY, organization_namespace_id uuid NOT NULL,
+               organization_id uuid NOT NULL,
+               CONSTRAINT resources_organization FOREIGN KEY (organization_namespace_id, organization_id)
+                 REFERENCES organizations (namespace_id, id));
+             ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY writable ON resources FOR INSERT TO app
+               WITH CHECK ((organization_namespace_id, organization_id) IN ({check}));
+             GRANT INSERT ON resources TO app;"
+        ),
+    )
+}
+
+#[test]
+fn a_key_confined_by_every_helper_column_projected_by_name_is_clean() {
+    for helper in [
+        "SELECT * FROM organizations_with('admin')",
+        "SELECT namespace_id, id FROM organizations_with('admin')",
+        "SELECT namespace_id, id FROM organizations_with('admin') organizations_with(namespace_id, id)",
+        "SELECT organizations_with.namespace_id, organizations_with.id FROM organizations_with('admin'::text) organizations_with(namespace_id, id)",
+    ] {
+        assert_eq!(
+            organization_resources(helper, helper),
+            Vec::<String>::new(),
+            "{helper}"
+        );
+    }
+    assert_eq!(
+        organization_resources(
+            "SELECT * FROM organizations_with('admin')",
+            "SELECT id, namespace_id FROM organizations_with('admin')"
+        ),
+        ["resources.resources_organization"]
+    );
+}
+
 /// The typed templates [`slot_schema`] reports when the slots policy states
 /// `readable`, the check states `check` and `helpers` defines the helpers
 /// both read.
