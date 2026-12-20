@@ -134,8 +134,9 @@ fn a_negated_comparison_is_reported_as_its_converse_wherever_it_sits() {
 fn a_printed_clause_differing_only_in_the_spelling_of_is_not_distinct_from_is_not_reported() {
     assert_eq!(
         reported(
-            "CREATE TABLE t (a BOOLEAN, x INT, y INT);
+            "CREATE TABLE t (a BOOLEAN, b BOOLEAN, x INT, y INT);
              CREATE POLICY p ON t USING (NOT (x IS DISTINCT FROM y));
+             CREATE POLICY s ON t USING (NOT (a OR b OR NOT (x IS DISTINCT FROM y)));
              CREATE POLICY q ON t USING (a AND NOT (x IS DISTINCT FROM y));
              CREATE POLICY r ON t USING (NOT (x < y) AND NOT (x IS DISTINCT FROM y));
              CREATE FUNCTION f() RETURNS SETOF INT LANGUAGE sql
