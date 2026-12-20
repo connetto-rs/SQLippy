@@ -16,10 +16,10 @@ use sql_traits::{
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
-    AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionCalledOnNull,
-    FunctionSecurity, Ident, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, Statement, TableAlias, TableFactor, TableFunctionArgs, Value, Visitor,
-    WildcardAdditionalOptions,
+    AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    FunctionCalledOnNull, FunctionSecurity, Ident, ObjectName, Query, Select, SelectItem, SetExpr,
+    SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, TableFunctionArgs, Value,
+    Visitor, WildcardAdditionalOptions,
 };
 
 use crate::{
@@ -263,39 +263,44 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
     }
 
     /// The expression yielding the rows of the arm `arm`, as
-    /// [`select_members`], [`projected_row`] or [`Self::renamed_columns`]
-    /// reads a select.
+    /// [`Self::renamed_columns`] reads a select projecting the columns of a
+    /// call under an alias listing column names, and [`select_members`] or
+    /// [`projected_row`] reads any other select.
     fn arm_members<'q>(&self, arm: &'q SetExpr) -> Result<Option<Cow<'q, Expr>>, LookupError> {
         match arm {
             SetExpr::Select(select) => {
+                if let Some(aliased) = aliased_columns(select)
+                    && !aliased.1.columns.is_empty()
+                {
+                    return Ok(self.renamed_columns(select, aliased)?.map(Cow::Owned));
+                }
                 if let Some(members) = select_members(select) {
                     return Ok(Some(members));
                 }
-                if let Some(row) = projected_row(select) {
-                    return Ok(Some(Cow::Owned(row)));
-                }
-                Ok(self.renamed_columns(select)?.map(Cow::Owned))
+                Ok(projected_row(select).map(Cow::Owned))
             }
             SetExpr::Query(query) => self.body_members(query),
             _ => Ok(None),
         }
     }
 
-    /// The expression yielding the rows of `select`, when it reads one
-    /// set-returning call alone under an alias renaming its leading columns,
-    /// projects columns of the call through that alias and filters nothing.
+    /// The expression yielding the rows of `select`, which reads `call` alone
+    /// under `alias` and projects the columns `projected` through it, when the
+    /// call returns a set, `alias` renames its leading columns and `select`
+    /// filters nothing.
     /// Each projected name stands for the column the call declares at the
     /// position the alias exposes that name, so one projected column reads
     /// as `(call).column` and several as the row [`projected_row`] writes.
     /// A call returning a set of a built-in scalar yields its own rows when
     /// the alias names its one column and `select` projects it.
-    fn renamed_columns(&self, select: &Select) -> Result<Option<Expr>, LookupError> {
+    fn renamed_columns(
+        &self,
+        select: &Select,
+        (call, alias, projected): (Function, &TableAlias, Vec<String>),
+    ) -> Result<Option<Expr>, LookupError> {
         if !filters_nothing(select) {
             return Ok(None);
         }
-        let Some((call, alias, projected)) = aliased_columns(select) else {
-            return Ok(None);
-        };
         let Some(function) =
             called(self.database, &call)?.filter(|function| function.returns_set())
         else {

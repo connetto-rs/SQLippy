@@ -601,7 +601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1334,9 +1334,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -1604,7 +1604,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#95adffa306ed019d8dcf7b7abcd895ade84f4c84"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#c7dcf77426f205ba6bd7e30acba76e71c6d7cd15"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -1614,7 +1614,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#95adffa306ed019d8dcf7b7abcd895ade84f4c84"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#c7dcf77426f205ba6bd7e30acba76e71c6d7cd15"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1630,7 +1630,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#95adffa306ed019d8dcf7b7abcd895ade84f4c84"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#c7dcf77426f205ba6bd7e30acba76e71c6d7cd15"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1963,7 +1963,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2326,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#db2ff4d75856337e098b0e6c29c2f94be4f81fe3"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#1f9eebb68c012b2fc1f6b79f3d1c6c64f92e5b16"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
