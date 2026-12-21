@@ -374,6 +374,33 @@ impl<'db, DB: DatabaseLike> Premises<'db, DB> {
         }
     }
 
+    /// The rows `arm` reads, the one at `index` first meeting `facts`,
+    /// normalized, and each other meeting the filters the arm reads it
+    /// under, with what the arm's filters state of each and the columns its
+    /// equalities pair.
+    fn of_arm(arm: &Arm<'db, DB>, index: usize, facts: Vec<Expr>) -> Self {
+        let first = &arm.rows[index];
+        let mut premises = Self::new(first.table, facts, first.stated.clone());
+        let mut positions = vec![0; arm.rows.len()];
+        for (position, read) in arm.rows.iter().enumerate() {
+            if position == index {
+                continue;
+            }
+            positions[position] = premises.push_read(read, Vec::new());
+        }
+        premises.equal = arm
+            .equal
+            .iter()
+            .map(|((row, column), (other, other_column))| {
+                (
+                    (positions[*row], column.clone()),
+                    (positions[*other], other_column.clone()),
+                )
+            })
+            .collect();
+        premises
+    }
+
     /// Adds a row of `table`, read within `within`, and returns its index.
     fn push(&mut self, table: &'db DB::Table, within: Vec<&'db DB::Function>) -> usize {
         self.rows.push(Premise {
@@ -383,6 +410,20 @@ impl<'db, DB: DatabaseLike> Premises<'db, DB> {
             within,
         });
         self.rows.len() - 1
+    }
+
+    /// Adds the row `read`, read within `within`, meeting the filters its arm
+    /// reads it under, with what they state of it, and returns its index.
+    fn push_read(&mut self, read: &Row<'db, DB>, within: Vec<&'db DB::Function>) -> usize {
+        let index = self.push(read.table, within);
+        let added = &mut self.rows[index];
+        added.facts.extend(
+            read.facts
+                .iter()
+                .flat_map(|fact| conjuncts(fact).into_iter().map(normalized)),
+        );
+        added.open.extend(read.stated.iter().cloned());
+        index
     }
 
     /// Takes the first statement left to expand, with the row it states of.
@@ -1605,7 +1646,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
             if row.read_by_writer
                 || self.entails(
-                    row,
+                    arm,
+                    index,
                     &Self::row_facts(row, index, &drawn_columns, context),
                     condition.original,
                 )?
@@ -1663,11 +1705,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }
         let facts = Self::row_facts(row, index, drawn_columns, context);
         for filter in &sublink.filters {
-            if !self.entails(row, &facts, filter)? {
+            if !self.entails(arm, index, &facts, filter)? {
                 return Ok(false);
             }
         }
-        Ok(sublink.past_security || row.read_by_writer || self.row_readable(row, &facts, role)?)
+        Ok(sublink.past_security
+            || row.read_by_writer
+            || self.row_readable(arm, index, &facts, role)?)
     }
 
     /// Whether `arm`, an arm of `helper`, draws the key columns `operands`
@@ -1739,7 +1783,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 continue;
             }
             if self.entails(
-                row,
+                arm,
+                index,
                 &Self::row_facts(row, index, drawn_columns, context),
                 &stated,
             )? {
@@ -1987,15 +2032,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         }))
     }
 
-    /// Whether `row`, meeting `facts`, passes the `SELECT` policies `role`
-    /// meets on its table.
+    /// Whether the row of `arm` at `index`, meeting `facts`, passes the
+    /// `SELECT` policies `role` meets on its table.
     fn row_readable(
         &self,
-        row: &Row<'a, DB>,
+        arm: &Arm<'a, DB>,
+        index: usize,
         facts: &[Expr],
         role: Option<&'a DB::Role>,
     ) -> Result<bool, LookupError> {
-        let table = row.table;
+        let table = arm.rows[index].table;
         let Some(security) = row_security(self.database, table, RowStatement::Select, role)? else {
             return Ok(false);
         };
@@ -2006,7 +2052,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             for term in gate.restrictive() {
                 let condition = term.expression().expression();
                 if !is_tautology(self.database, table, condition)?
-                    && !self.entails(row, facts, condition)?
+                    && !self.entails(arm, index, facts, condition)?
                 {
                     return Ok(false);
                 }
@@ -2015,7 +2061,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             for term in gate.permissive() {
                 let condition = term.expression().expression();
                 if is_tautology(self.database, table, condition)?
-                    || self.entails(row, facts, condition)?
+                    || self.entails(arm, index, facts, condition)?
                 {
                     admitted = true;
                     break;
@@ -2028,16 +2074,18 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(true)
     }
 
-    /// Whether `row`, meeting every one of `facts`, stated of its columns,
-    /// meets `target`. Besides `facts`, the rows the row's filters draw its
-    /// columns from tell what it meets, as [`Self::premises_entail`] expands
-    /// them.
+    /// Whether the row of `arm` at `index`, meeting every one of `facts`,
+    /// stated of its columns, meets `target`. Besides `facts`, the other
+    /// rows the arm reads and the rows the filters of each draw columns from
+    /// tell what it meets, as [`Self::premises_hold`] reads them.
     fn entails(
         &self,
-        row: &Row<'a, DB>,
+        arm: &Arm<'a, DB>,
+        index: usize,
         facts: &[Expr],
         target: &Expr,
     ) -> Result<bool, LookupError> {
+        let row = &arm.rows[index];
         let facts: Vec<Expr> = facts
             .iter()
             .flat_map(|fact| conjuncts(fact).into_iter().map(normalized))
@@ -2050,11 +2098,19 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if self.entails_normalized(&with, &target, false)? {
             return Ok(true);
         }
-        if row.stated.is_empty() {
+        let joined = arm.rows.iter().enumerate().any(|(other, read)| {
+            other != index && (!read.facts.is_empty() || !read.stated.is_empty())
+        });
+        if !joined && row.stated.is_empty() {
             return Ok(false);
         }
         self.cases_left.set(MAX_CASES);
-        self.premises_entail(Premises::new(row.table, facts, row.stated.clone()), &target)
+        let premises = Premises::of_arm(arm, index, facts);
+        if joined {
+            self.premises_hold(premises, &target)
+        } else {
+            self.premises_entail(premises, &target)
+        }
     }
 
     /// Whether the first row of `premises` meets `target`, normalized, in
@@ -2304,14 +2360,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let mut case = premises.clone();
         let first = case.rows.len();
         for read in &arm.rows {
-            let index = case.push(read.table, within.to_vec());
-            let added = &mut case.rows[index];
-            added.facts.extend(
-                read.facts
-                    .iter()
-                    .flat_map(|fact| conjuncts(fact).into_iter().map(normalized)),
-            );
-            added.open.extend(read.stated.iter().cloned());
+            case.push_read(read, within.to_vec());
         }
         for ((read, column), (other, other_column)) in &arm.equal {
             case.equal.push((

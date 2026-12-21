@@ -4405,3 +4405,106 @@ fn a_call_leaving_a_parameter_to_its_default_is_read_with_the_default_bound() {
         .collect();
     assert_eq!(outcomes, cases);
 }
+
+/// [`MATERIALIZED_SOURCE`] with savepoints under forks, proposals naming a
+/// savepoint and a submission under one fork, and `resources_with` yielding
+/// each savepoint a proposal of an unblocked submission names.
+fn proposed_savepoints() -> String {
+    edited(
+        MATERIALIZED_SOURCE,
+        &[
+            (
+                "CREATE TABLE resources (id UUID PRIMARY KEY,
+      organization_id UUID NOT NULL REFERENCES organizations, UNIQUE (id, organization_id));",
+                "CREATE TABLE resources (id UUID PRIMARY KEY,
+      organization_id UUID NOT NULL REFERENCES organizations, kind TEXT NOT NULL,
+      parent_id UUID, parent_kind TEXT,
+      UNIQUE (id, organization_id), UNIQUE (organization_id, id, kind), UNIQUE (id, parent_id),
+      CHECK ((kind = 'organization') = (parent_id IS NULL)),
+      CHECK ((kind = 'organization') = (parent_kind IS NULL)),
+      CONSTRAINT resources_parent_fkey FOREIGN KEY (organization_id, parent_id, parent_kind)
+        REFERENCES resources (organization_id, id, kind));
+    CREATE TABLE savepoints (id UUID PRIMARY KEY, fork_id UUID NOT NULL, UNIQUE (id, fork_id),
+      CONSTRAINT savepoints_fork_fkey FOREIGN KEY (id, fork_id) REFERENCES resources (id, parent_id));
+    CREATE TABLE proposals (id UUID PRIMARY KEY, submission_id UUID NOT NULL,
+      fork_id UUID NOT NULL, savepoint_id UUID NOT NULL,
+      CONSTRAINT proposals_fork_fkey FOREIGN KEY (submission_id, fork_id)
+        REFERENCES resources (id, parent_id),
+      CONSTRAINT proposals_savepoint_fkey FOREIGN KEY (savepoint_id, fork_id)
+        REFERENCES savepoints (id, fork_id));
+    GRANT SELECT ON savepoints, proposals TO owner;",
+            ),
+            (
+                "WITH granted AS MATERIALIZED (
+        SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())
+      ) SELECT * FROM granted",
+                "WITH submissions AS MATERIALIZED (
+        SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())
+      )
+      SELECT resource.id FROM public.resources resource
+      JOIN public.proposals proposal ON proposal.savepoint_id = resource.id
+      WHERE proposal.submission_id IN (SELECT * FROM submissions)",
+            ),
+        ],
+    )
+}
+
+/// Whether the tag key of labels, confined to the rows `resources_with`
+/// yields, is reported on `schema`.
+fn reports_label_key(schema: &str) -> bool {
+    objects(&format!(
+        "{schema}
+    CREATE TABLE labels (id UUID PRIMARY KEY, tag_id UUID NOT NULL REFERENCES tags);
+    GRANT SELECT, INSERT ON labels TO app;
+    ALTER TABLE labels ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY labels_select ON labels FOR SELECT TO app USING (true);
+    CREATE POLICY labels_insert ON labels FOR INSERT TO app
+      WITH CHECK (tag_id IN (SELECT authz.resources_with()));"
+    ))
+    .contains(&"labels.labels_tag_id_fkey".to_owned())
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_its_row_to_keys_meeting_at_a_parent_excludes_is_clean_on_the_referenced_row()
+ {
+    assert!(!reports_label_key(&proposed_savepoints()));
+}
+
+#[test]
+fn a_restrictive_read_a_helper_joining_its_row_to_keys_meeting_at_a_parent_leaves_open_is_reported_on_the_referenced_row()
+ {
+    for edit in [
+        (
+            "SELECT id FROM public.resources WHERE organization_id NOT IN (SELECT authz.blocking())",
+            "SELECT id FROM public.resources",
+        ),
+        (
+            "CONSTRAINT resources_parent_fkey FOREIGN KEY (organization_id, parent_id, parent_kind)
+        REFERENCES resources (organization_id, id, kind)",
+            "CONSTRAINT resources_parent_fkey FOREIGN KEY (parent_id) REFERENCES resources (id)",
+        ),
+        (
+            "FOREIGN KEY (id, fork_id) REFERENCES resources (id, parent_id)",
+            "FOREIGN KEY (id) REFERENCES resources (id)",
+        ),
+        (
+            "FOREIGN KEY (submission_id, fork_id)
+        REFERENCES resources (id, parent_id)",
+            "FOREIGN KEY (submission_id) REFERENCES resources (id)",
+        ),
+        (
+            "FOREIGN KEY (savepoint_id, fork_id)
+        REFERENCES savepoints (id, fork_id)",
+            "FOREIGN KEY (savepoint_id) REFERENCES savepoints (id)",
+        ),
+        (
+            "JOIN public.proposals proposal ON proposal.savepoint_id = resource.id",
+            "JOIN public.proposals proposal ON proposal.id = resource.id",
+        ),
+    ] {
+        assert!(
+            reports_label_key(&edited(&proposed_savepoints(), &[edit])),
+            "{edit:?}"
+        );
+    }
+}
