@@ -2,6 +2,8 @@
 //! API. The search path shapes were measured on PostgreSQL 17 and 18 with a
 //! caller holding a temporary `docs` table over a three-row `public.docs`.
 
+use std::fmt::Write as _;
+
 use crate::common::edited;
 use sql_traits::errors::LookupError;
 use sql_traits::structs::{Deployment as Requests, SessionSetting, SettingValue};
@@ -11299,4 +11301,192 @@ fn a_literal_argument_cast_to_another_overload_or_value_does_not_state_the_bare_
             "{policy}"
         );
     }
+}
+
+/// Each restrictive policy with a body beside it that states it or that admits
+/// a row it refuses, over a table `{t}`.
+const STATED: [(&str, &str); 36] = [
+    ("n NOT IN (1, 2)", "n NOT IN (1, 2)"),
+    ("NOT (n IN (1, 2))", "NOT (n IN (1, 2))"),
+    ("kind NOT IN ('x', 'y')", "kind NOT IN ('x', 'y')"),
+    ("kind <> 'x'", "kind <> 'x'"),
+    ("kind LIKE 'a%'", "kind LIKE 'a%'"),
+    ("kind NOT LIKE 'a%'", "kind NOT LIKE 'a%'"),
+    ("NOT (kind LIKE 'a%')", "NOT (kind LIKE 'a%')"),
+    (
+        "kind NOT ILIKE 'a#%' ESCAPE '#'",
+        "kind NOT ILIKE 'a#%' ESCAPE '#'",
+    ),
+    ("n BETWEEN 1 AND 3", "n BETWEEN 1 AND 3"),
+    ("n BETWEEN 1 AND 3 AND flag", "n BETWEEN 1 AND 3 AND flag"),
+    ("n NOT BETWEEN 1 AND 3", "n NOT BETWEEN 1 AND 3"),
+    ("n IN (id, 4)", "n IN (id, 4)"),
+    ("n IS NOT DISTINCT FROM 1", "n IS NOT DISTINCT FROM 1"),
+    (
+        "NOT (n = 1 AND flag OR hidden)",
+        "NOT (n = 1 AND flag OR hidden)",
+    ),
+    ("LOWER(kind) <> 'x'", "LOWER(kind) <> 'x'"),
+    ("tier <> 'gold'", "tier <> 'gold'"),
+    ("tier <> 'gold'", "tier <> 'gold'::authz.tier"),
+    (
+        "tier NOT IN ('gold', 'lead')",
+        "tier NOT IN ('gold', 'lead')",
+    ),
+    ("label NOT IN ('x', 'y')", "label NOT IN ('x', 'y')"),
+    (
+        "(SELECT authz.caller_kind()) NOT IN ('x', 'y')",
+        "(SELECT authz.caller_kind()) NOT IN ('x', 'y')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id)",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id)",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.live)",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.live)",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.note <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.note <> 'x')",
+    ),
+    (
+        "EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.note NOT IN ('x', 'y'))",
+        "EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.note NOT IN ('x', 'y'))",
+    ),
+    (
+        "id NOT IN (SELECT l.item FROM public.links l WHERE l.live)",
+        "id NOT IN (SELECT l.item FROM public.links l WHERE l.live)",
+    ),
+    (
+        "NOT (id IN (SELECT l.item FROM public.links l WHERE l.live AND l.item > 0))",
+        "NOT (id IN (SELECT l.item FROM public.links l WHERE l.live AND l.item > 0))",
+    ),
+    (
+        "id <> ALL (ARRAY(SELECT * FROM public.blocked()))",
+        "id <> ALL (ARRAY(SELECT * FROM public.blocked()))",
+    ),
+    (
+        "ARRAY(SELECT authz.numbers()) @> ARRAY[n]",
+        "ARRAY(SELECT authz.numbers()) @> ARRAY[n]",
+    ),
+    ("n = 1 OR kind <> 'x'", "n = 1 OR kind <> 'x'"),
+    ("NOT flag", "NOT flag"),
+    ("NOT (n = 1)", "NOT (n = 1)"),
+    (
+        "id < (SELECT max(l.item) FROM public.links l)",
+        "id < (SELECT max(l.item) FROM public.links l)",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'x')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same(l.note) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same(l.note) <> 'x')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same({t}.kind) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same({t}.kind) <> 'x')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.matches(l.note, 'x'))",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.matches(l.note, 'x'))",
+    ),
+];
+
+/// Each restrictive policy with a body admitting a row it refuses.
+const WEAKER: [(&str, &str); 12] = [
+    ("n NOT IN (1, 2, 3)", "n NOT IN (1, 2)"),
+    ("kind <> 'x'", "kind <> 'y'"),
+    ("kind <> 'xy'::varchar(1)", "kind <> 'xy'"),
+    ("kind NOT LIKE 'a%'", "kind NOT ILIKE 'A_'"),
+    ("n BETWEEN 1 AND 3", "n BETWEEN 1 AND 4"),
+    ("NOT (n = 1 AND (flag OR hidden))", "NOT (n = 1 AND flag)"),
+    ("tier NOT IN ('gold', 'lead')", "tier <> 'gold'"),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id)",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND l.live)",
+    ),
+    (
+        "id NOT IN (SELECT l.item FROM public.links l)",
+        "id NOT IN (SELECT l.item FROM public.links l WHERE l.live)",
+    ),
+    ("NOT flag", "id > 0"),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'y')",
+    ),
+    (
+        "EXISTS (SELECT 1 FROM authz.caller_kind() AS c(kind) WHERE lower(c.kind) <> 'x')",
+        "EXISTS (SELECT 1 FROM authz.caller_kind() AS c(kind) WHERE lower(c.kind) <> 'y')",
+    ),
+];
+
+/// PostgreSQL stores a policy deparsed and a body as written.
+#[test]
+fn a_body_repeating_its_policy_states_it_over_a_parsed_and_a_stored_catalog() {
+    let mut schema = String::from(
+        "CREATE ROLE reader NOLOGIN;
+         CREATE SCHEMA authz;
+         GRANT USAGE ON SCHEMA authz TO reader;
+         ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO reader;
+         CREATE TYPE authz.tier AS ENUM ('gold', 'lead', 'iron');
+         CREATE TABLE public.links (item INT NOT NULL, live BOOLEAN NOT NULL, note TEXT NOT NULL);
+         GRANT SELECT ON public.links TO reader;
+         CREATE FUNCTION public.blocked() RETURNS TABLE (id INT) LANGUAGE sql STABLE
+           SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+           AS $$ SELECT l.item FROM public.links l $$;
+         CREATE FUNCTION authz.numbers() RETURNS SETOF INT LANGUAGE sql STABLE
+           SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+           AS $$ SELECT l.item FROM public.links l $$;
+         CREATE FUNCTION authz.caller_kind() RETURNS TEXT LANGUAGE sql STABLE
+           SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+           AS $$ SELECT current_setting('app.kind', true) $$;
+         CREATE FUNCTION authz.same(value TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+           AS $$ SELECT value $$;
+         CREATE FUNCTION authz.matches(value TEXT, wanted TEXT) RETURNS BOOLEAN LANGUAGE sql
+           IMMUTABLE AS $$ SELECT value = wanted $$;",
+    );
+    for (index, (policy, body)) in STATED.iter().chain(&WEAKER).enumerate() {
+        let table = format!("t{index}");
+        let policy = policy.replace("{t}", &table);
+        let body = body.replace("{t}", &table);
+        write!(
+            schema,
+            "CREATE TABLE public.{table} (id INT NOT NULL, n INT NOT NULL, kind TEXT NOT NULL,
+               label VARCHAR(5) NOT NULL, tier authz.tier NOT NULL, flag BOOLEAN NOT NULL,
+               hidden BOOLEAN NOT NULL);
+             ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON public.{table} TO reader;
+             CREATE POLICY p ON public.{table} FOR SELECT TO reader USING (id > 0);
+             CREATE POLICY r ON public.{table} AS RESTRICTIVE FOR SELECT TO reader
+               USING ({policy});
+             CREATE FUNCTION public.f{index}() RETURNS SETOF INT LANGUAGE sql STABLE
+               SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT {table}.id FROM public.{table} WHERE id > 0 AND ({body}) $$;"
+        )
+        .expect("a string takes any write");
+    }
+    let weaker: Vec<String> = (STATED.len()..STATED.len() + WEAKER.len())
+        .map(|index| format!("f{index}()"))
+        .collect();
+    let mut parsed = exposed(reader_deployment(), &schema);
+    parsed.sort();
+    assert_eq!(parsed, weaker, "over the parsed schema");
+    let (_container, catalog) = crate::live_catalog::catalog_of(&["public", "authz"], &schema);
+    let mut constrainer: GenericConstrainer<pg_diesel::PgDieselDatabase> =
+        ExposedDefinerOverProtectedTable::default().into();
+    constrainer.set_deployment(reader_deployment());
+    let mut stored: Vec<String> = constrainer
+        .diagnostics(&catalog)
+        .into_iter()
+        .map(|error| match error {
+            Error::Violation(violation) => violation.object().to_owned(),
+            other => panic!("unexpected failure: {other}"),
+        })
+        .collect();
+    stored.sort();
+    assert_eq!(stored, weaker, "over the stored catalog");
 }

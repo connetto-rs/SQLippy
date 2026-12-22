@@ -2,8 +2,8 @@
 
 use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference, unwrapped};
 use sqlparser_expr_eval::{
-    CallCoercions, CallResolution as ResolvedCall, Coercion, CoercionStep, Context, Type,
-    builtin_type,
+    CallCoercions, CallResolution as ResolvedCall, Coercion, CoercionStep, Context, Evaluation,
+    Resolved, Type, builtin_type,
     predicate::{
         Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies,
         every_row_of, filters_nothing, is_within, keeps_existence, limits_nothing, membership,
@@ -2400,6 +2400,7 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
         Some(CallsOver {
             database: self.body.confinement.database,
             table: self.table,
+            ranges: Vec::new(),
         })
     }
 
@@ -2436,32 +2437,108 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
     }
 }
 
-/// The calls a condition on a row of `table` makes, resolved by the catalog.
+/// The calls and columns a condition on a row of `table`, renamed by
+/// [`stated`], names, resolved by the catalog.
 struct CallsOver<'a, DB: DatabaseLike> {
     database: &'a DB,
     table: &'a DB::Table,
+    /// The stored tables each `SELECT` around the read node ranges over,
+    /// under their aliases, innermost last.
+    ranges: Vec<Vec<(String, &'a DB::Table)>>,
 }
 
 impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
-    /// The function `call` selects and the conversion of each argument, when
-    /// every name `call` writes means alike on any search path, since a body
-    /// may resolve it on another path than a policy. A column of a
-    /// subquery's own relation takes no type in the scope of the table, which
-    /// leaves the call unresolved.
-    fn resolved(
-        &self,
-        call: &Expr,
-    ) -> Option<CallCoercions<FunctionHandle<'a, DB>, CastHandle<'a, DB>, CatalogType>> {
-        let path_free = walk_expressions(call, |expression| {
+    /// The table `alias` ranges over, `0` naming the tested row's.
+    fn range(&self, alias: &str) -> Option<&'a DB::Table> {
+        if alias == "0" {
+            return Some(self.table);
+        }
+        self.ranges
+            .iter()
+            .rev()
+            .flatten()
+            .find_map(|(range, table)| (range == alias).then_some(*table))
+    }
+
+    /// The type of `expression`, a bare column of `table` or a call over its
+    /// columns.
+    fn type_name(&self, expression: &Expr, table: &'a DB::Table) -> Option<TargetName<'static>> {
+        let scope = ExpressionScope::Table(table);
+        let context = ExpressionContext::for_expression(
+            expression,
+            &scope,
+            self.database,
+            IdentifierCase::AsWritten,
+        )
+        .ok()?;
+        let OperandType::Known { type_name, .. } = context.type_of(expression).ok()? else {
+            return None;
+        };
+        Some(type_name.into_owned())
+    }
+
+    /// The type of the column `reference` names. A bare name is a column of
+    /// the tested row outside every subquery, and is written in none by
+    /// [`stated`].
+    fn column_type(&self, reference: &Expr) -> Option<TargetName<'static>> {
+        match reference {
+            Expr::Identifier(_) if self.ranges.is_empty() => self.type_name(reference, self.table),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                let table = self.range(&parts[0].value)?;
+                self.type_name(&Expr::Identifier(parts[1].clone()), table)
+            }
+            _ => None,
+        }
+    }
+
+    /// `call` with each column a subquery around it reads written as a null of
+    /// the column's type, which resolves in the scope of the tested table.
+    fn unscoped<'e>(&self, call: &'e Expr) -> Cow<'e, Expr> {
+        if self.ranges.is_empty() {
+            return Cow::Borrowed(call);
+        }
+        let mut call = call.clone();
+        let _ = walk_expressions_mut(&mut call, |node| {
+            if let Some(name) = self.column_type(node) {
+                let parts = name.schema().into_iter().chain([name.name()]);
+                let parts =
+                    parts.map(|part| ObjectNamePart::Identifier(Ident::with_quote('"', part)));
+                *node = Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(Expr::Value(Value::Null.into())),
+                    data_type: DataType::Custom(ObjectName(parts.collect()), Vec::new()),
+                    format: None,
+                };
+            }
+            ControlFlow::<Infallible>::Continue(())
+        });
+        Cow::Owned(call)
+    }
+
+    /// Whether every name `call` writes means alike on any search path, since
+    /// a body may resolve it on another path than a policy.
+    fn is_path_free(&self, call: &Expr) -> bool {
+        walk_expressions(call, |expression| {
             if named_alike_anywhere(self.database, expression) {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())
             }
-        });
-        if path_free.is_break() {
+        })
+        .is_continue()
+    }
+
+    /// The function `call` selects and the conversion of each argument, when
+    /// [`Self::is_path_free`] accepts it.
+    fn resolved(
+        &self,
+        call: &Expr,
+    ) -> Option<CallCoercions<FunctionHandle<'a, DB>, CastHandle<'a, DB>, CatalogType>> {
+        if !self.is_path_free(call) {
             return None;
         }
+        let call = self.unscoped(call);
+        let call = call.as_ref();
         let scope = ExpressionScope::Table(self.table);
         let context = ExpressionContext::for_expression(
             call,
@@ -2495,7 +2572,7 @@ impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
 }
 
 impl<'a, DB: DatabaseLike> Context for CallsOver<'a, DB> {
-    type Reference = Infallible;
+    type Reference = Expr;
     type Type = CatalogType;
     type Operator = Infallible;
     type Function = FunctionHandle<'a, DB>;
@@ -2514,6 +2591,58 @@ impl<'a, DB: DatabaseLike> Context for CallsOver<'a, DB> {
         expression: &Expr,
     ) -> Result<Option<ResolvedCall<Self::Function, Self::Cast, CatalogType>>, Infallible> {
         Ok(self.resolved(expression).map(ResolvedCall::Function))
+    }
+
+    fn expression(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Evaluation<CatalogType>>, Infallible> {
+        Ok(
+            if matches!(expression, Expr::Function(_)) && self.is_path_free(expression) {
+                self.type_name(&self.unscoped(expression), self.table)
+                    .map(|name| Evaluation::unknown(identity_of(&name)))
+            } else {
+                None
+            },
+        )
+    }
+
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<Expr, CatalogType>>, Infallible> {
+        Ok(self.column_type(expression).map(|name| Resolved {
+            reference: expression.clone(),
+            evaluation: Evaluation::unknown(identity_of(&name)),
+        }))
+    }
+
+    fn enter_select(&mut self, select: &Select) -> Result<bool, Infallible> {
+        let ranges = select
+            .from
+            .iter()
+            .flat_map(|from| {
+                iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+            })
+            .filter_map(|factor| match factor {
+                TableFactor::Table {
+                    name,
+                    alias: Some(alias),
+                    args: None,
+                    ..
+                } => {
+                    let table = stored_table(self.database, name, None).ok()??;
+                    Some((alias.name.value.clone(), table))
+                }
+                _ => None,
+            })
+            .collect();
+        self.ranges.push(ranges);
+        Ok(true)
+    }
+
+    fn leave_select(&mut self) {
+        self.ranges.pop();
     }
 }
 

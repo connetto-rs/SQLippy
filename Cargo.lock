@@ -471,7 +471,7 @@ checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 [[package]]
 name = "diesel"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#12d51b15dd97e7957cf6f47c5ed4bb9e675a2f6e"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#e1bc9e66b8cb58330ebdb24eea61a599ca5b2506"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "diesel_attribute_parser"
 version = "0.1.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#12d51b15dd97e7957cf6f47c5ed4bb9e675a2f6e"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#e1bc9e66b8cb58330ebdb24eea61a599ca5b2506"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -507,7 +507,7 @@ dependencies = [
 [[package]]
 name = "diesel_derives"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#12d51b15dd97e7957cf6f47c5ed4bb9e675a2f6e"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#e1bc9e66b8cb58330ebdb24eea61a599ca5b2506"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -520,7 +520,7 @@ dependencies = [
 [[package]]
 name = "diesel_table_macro_syntax"
 version = "0.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#12d51b15dd97e7957cf6f47c5ed4bb9e675a2f6e"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#e1bc9e66b8cb58330ebdb24eea61a599ca5b2506"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -566,7 +566,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 [[package]]
 name = "dsl_auto_type"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#12d51b15dd97e7957cf6f47c5ed4bb9e675a2f6e"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#e1bc9e66b8cb58330ebdb24eea61a599ca5b2506"
 dependencies = [
  "darling",
  "either",
@@ -1604,7 +1604,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#96f66adb895884cc527a7f8686cf9242e65bbd23"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -1614,7 +1614,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#96f66adb895884cc527a7f8686cf9242e65bbd23"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1630,7 +1630,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#96f66adb895884cc527a7f8686cf9242e65bbd23"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2250,7 +2250,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#2b4a2fca89ad5dbf2d2b44c8b7fcf233835e7392"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#14d0be2a91be4e82c61ae285b4265a2d82cf06b0"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2326,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#e5c27864683a4898a2652fd3dfcfd7bcc6f03cb2"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#b68d9dd1763f8551515c69dda3d0cabed6db2667"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -2388,7 +2388,7 @@ checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 [[package]]
 name = "sqlstate"
 version = "0.2.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#12d51b15dd97e7957cf6f47c5ed4bb9e675a2f6e"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#e1bc9e66b8cb58330ebdb24eea61a599ca5b2506"
 
 [[package]]
 name = "stable_deref_trait"
