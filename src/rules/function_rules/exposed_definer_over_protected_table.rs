@@ -2460,9 +2460,9 @@ impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
             .find_map(|(range, table)| (range == alias).then_some(*table))
     }
 
-    /// What `expression`, a column of `table` or a call, may hold, any value
-    /// of its type.
-    fn typed(&self, expression: &Expr, table: &'a DB::Table) -> Option<Evaluation<CatalogType>> {
+    /// The type of `expression`, a bare column of `table` or a call over its
+    /// columns.
+    fn type_name(&self, expression: &Expr, table: &'a DB::Table) -> Option<TargetName<'static>> {
         let scope = ExpressionScope::Table(table);
         let context = ExpressionContext::for_expression(
             expression,
@@ -2474,7 +2474,45 @@ impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
         let OperandType::Known { type_name, .. } = context.type_of(expression).ok()? else {
             return None;
         };
-        Some(Evaluation::unknown(identity_of(&type_name)))
+        Some(type_name.into_owned())
+    }
+
+    /// The type of the column `reference` names. A bare name is a column of
+    /// the tested row outside every subquery, and is written in none by
+    /// [`stated`].
+    fn column_type(&self, reference: &Expr) -> Option<TargetName<'static>> {
+        match reference {
+            Expr::Identifier(_) if self.ranges.is_empty() => self.type_name(reference, self.table),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                let table = self.range(&parts[0].value)?;
+                self.type_name(&Expr::Identifier(parts[1].clone()), table)
+            }
+            _ => None,
+        }
+    }
+
+    /// `call` with each column a subquery around it reads written as a null of
+    /// the column's type, which resolves in the scope of the tested table.
+    fn unscoped<'e>(&self, call: &'e Expr) -> Cow<'e, Expr> {
+        if self.ranges.is_empty() {
+            return Cow::Borrowed(call);
+        }
+        let mut call = call.clone();
+        let _ = walk_expressions_mut(&mut call, |node| {
+            if let Some(name) = self.column_type(node) {
+                let parts = name.schema().into_iter().chain([name.name()]);
+                let parts =
+                    parts.map(|part| ObjectNamePart::Identifier(Ident::with_quote('"', part)));
+                *node = Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(Expr::Value(Value::Null.into())),
+                    data_type: DataType::Custom(ObjectName(parts.collect()), Vec::new()),
+                    format: None,
+                };
+            }
+            ControlFlow::<Infallible>::Continue(())
+        });
+        Cow::Owned(call)
     }
 
     /// Whether every name `call` writes means alike on any search path, since
@@ -2491,9 +2529,7 @@ impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
     }
 
     /// The function `call` selects and the conversion of each argument, when
-    /// [`Self::is_path_free`] accepts it. A column of a subquery's own relation
-    /// takes no type in the scope of the table, which leaves the call
-    /// unresolved.
+    /// [`Self::is_path_free`] accepts it.
     fn resolved(
         &self,
         call: &Expr,
@@ -2501,6 +2537,8 @@ impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
         if !self.is_path_free(call) {
             return None;
         }
+        let call = self.unscoped(call);
+        let call = call.as_ref();
         let scope = ExpressionScope::Table(self.table);
         let context = ExpressionContext::for_expression(
             call,
@@ -2561,32 +2599,21 @@ impl<'a, DB: DatabaseLike> Context for CallsOver<'a, DB> {
     ) -> Result<Option<Evaluation<CatalogType>>, Infallible> {
         Ok(
             if matches!(expression, Expr::Function(_)) && self.is_path_free(expression) {
-                self.typed(expression, self.table)
+                self.type_name(&self.unscoped(expression), self.table)
+                    .map(|name| Evaluation::unknown(identity_of(&name)))
             } else {
                 None
             },
         )
     }
 
-    /// A bare name is a column of the tested row outside every subquery, and
-    /// is written in none by [`stated`].
     fn reference(
         &mut self,
         expression: &Expr,
     ) -> Result<Option<Resolved<Expr, CatalogType>>, Infallible> {
-        let column = match expression {
-            Expr::Identifier(_) if self.ranges.is_empty() => self.typed(expression, self.table),
-            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [alias, column] => self
-                    .range(&alias.value)
-                    .and_then(|table| self.typed(&Expr::Identifier(column.clone()), table)),
-                _ => None,
-            },
-            _ => None,
-        };
-        Ok(column.map(|evaluation| Resolved {
+        Ok(self.column_type(expression).map(|name| Resolved {
             reference: expression.clone(),
-            evaluation,
+            evaluation: Evaluation::unknown(identity_of(&name)),
         }))
     }
 

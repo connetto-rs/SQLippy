@@ -11305,7 +11305,7 @@ fn a_literal_argument_cast_to_another_overload_or_value_does_not_state_the_bare_
 
 /// Each restrictive policy with a body beside it that states it or that admits
 /// a row it refuses, over a table `{t}`.
-const STATED: [(&str, &str); 32] = [
+const STATED: [(&str, &str); 36] = [
     ("n NOT IN (1, 2)", "n NOT IN (1, 2)"),
     ("NOT (n IN (1, 2))", "NOT (n IN (1, 2))"),
     ("kind NOT IN ('x', 'y')", "kind NOT IN ('x', 'y')"),
@@ -11377,10 +11377,26 @@ const STATED: [(&str, &str); 32] = [
         "id < (SELECT max(l.item) FROM public.links l)",
         "id < (SELECT max(l.item) FROM public.links l)",
     ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'x')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same(l.note) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same(l.note) <> 'x')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same({t}.kind) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.same({t}.kind) <> 'x')",
+    ),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.matches(l.note, 'x'))",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND authz.matches(l.note, 'x'))",
+    ),
 ];
 
 /// Each restrictive policy with a body admitting a row it refuses.
-const WEAKER: [(&str, &str); 10] = [
+const WEAKER: [(&str, &str); 12] = [
     ("n NOT IN (1, 2, 3)", "n NOT IN (1, 2)"),
     ("kind <> 'x'", "kind <> 'y'"),
     ("kind <> 'xy'::varchar(1)", "kind <> 'xy'"),
@@ -11397,6 +11413,14 @@ const WEAKER: [(&str, &str); 10] = [
         "id NOT IN (SELECT l.item FROM public.links l WHERE l.live)",
     ),
     ("NOT flag", "id > 0"),
+    (
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'x')",
+        "NOT EXISTS (SELECT 1 FROM public.links l WHERE l.item = {t}.id AND lower(l.note) <> 'y')",
+    ),
+    (
+        "EXISTS (SELECT 1 FROM authz.caller_kind() AS c(kind) WHERE lower(c.kind) <> 'x')",
+        "EXISTS (SELECT 1 FROM authz.caller_kind() AS c(kind) WHERE lower(c.kind) <> 'y')",
+    ),
 ];
 
 /// PostgreSQL stores a policy deparsed and a body as written.
@@ -11419,7 +11443,11 @@ fn a_body_repeating_its_policy_states_it_over_a_parsed_and_a_stored_catalog() {
            AS $$ SELECT l.item FROM public.links l $$;
          CREATE FUNCTION authz.caller_kind() RETURNS TEXT LANGUAGE sql STABLE
            SECURITY DEFINER SET search_path = pg_catalog, pg_temp
-           AS $$ SELECT current_setting('app.kind', true) $$;",
+           AS $$ SELECT current_setting('app.kind', true) $$;
+         CREATE FUNCTION authz.same(value TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+           AS $$ SELECT value $$;
+         CREATE FUNCTION authz.matches(value TEXT, wanted TEXT) RETURNS BOOLEAN LANGUAGE sql
+           IMMUTABLE AS $$ SELECT value = wanted $$;",
     );
     for (index, (policy, body)) in STATED.iter().chain(&WEAKER).enumerate() {
         let table = format!("t{index}");
