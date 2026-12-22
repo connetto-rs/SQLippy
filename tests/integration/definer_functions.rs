@@ -11091,3 +11091,212 @@ fn a_definer_inserting_a_value_of_a_helper_reading_the_role_setting_meets_each_c
         ["block_self()"]
     );
 }
+
+/// The deployment exposing `public` to `reader`.
+fn reader_deployment() -> Deployment {
+    Deployment::default()
+        .with_app_role("reader")
+        .with_exposed_schema("public")
+}
+
+/// The definers reported over [`scoped_schema`].
+fn scoped_items(overloads: &str, policy: &str, body: &str) -> Vec<String> {
+    exposed(reader_deployment(), &scoped_schema(overloads, policy, body))
+}
+
+/// A schema whose restrictive policy of `items` states `policy` and whose
+/// body of `readable_items` states `body`, beside the functions `overloads`
+/// declares. `scope_allows` reads its caller's role, so neither term is
+/// settled by value.
+fn scoped_schema(overloads: &str, policy: &str, body: &str) -> String {
+    format!(
+        "CREATE ROLE reader NOLOGIN;
+             CREATE SCHEMA authz;
+             ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+             ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO reader;
+             GRANT USAGE ON SCHEMA authz TO reader;
+             CREATE TYPE authz.list_verb AS ENUM ('read', 'insert');
+             CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL);
+             ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON items TO reader;
+             CREATE FUNCTION authz.scope_allows(table_name TEXT, verb authz.list_verb)
+               RETURNS BOOLEAN
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT table_name <> current_user AND verb IS NOT NULL $$;
+             {overloads}
+             CREATE POLICY items_select ON items FOR SELECT TO reader
+               USING (owner = current_setting('app.user_id', true));
+             CREATE POLICY items_scope ON items AS RESTRICTIVE FOR SELECT TO reader
+               USING ({policy});
+             CREATE FUNCTION readable_items() RETURNS SETOF INT
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT item.id FROM public.items item
+                 WHERE item.owner = current_setting('app.user_id', true) AND {body} $$;"
+    )
+}
+
+const ANY_VERB: &str = "CREATE FUNCTION authz.any_verb(verbs authz.list_verb[]) RETURNS BOOLEAN
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+      AS $$ SELECT verbs IS NOT NULL AND current_user <> '' $$;";
+
+/// PostgreSQL stores the bare literal of a policy cast to the parameter type
+/// and keeps a body as written.
+#[test]
+fn a_stored_policy_states_the_bare_literal_arguments_of_a_body() {
+    let bare = "(SELECT authz.scope_allows('items', 'read'))";
+    let labelled = "CREATE FUNCTION authz.labelled(label TEXT) RETURNS BOOLEAN
+          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+          AS $$ SELECT label <> current_user $$;
+        CREATE FUNCTION authz.labelled(label VARCHAR) RETURNS BOOLEAN
+          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+          AS $$ SELECT label = current_user $$;";
+    for (overloads, policy, body, reported) in [
+        ("", bare, bare, false),
+        (
+            ANY_VERB,
+            "authz.any_verb('{read}')",
+            "authz.any_verb('{read}')",
+            false,
+        ),
+        (
+            labelled,
+            "authz.labelled('items'::varchar)",
+            "authz.labelled('items')",
+            true,
+        ),
+    ] {
+        let (_container, catalog) =
+            crate::live_catalog::catalog("public", &scoped_schema(overloads, policy, body));
+        let mut constrainer: GenericConstrainer<pg_diesel::PgDieselDatabase> =
+            ExposedDefinerOverProtectedTable::default().into();
+        constrainer.set_deployment(reader_deployment());
+        assert_eq!(
+            !constrainer.diagnostics(&catalog).is_empty(),
+            reported,
+            "{policy} beside {body}"
+        );
+    }
+}
+
+#[test]
+fn a_literal_argument_cast_to_its_parameter_type_states_the_bare_one() {
+    let bare = "(SELECT authz.scope_allows('items', 'read'::authz.list_verb))";
+    let stored =
+        "( SELECT authz.scope_allows('items'::text, 'read'::authz.list_verb) AS scope_allows)";
+    let blocked_bare = "NOT (id IN (SELECT * FROM authz.blocked('items')))";
+    let blocked_stored =
+        "NOT (id IN (SELECT blocked.item FROM authz.blocked('items'::text) blocked(item)))";
+    let blocked = "CREATE FUNCTION authz.blocked(table_name TEXT) RETURNS TABLE (item INT)
+        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+        AS $$ SELECT 1 WHERE table_name = current_user $$;";
+    let varying = "CREATE FUNCTION authz.varying(label VARCHAR) RETURNS BOOLEAN
+        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+        AS $$ SELECT label <> current_user $$;";
+    for (overloads, policy, body) in [
+        (
+            varying,
+            "authz.varying(('items'::text)::character varying)",
+            "authz.varying('items'::text)",
+        ),
+        ("", bare, bare),
+        ("", stored, bare),
+        ("", bare, stored),
+        (
+            "",
+            "( SELECT authz.scope_allows('items'::text, 'read'::authz.list_verb) AS scope_allows)",
+            "(SELECT authz.scope_allows('items', 'read'))",
+        ),
+        (
+            "CREATE FUNCTION authz.names(table_name TEXT, owner TEXT) RETURNS BOOLEAN
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT table_name <> current_user AND owner <> '' $$;",
+            "authz.names('items'::text, owner)",
+            "authz.names('items', item.owner)",
+        ),
+        (blocked, blocked_stored, blocked_bare),
+        (
+            ANY_VERB,
+            "authz.any_verb('{read}'::authz.list_verb[])",
+            "authz.any_verb('{read}')",
+        ),
+        (
+            "CREATE FUNCTION authz.any_label(labels TEXT[]) RETURNS BOOLEAN
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT labels IS NOT NULL AND current_user <> '' $$;",
+            "authz.any_label('{items}'::text[])",
+            "authz.any_label('{items}')",
+        ),
+    ] {
+        assert_eq!(
+            scoped_items(overloads, policy, body),
+            Vec::<String>::new(),
+            "{policy} beside {body}"
+        );
+    }
+}
+
+/// PostgreSQL refuses a bare literal over `integer` and `bigint` overloads as
+/// ambiguous.
+#[test]
+fn a_literal_argument_cast_choosing_between_ambiguous_overloads_is_kept() {
+    let counted = |parameter: &str| {
+        format!(
+            "CREATE FUNCTION authz.counted(amount {parameter}) RETURNS BOOLEAN
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT amount > 0 AND current_user <> '' $$;"
+        )
+    };
+    let overloads = counted("INTEGER") + &counted("BIGINT");
+    let policy = "authz.counted('5'::integer)";
+    for (body, reported) in [(policy, false), ("authz.counted('5'::bigint)", true)] {
+        assert_eq!(
+            !scoped_items(&overloads, policy, body).is_empty(),
+            reported,
+            "{body}"
+        );
+    }
+}
+
+/// On PostgreSQL 18.7 a bare literal over `text` and `varchar` overloads runs
+/// the `text` one, and `'items'::varchar(3)` passes `ite`.
+#[test]
+fn a_literal_argument_cast_to_another_overload_or_value_does_not_state_the_bare_one() {
+    let labelled = |parameter: &str| {
+        format!(
+            "CREATE FUNCTION authz.labelled(label {parameter}) RETURNS BOOLEAN
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT label <> current_user $$;"
+        )
+    };
+    let overloaded = labelled("TEXT") + &labelled("VARCHAR");
+    let varying = labelled("VARCHAR");
+    let unqualified = labelled("TEXT").replace("authz.", "public.");
+    let bare = "authz.labelled('items')";
+    for (overloads, policy, reported) in [
+        (&overloaded, "authz.labelled('items'::text)", false),
+        (
+            &overloaded,
+            "authz.labelled('items'::character varying)",
+            true,
+        ),
+        (
+            &varying,
+            "authz.labelled('items'::character varying)",
+            false,
+        ),
+        (
+            &varying,
+            "authz.labelled('items'::character varying(3))",
+            true,
+        ),
+        (&varying, "authz.labelled('other'::character varying)", true),
+        (&varying, "authz.labelled('items'::list_verb)", true),
+        (&unqualified, "labelled('items'::text)", true),
+    ] {
+        assert_eq!(
+            !scoped_items(overloads, policy, bare).is_empty(),
+            reported,
+            "{policy}"
+        );
+    }
+}
