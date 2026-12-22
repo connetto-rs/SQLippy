@@ -38,13 +38,21 @@ pub(super) fn postgres() -> (Container<GenericImage>, PgConnection) {
 
 /// Applies `sql` to a fresh PostgreSQL 18 and loads the catalog of `schema`.
 pub(super) fn catalog(schema: &str, sql: &str) -> (Container<GenericImage>, PgDieselDatabase) {
+    catalog_of(&[schema], sql)
+}
+
+/// Applies `sql` to a fresh PostgreSQL 18 and loads the catalog of `schemas`.
+pub(super) fn catalog_of(
+    schemas: &[&str],
+    sql: &str,
+) -> (Container<GenericImage>, PgDieselDatabase) {
     let (container, mut connection) = postgres();
     connection.batch_execute(sql).expect("fixture applies");
     let database = PgDieselDatabase::try_from(
         PgDieselDatabaseBuilder::default()
             .connection(&mut connection)
             .catalog(DATABASE)
-            .schema(schema),
+            .schemas(schemas),
     )
     .expect("live catalog loads");
     (container, database)
