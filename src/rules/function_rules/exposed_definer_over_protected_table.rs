@@ -2,6 +2,8 @@
 
 use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference, unwrapped};
 use sqlparser_expr_eval::{
+    CallCoercions, CallResolution as ResolvedCall, Coercion, CoercionStep, Context, Type,
+    builtin_type,
     predicate::{
         Columns, Condition, KEPT, ParameterValues, StoredRelation, Term, clause_implies,
         every_row_of, filters_nothing, is_within, keeps_existence, limits_nothing, membership,
@@ -24,10 +26,10 @@ use std::{
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
-        Assumption, ColumnBinding, ColumnDefinition, ExpressionContext, ExpressionScope,
-        ExpressionTruth, FunctionResultType, IdentifierCase, OperandType, Outcomes, Raising,
-        RowStatement, RowVersion, TargetName, TriggerEnablement, TruthMemo, TypeCategory,
-        WrittenCall,
+        Assumption, CallResolution, CastHandle, CatalogType, ColumnBinding, ColumnDefinition,
+        ExpressionContext, ExpressionScope, ExpressionTruth, FunctionHandle, FunctionResultType,
+        IdentifierCase, OperandType, Outcomes, Raising, RowStatement, RowVersion, TargetName,
+        TriggerEnablement, TruthMemo, TypeCategory, WrittenCall,
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
@@ -36,17 +38,19 @@ use sql_traits::{
     utils::walk::{self, walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
     utils::{admits, identifier_resolution::normalize_identifier, normalize_postgres_type},
 };
+use sql_values::postgres::BuiltinType;
 use sqlparser::{
     ast::{
-        ArgMode, Assignment, AssignmentTarget, BinaryOperator, CaseWhen, CastKind, Cte, DataType,
-        Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-        FunctionArguments, FunctionBehavior, FunctionCalledOnNull, FunctionSecurity, Ident,
-        InTarget, Insert, IsNullSyntax, JoinConstraint, JoinOperator, LockClause, ObjectName,
-        ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-        SetOperator, SetQuantifier, Statement, TableAliasColumnDef, TableFactor, TableInheritance,
-        TableObject, TableWithJoins, TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod,
-        UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor,
-        VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
+        ArgMode, ArrayElemTypeDef, Assignment, AssignmentTarget, BinaryOperator, CaseWhen,
+        CastKind, Cte, DataType, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr,
+        FunctionArgumentList, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
+        FunctionSecurity, Ident, InTarget, Insert, IsNullSyntax, JoinConstraint, JoinOperator,
+        LockClause, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+        SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement,
+        TableAliasColumnDef, TableFactor, TableInheritance, TableObject, TableWithJoins,
+        TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod, UnaryOperator, Update,
+        UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor, VisitorMut,
+        WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -2392,6 +2396,13 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
         any
     }
 
+    fn call_context(&self) -> Option<impl Context<Error = Infallible>> {
+        Some(CallsOver {
+            database: self.body.confinement.database,
+            table: self.table,
+        })
+    }
+
     /// A stored row meets the table's validated checks and holds each
     /// generated column as generated, beside what `beside` states of it, as
     /// [`Body::entails`] reads them. Only a condition naming a generated
@@ -2423,6 +2434,114 @@ impl<DB: DatabaseLike> Columns for RowOf<'_, '_, '_, DB> {
         }
         self.body.entails(self.table, &beside(), condition)
     }
+}
+
+/// The calls a condition on a row of `table` makes, resolved by the catalog.
+struct CallsOver<'a, DB: DatabaseLike> {
+    database: &'a DB,
+    table: &'a DB::Table,
+}
+
+impl<'a, DB: DatabaseLike> CallsOver<'a, DB> {
+    /// The function `call` selects and the conversion of each argument, when
+    /// every name `call` writes means alike on any search path, since a body
+    /// may resolve it on another path than a policy. A column of a
+    /// subquery's own relation takes no type in the scope of the table, which
+    /// leaves the call unresolved.
+    fn resolved(
+        &self,
+        call: &Expr,
+    ) -> Option<CallCoercions<FunctionHandle<'a, DB>, CastHandle<'a, DB>, CatalogType>> {
+        let path_free = walk_expressions(call, |expression| {
+            if named_alike_anywhere(self.database, expression) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
+        if path_free.is_break() {
+            return None;
+        }
+        let scope = ExpressionScope::Table(self.table);
+        let context = ExpressionContext::for_expression(
+            call,
+            &scope,
+            self.database,
+            IdentifierCase::AsWritten,
+        )
+        .ok()?;
+        let application = context.call(call).ok()??;
+        let CallResolution::Selected(selected) = application.resolution() else {
+            return None;
+        };
+        let arguments = selected.arguments().iter().map(|argument| {
+            let evidence = argument.evidence();
+            (!evidence.conversion().is_empty()).then(|| Coercion {
+                // An array type answers its `pg_type.typarray` name, which
+                // no written type compares equal to.
+                target: match evidence.conversion() {
+                    [CoercionStep::LiteralInput { type_name }] => type_name.clone(),
+                    _ => identity_of(evidence.target()),
+                },
+                steps: evidence.conversion().to_vec(),
+            })
+        });
+        Some(CallCoercions {
+            function: FunctionHandle::new(selected.function()),
+            arguments: arguments.collect(),
+            parameters: None,
+        })
+    }
+}
+
+impl<'a, DB: DatabaseLike> Context for CallsOver<'a, DB> {
+    type Reference = Infallible;
+    type Type = CatalogType;
+    type Operator = Infallible;
+    type Function = FunctionHandle<'a, DB>;
+    type Cast = CastHandle<'a, DB>;
+    type OperatorFamily = Infallible;
+    type Error = Infallible;
+
+    fn data_type(&self, data_type: &DataType) -> Option<Type<CatalogType>> {
+        builtin_type(data_type)
+            .map(Type::Builtin)
+            .or_else(|| catalog_type(data_type).map(Type::Catalog))
+    }
+
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<ResolvedCall<Self::Function, Self::Cast, CatalogType>>, Infallible> {
+        Ok(self.resolved(expression).map(ResolvedCall::Function))
+    }
+}
+
+/// The catalog type `data_type` names with its schema and no modifier, or the
+/// array over one.
+fn catalog_type(data_type: &DataType) -> Option<CatalogType> {
+    if let DataType::Array(ArrayElemTypeDef::SquareBracket(element, _)) = data_type {
+        return catalog_type(element).map(CatalogType::array);
+    }
+    if let DataType::Custom(ObjectName(parts), modifiers) = data_type
+        && let ([schema, name], []) = (parts.as_slice(), modifiers.as_slice())
+        && let (Some(schema), Some(name)) = (schema.as_ident(), name.as_ident())
+    {
+        return Some(CatalogType::new(
+            &TargetName::new(&name.value, name.quote_style.is_some())
+                .with_schema(&schema.value, schema.quote_style.is_some()),
+        ));
+    }
+    None
+}
+
+/// The type `name` names, a built-in one under `pg_catalog`.
+fn identity_of(name: &TargetName<'_>) -> Type<CatalogType> {
+    name.schema()
+        .is_none_or(|schema| schema == "pg_catalog")
+        .then(|| BuiltinType::from_catalog_name(name.name()))
+        .flatten()
+        .map_or_else(|| Type::Catalog(CatalogType::new(name)), Type::Builtin)
 }
 
 /// Finds a term that may evaluate otherwise for the caller than for the
