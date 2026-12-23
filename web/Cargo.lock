@@ -705,7 +705,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "percent-encoding",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "wasm-bindgen-futures",
  "web-sys",
@@ -830,7 +830,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subsecond",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "tungstenite 0.28.0",
 ]
@@ -919,7 +919,7 @@ dependencies = [
  "serde_json",
  "serde_qs",
  "serde_urlencoded",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio-util",
  "tracing",
  "tungstenite 0.27.0",
@@ -954,7 +954,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -1405,7 +1405,7 @@ dependencies = [
  "multi_ranged",
  "num-traits",
  "rand 0.10.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2046,7 +2046,7 @@ dependencies = [
  "manganis-macro",
  "ndk-context",
  "objc2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2173,7 +2173,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62ab5d66e0b5838b06db54cc27d1061959725ad3ca240f26daa4a055038b4429"
 dependencies = [
  "num-traits",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2450,7 +2450,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -2472,7 +2472,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -2916,7 +2916,7 @@ checksum = "f3faaf9e727533a19351a43cc5a8de957372163c7d35cc48c90b75cdda13c352"
 dependencies = [
  "percent-encoding",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3044,7 +3044,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#f490462316b73abfa2b900fcf31c66ca09b445eb"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#58cb6c2e6ae45edd428dcf1ced37b3d1a067fc84"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3059,7 +3059,7 @@ dependencies = [
  "sqlparser-walk",
  "sqlstate",
  "stacker",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "unicode-normalization",
  "yoke",
 ]
@@ -3071,7 +3071,7 @@ source = "git+https://github.com/connetto-rs/sql-values?branch=main#7f566cbb8c67
 dependencies = [
  "jiff",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3086,7 +3086,7 @@ dependencies = [
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3103,7 +3103,7 @@ dependencies = [
  "sql-traits",
  "sqlippy",
  "sqlparser",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3127,13 +3127,13 @@ dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-walk",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f9245dd2570ff6acbb9382936be1905538bf383c"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f78255aaef8b6e28152171b3436955026004a468"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3152,7 +3152,7 @@ dependencies = [
  "sqlparser",
  "sqlparser-walk",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3165,7 +3165,7 @@ dependencies = [
  "sqlparser-plpgsql",
  "sqlparser-walk",
  "sqlstate",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3236,7 +3236,7 @@ dependencies = [
  "memmap2",
  "serde",
  "subsecond-types",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -3310,11 +3310,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -3330,9 +3330,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3594,7 +3594,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "utf-8",
 ]
 
@@ -3611,7 +3611,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "utf-8",
 ]
 
@@ -3695,9 +3695,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

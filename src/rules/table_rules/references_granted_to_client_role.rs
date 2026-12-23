@@ -113,7 +113,7 @@ impl<DB: DatabaseLike> TableRule for ReferencesGrantedToClientRole<DB> {
         }
         let name = table.table_name();
         let grantees = grantees.into_iter().collect::<Vec<_>>().join(", ");
-        reporter.table(
+        reporter.table_privilege(
             table,
             format!("REFERENCES on '{name}' is granted to {grantees}, whose foreign keys can probe for rows its policies hide."),
             format!("REVOKE REFERENCES ON {name} FROM {grantees};"),

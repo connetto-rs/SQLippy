@@ -305,7 +305,7 @@ impl<DB: DatabaseLike> SchemaRule for DefinerMaintainedColumnClientWritable<DB> 
             }
             for (column, function) in &columns {
                 if writable.contains(column.column_name()) {
-                    reporter.table(table, format!("Clients can write column '{}' on table '{}', maintained by function '{}'.", column.column_name(), table.table_name(), signature::<DB>(function, database)), "Revoke its INSERT and UPDATE privileges from client roles and grant only client-maintained columns, or allow the table for intentional mixed writers.".to_owned())?;
+                    reporter.table_privilege(table, format!("Clients can write column '{}' on table '{}', maintained by function '{}'.", column.column_name(), table.table_name(), signature::<DB>(function, database)), "Revoke its INSERT and UPDATE privileges from client roles and grant only client-maintained columns, or allow the table for intentional mixed writers.".to_owned())?;
                 }
             }
         }

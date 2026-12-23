@@ -184,7 +184,7 @@ impl<DB: DatabaseLike> TableRule for SensitiveColumnsExposed<DB> {
         let name = table.table_name();
         let columns = sensitive.join(", ");
         let reasons = reasons.into_iter().collect::<Vec<_>>().join(" and ");
-        reporter.table(
+        reporter.table_privilege(
             table,
             format!("Table '{name}' has no row-level security and {reasons}, so a client role reads the sensitive column(s) {columns} of every row."),
             format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY; with policies limiting each client to its own rows, or move {columns} to a table no client role reaches."),

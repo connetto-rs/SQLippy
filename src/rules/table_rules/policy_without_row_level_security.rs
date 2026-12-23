@@ -92,7 +92,7 @@ impl<DB: DatabaseLike> TableRule for PolicyWithoutRowLevelSecurity<DB> {
     ) -> Result<(), Interruption> {
         if table.policies(database)?.next().is_some() && !table.has_row_level_security(database)? {
             let table_name = table.table_name();
-            reporter.table(
+            reporter.table_privilege(
                 table,
                 format!("Table '{table_name}' has policies but row-level security is not enabled."),
                 format!("ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;"),

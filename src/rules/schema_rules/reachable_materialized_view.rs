@@ -140,7 +140,7 @@ impl<DB: DatabaseLike> SchemaRule for ReachableMaterializedView<DB> {
             let name = view.view_name();
             let protected = protected.into_iter().collect::<Vec<_>>().join(", ");
             let reasons = reasons.into_iter().collect::<Vec<_>>().join(" and ");
-            reporter.materialized_view(
+            reporter.materialized_view_privilege(
                 view,
                 format!("Materialized view '{name}' reads the row-level-security table(s) {protected} and {reasons}, so no policy filters what a client reads from it."),
                 format!("Revoke client access to {name} and move it out of exposed schemas, or replace it with a view WITH (security_invoker = true)."),

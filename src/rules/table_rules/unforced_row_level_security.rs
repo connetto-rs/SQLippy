@@ -97,7 +97,7 @@ impl<DB: DatabaseLike> TableRule for UnforcedRowLevelSecurity<DB> {
             && table.policies(database)?.next().is_some()
         {
             let name = table.table_name();
-            reporter.table(
+            reporter.table_privilege(
                 table,
                 format!("Table '{name}' enables row-level security without forcing it, so its owner bypasses every policy."),
                 format!("ALTER TABLE {name} FORCE ROW LEVEL SECURITY; or connect as a role that does not own the table."),

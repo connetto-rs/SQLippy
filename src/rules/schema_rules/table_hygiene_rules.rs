@@ -116,7 +116,7 @@ impl<DB: DatabaseLike> SchemaRule for RowLevelSecurityWithoutPolicies<DB> {
                 continue;
             }
             let name = table.table_name();
-            reporter.table(
+            reporter.table_privilege(
                 table,
                 format!("Table '{name}' has row-level security enabled and no policy, so every role but its owner sees and changes no row."),
                 format!("Create the policies '{name}' needs, revoke its privileges from every role its row-level security binds if it stays closed until its grants and policies arrive, or allow it with `allow_table` if the table is meant to be closed to every role."),

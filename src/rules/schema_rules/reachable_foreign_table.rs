@@ -100,7 +100,7 @@ impl<DB: DatabaseLike> SchemaRule for ReachableForeignTable<DB> {
             }
             let name = table.table_name();
             let reasons = reasons.into_iter().collect::<Vec<_>>().join(" and ");
-            reporter.table(
+            reporter.table_privilege(
                 table,
                 format!("Foreign table '{name}' {reasons}, and PostgreSQL applies no row-level security to a foreign table, so a client role reaches every remote row."),
                 format!("Revoke the client roles' privileges on '{name}' and keep it out of exposed schemas, serving clients the remote rows they may see through a function that filters them."),

@@ -148,7 +148,7 @@ fn check_trail<DB: DatabaseLike>(
     }
     let name = trail.table_name();
     if !revokees.is_empty() {
-        reporter.table(
+        reporter.table_privilege(
             trail,
             format!(
                 "Audit trail '{name}' has no audit of its own, yet {} may rewrite its rows.",
