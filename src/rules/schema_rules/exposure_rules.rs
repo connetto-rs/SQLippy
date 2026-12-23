@@ -21,7 +21,10 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         function_reach_support::is_builtin,
-        grant_support::{ClientRoles, function_callers, grantee_list, grants_privilege, schema_of},
+        grant_support::{
+            ClientRoles, InstalledGrants, function_callers, grantee_list, grants_privilege,
+            schema_of,
+        },
         policy_support::{acting, client_roles, selects_every_column},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule, reporter::signature},
@@ -29,11 +32,12 @@ use crate::{
 
 /// The reasons a client role reaches a relation: an exposed schema, or a
 /// table or column grant reaching a client role with a privilege `wanted`
-/// accepts.
+/// accepts and `installed` does not hold.
 fn reach_reasons<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     schema: &str,
+    installed: &InstalledGrants<'_>,
     reaches: impl Fn(&Relation<'_, DB>) -> bool,
     wanted: impl Fn(&Action) -> bool,
 ) -> Vec<String> {
@@ -46,6 +50,7 @@ fn reach_reasons<DB: DatabaseLike>(
         if grant.relations(database).any(|relation| reaches(&relation))
             && grants_privilege(database, grant, &wanted)
             && roles.reach_client(database, grant)
+            && !installed.hold(database, grant)
         {
             reasons.push(format!("is granted to {}", grantee_list(database, grant)));
         }
@@ -56,6 +61,7 @@ fn reach_reasons<DB: DatabaseLike>(
             .is_some_and(|relation| reaches(&relation))
             && grants_privilege(database, grant, &wanted)
             && roles.reach_client(database, grant)
+            && !installed.hold_columns(database, grant)
         {
             reasons.push(format!("is granted to {}", grantee_list(database, grant)));
         }
@@ -452,6 +458,7 @@ impl<DB: DatabaseLike> SchemaRule for ReachableSequence<DB> {
                 database,
                 deployment,
                 &schema,
+                &InstalledGrants::default(),
                 |relation| matches!(relation, Relation::Sequence(granted) if *granted == sequence),
                 |action| {
                     matches!(
@@ -544,6 +551,7 @@ impl<DB: DatabaseLike> SchemaRule for SecurityBarrierMissingOnFilteringView<DB> 
                 database,
                 deployment,
                 &schema,
+                &InstalledGrants::new(view.extension_privileges(database)?),
                 |relation| matches!(relation, Relation::View(granted) if *granted == view),
                 |action| matches!(action, Action::Select { .. }),
             );
@@ -707,6 +715,7 @@ impl<DB: DatabaseLike> SchemaRule for OwnerRightsViewExposed<DB> {
                 database,
                 deployment,
                 &schema,
+                &InstalledGrants::new(view.extension_privileges(database)?),
                 |relation| matches!(relation, Relation::View(granted) if *granted == view),
                 |action| matches!(action, Action::Select { .. }),
             );
@@ -802,6 +811,7 @@ impl<DB: DatabaseLike> SchemaRule for MaterializedViewExposed<DB> {
                 database,
                 deployment,
                 &schema,
+                &InstalledGrants::new(view.extension_privileges(database)?),
                 |relation| matches!(relation, Relation::MaterializedView(granted) if *granted == view),
                 |action| matches!(action, Action::Select { .. }),
             );

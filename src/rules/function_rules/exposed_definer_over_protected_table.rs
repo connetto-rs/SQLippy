@@ -73,7 +73,7 @@ use crate::{
         },
         function_body_support::parameter as body_parameter,
         function_reach_support::is_builtin,
-        grant_support::{function_callers, granted_callers, schema_of},
+        grant_support::{function_callers, granted_callers, opened_to_public, schema_of},
         helper_set_support::HelperSets,
         implication_support::{alternatives, left_to_prove},
         inline_support::selected_expression,
@@ -683,14 +683,14 @@ type Entailment<DB> = (*const <DB as DatabaseLike>::Table, Expr, Vec<Expr>);
 
 impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// The proof for the callers of `function`, which are every client role
-    /// and `PUBLIC` while `PUBLIC` may execute it, else the declared roles
-    /// granted `EXECUTE`.
+    /// and `PUBLIC` while it is [opened to it](opened_to_public), else the
+    /// declared roles granted `EXECUTE`.
     fn new(
         database: &'a DB,
         deployment: &'a Deployment,
         function: &'a DB::Function,
     ) -> Result<Self, LookupError> {
-        let callers = if function.is_executable_by_public(database)? {
+        let callers = if opened_to_public(database, function)? {
             client_roles(database, deployment)
                 .into_iter()
                 .map(|(_, role)| role)

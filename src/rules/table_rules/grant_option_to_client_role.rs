@@ -9,7 +9,7 @@ use crate::{
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
-        grant_support::{ClientRoles, column_grants_on, grantee_list},
+        grant_support::{ClientRoles, InstalledGrants, column_grants_on, grantee_list},
         policy_support::held_by_name,
     },
     traits::{
@@ -101,14 +101,21 @@ impl<DB: DatabaseLike> TableRule for GrantOptionToClientRole<DB> {
     ) -> Result<(), Interruption> {
         let deployment = reporter.deployment();
         let roles = LazyCell::new(|| ClientRoles::new(database, deployment));
+        let installed = InstalledGrants::new(table.extension_privileges(database)?);
         let mut grantees = BTreeSet::new();
         for grant in table.grants(database)? {
-            if grant.with_grant_option() && roles.reach_client(database, grant) {
+            if grant.with_grant_option()
+                && roles.reach_client(database, grant)
+                && !installed.hold_grantable(database, grant)
+            {
                 grantees.insert(grantee_list(database, grant));
             }
         }
         for grant in column_grants_on(database, table) {
-            if grant.with_grant_option() && roles.reach_client(database, grant) {
+            if grant.with_grant_option()
+                && roles.reach_client(database, grant)
+                && !installed.hold_columns_grantable(database, grant)
+            {
                 grantees.insert(grantee_list(database, grant));
             }
         }
@@ -137,15 +144,20 @@ impl<DB: DatabaseLike> FunctionRule for GrantOptionToClientRole<DB> {
     ) -> Result<(), Interruption> {
         let deployment = reporter.deployment();
         let owner = function.owner(database)?;
+        let installed = InstalledGrants::new(function.extension_privileges(database)?);
         let mut grantees = Vec::new();
         let declared = deployment
             .anonymous_roles()
             .chain(deployment.app_roles())
             .filter_map(|name| database.role(name).map(|role| (name, role)));
         for (name, role) in declared {
+            let held = held_by_name(database, name);
             // Owning the function lets a role grant it whatever its grants say.
-            let owns = owner.is_some_and(|owner| held_by_name(database, name).contains(owner));
-            if !owns && function.can_grant_execute(role, database)? {
+            let owns = owner.is_some_and(|owner| held.contains(owner));
+            if !owns
+                && function.can_grant_execute(role, database)?
+                && !installed.hold_grantable_execute(&held)
+            {
                 grantees.push(name);
             }
         }

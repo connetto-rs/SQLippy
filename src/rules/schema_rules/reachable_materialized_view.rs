@@ -10,7 +10,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::grant_support::{ClientRoles, grantee_list, schema_of},
+    rules::grant_support::{ClientRoles, InstalledGrants, grantee_list, schema_of},
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
 
@@ -120,17 +120,22 @@ impl<DB: DatabaseLike> SchemaRule for ReachableMaterializedView<DB> {
             if deployment.exposes_schema(&schema) {
                 reasons.insert(format!("sits in the exposed schema '{schema}'"));
             }
+            let installed = InstalledGrants::new(view.extension_privileges(database)?);
             for grant in database.table_grants() {
                 if grant
                     .relations(database)
                     .any(|relation| is_view(Some(relation), view))
                     && roles.reach_client(database, grant)
+                    && !installed.hold(database, grant)
                 {
                     reasons.insert(format!("is granted to {}", grantee_list(database, grant)));
                 }
             }
             for grant in database.column_grants() {
-                if is_view(grant.relation(database), view) && roles.reach_client(database, grant) {
+                if is_view(grant.relation(database), view)
+                    && roles.reach_client(database, grant)
+                    && !installed.hold_columns(database, grant)
+                {
                     reasons.insert(format!("is granted to {}", grantee_list(database, grant)));
                 }
             }
