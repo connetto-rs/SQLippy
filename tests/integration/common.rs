@@ -24,10 +24,19 @@ pub fn findings(
     deployment: Deployment,
     sql: &str,
 ) -> Vec<(String, Level, String)> {
+    findings_in(constrainer, deployment, &parse(&format!("{ROLES}{sql}")))
+}
+
+/// As [`findings`], over a catalog already read.
+pub fn findings_in<DB: DatabaseLike>(
+    constrainer: impl Into<GenericConstrainer<DB>>,
+    deployment: Deployment,
+    database: &DB,
+) -> Vec<(String, Level, String)> {
     let mut constrainer = constrainer.into();
     constrainer.set_deployment(deployment);
     constrainer
-        .diagnostics(&parse(&format!("{ROLES}{sql}")))
+        .diagnostics(database)
         .into_iter()
         .map(|error| match error {
             Error::Violation(violation) => (

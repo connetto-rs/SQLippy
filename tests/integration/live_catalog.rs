@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use diesel::{Connection, PgConnection, connection::SimpleConnection};
-use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder};
+use pg_diesel::{PgDieselDatabase, database::PgDieselDatabaseBuilder, test_support::Pool};
 use testcontainers::{
     Container, GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
@@ -56,4 +56,15 @@ pub(super) fn catalog_of(
     )
     .expect("live catalog loads");
     (container, database)
+}
+
+/// Applies `sql` to a fresh database of a leased PostgreSQL 18 cluster, whose
+/// image carries `PostGIS`, `pgvector` and `uuid-ossp`, and loads its `public`
+/// schema.
+pub(super) fn with_extensions(sql: &str) -> PgDieselDatabase {
+    let pool = Pool::from_env(env!("CARGO_TARGET_TMPDIR")).expect("cluster pool");
+    let lease = pool.lease().expect("leased cluster");
+    let database = lease.create_database().expect("fresh database");
+    database.apply(sql).expect("fixture applies");
+    database.read(["public"]).expect("live catalog loads")
 }
