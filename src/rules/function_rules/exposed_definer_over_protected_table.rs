@@ -64,7 +64,7 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         closed_set_support::{
-            Identity, fixed_by, held_values, identity, kept_literal, pin, same_identity,
+            Fixed, Identity, fixed_by, held_values, identity, kept_literal, pin, same_identity,
             stored_name,
         },
         cte_support::{
@@ -665,6 +665,10 @@ struct Confinement<'a, DB: DatabaseLike> {
     tautologies: RefCell<HashMap<(*const DB::Table, Expr), bool>>,
     /// Whether a column may hold `NULL`, by the column.
     nullable: RefCell<HashMap<*const DB::Column, bool>>,
+    /// What [`Self::pinned`] gave, by the column.
+    pinned: RefCell<HashMap<*const DB::Column, Option<Fixed<'a, DB>>>>,
+    /// Whether a foreign key binds a column, by the two.
+    bound: RefCell<HashMap<KeyColumn<DB>, bool>>,
     /// What [`UnderRole::read`] gave.
     under_role: RefCell<RoleReadings<DB::Table>>,
 }
@@ -713,6 +717,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             within: RefCell::default(),
             tautologies: RefCell::default(),
             nullable: RefCell::default(),
+            pinned: RefCell::default(),
+            bound: RefCell::default(),
             under_role: RefCell::default(),
             entailed: RefCell::default(),
         })
@@ -727,6 +733,36 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let nullable = may_hold_null(self.database, column)?;
         self.nullable.borrow_mut().insert(key, nullable);
         Ok(nullable)
+    }
+
+    /// Whether `foreign_key` binds `column`, as [`binds`] reads it.
+    fn binds(
+        &self,
+        foreign_key: &'a DB::ForeignKey,
+        column: &'a DB::Column,
+    ) -> Result<bool, LookupError> {
+        let key = (ptr::from_ref(foreign_key), ptr::from_ref(column));
+        if let Some(&bound) = self.bound.borrow().get(&key) {
+            return Ok(bound);
+        }
+        let bound = binds(self.database, foreign_key, column)?;
+        self.bound.borrow_mut().insert(key, bound);
+        Ok(bound)
+    }
+
+    /// The texts every row of its table holds `column` to, those [`pin`]
+    /// reads of [`held_values`].
+    fn pinned(&self, column: &'a DB::Column) -> Result<Option<Fixed<'a, DB>>, LookupError> {
+        let key = ptr::from_ref(column);
+        if let Some(pinned) = self.pinned.borrow().get(&key) {
+            return Ok(pinned.clone());
+        }
+        let pinned = match held_values(self.database, column)? {
+            Some(values) => pin(self.database, column, &values)?,
+            None => None,
+        };
+        self.pinned.borrow_mut().insert(key, pinned.clone());
+        Ok(pinned)
     }
 
     /// Whether every row of a table with row-level security that `function`
@@ -3055,6 +3091,53 @@ struct Reads<'c, 'q, 'a, DB: DatabaseLike> {
 /// conditions.
 type WitnessRow<DB> = (*const <DB as DatabaseLike>::Table, Vec<Expr>);
 
+/// A foreign key and a column [`Confinement::binds`] reads it of.
+type KeyColumn<DB> = (
+    *const <DB as DatabaseLike>::ForeignKey,
+    *const <DB as DatabaseLike>::Column,
+);
+
+/// The cases [`Reads::admits_case`] judges of one read, each naming its
+/// conditions by their position in `conditions`.
+#[derive(Default)]
+struct Cases {
+    /// Each distinct condition of a case.
+    conditions: Vec<Rc<Expr>>,
+    positions: HashMap<Rc<Expr>, usize>,
+    /// What each case answered, by the sorted positions of its distinct
+    /// conditions.
+    judged: HashMap<Vec<usize>, Judged>,
+}
+
+impl Cases {
+    /// The position of `condition`.
+    fn position(&mut self, condition: Expr) -> usize {
+        if let Some(&position) = self.positions.get(&condition) {
+            return position;
+        }
+        let position = self.conditions.len();
+        let condition = Rc::new(condition);
+        self.conditions.push(Rc::clone(&condition));
+        self.positions.insert(condition, position);
+        position
+    }
+
+    /// The conditions of `case`, in its order.
+    fn stated(&self, case: &[usize]) -> impl Iterator<Item = &Expr> {
+        case.iter()
+            .map(|&position| self.conditions[position].as_ref())
+    }
+}
+
+/// What [`Reads::admits_case`] answered for a case.
+enum Judged {
+    Admitted,
+    /// Refused with up to `splits` splits of the case in turn.
+    Refused {
+        splits: usize,
+    },
+}
+
 /// A relation reading a `WITH` item [`Reads::item_members`] places rows by,
 /// with the call of the set holding the item, its number of columns and the
 /// columns of the read row bound to the item's column at each position.
@@ -3324,8 +3407,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                 for condition in drawn {
                     split_conjuncts(condition, &mut conditions);
                 }
-                let admits = |conditions: &[Expr]| -> Result<bool, LookupError> {
-                    let mut conditions = conditions.to_vec();
+                let admits = |mut conditions: Vec<Expr>| -> Result<bool, LookupError> {
                     let witnessed = self.witnessed_sets(
                         &filters,
                         owners,
@@ -3349,9 +3431,12 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                             },
                     )
                 };
-                if !admits(&conditions)?
-                    && !self.admits_by_cases(table, &conditions, &admits, CASE_SPLITS)?
-                {
+                let mut cases = Cases::default();
+                let whole: Vec<usize> = conditions
+                    .into_iter()
+                    .map(|condition| cases.position(condition))
+                    .collect();
+                if !self.admits_case(table, &whole, &admits, CASE_SPLITS, &mut cases)? {
                     return Ok(false);
                 }
             }
@@ -3359,59 +3444,96 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         Ok(true)
     }
 
-    /// Whether `admits` holds of every case of one split of the rows of
-    /// `table` meeting `conditions`, the cases together holding every such
-    /// row, each case maybe split again while `splits` allows more than one.
-    /// One split takes the arms of an `OR` or list among `conditions`,
+    /// Whether `admits` holds of the rows of `table` meeting the conditions
+    /// of `case`, or of the cases [`Self::admits_by_cases`] splits them into
+    /// while `splits` allows it. A case several orders of the same splits
+    /// reach is judged once.
+    fn admits_case(
+        &self,
+        table: &'a DB::Table,
+        case: &[usize],
+        admits: &impl Fn(Vec<Expr>) -> Result<bool, LookupError>,
+        splits: usize,
+        cases: &mut Cases,
+    ) -> Result<bool, LookupError> {
+        let mut met = case.to_vec();
+        met.sort_unstable();
+        met.dedup();
+        let admitted = match cases.judged.get(&met) {
+            Some(Judged::Admitted) => return Ok(true),
+            Some(Judged::Refused { splits: read }) if *read >= splits => return Ok(false),
+            Some(Judged::Refused { .. }) => false,
+            None => admits(cases.stated(case).cloned().collect())?,
+        } || (splits > 0
+            && self.admits_by_cases(table, case, admits, splits - 1, cases)?);
+        let judged = if admitted {
+            Judged::Admitted
+        } else {
+            Judged::Refused { splits }
+        };
+        cases.judged.insert(met, judged);
+        Ok(admitted)
+    }
+
+    /// Whether [`Self::admits_case`] holds of every case of one split of the
+    /// rows of `table` meeting the conditions of `case`, the cases together
+    /// holding every such row, each split again as often as `splits` allows.
+    /// One split takes the arms of an `OR` or list among the conditions,
     /// another the labels of a `NOT NULL` enum column an exhaustive arm of a
     /// policy helper over `table` fixes, so that a row meets the arm for its
     /// own label.
     fn admits_by_cases(
         &self,
         table: &'a DB::Table,
-        conditions: &[Expr],
-        admits: &impl Fn(&[Expr]) -> Result<bool, LookupError>,
+        case: &[usize],
+        admits: &impl Fn(Vec<Expr>) -> Result<bool, LookupError>,
         splits: usize,
+        cases: &mut Cases,
     ) -> Result<bool, LookupError> {
-        let mut split = Vec::new();
-        for (index, condition) in conditions.iter().enumerate() {
-            let Some(arms) = alternatives(condition) else {
+        let labels = self.label_columns(table, &cases.stated(case).collect::<Vec<_>>())?;
+        for index in 0..case.len() {
+            let Some(arms) = alternatives(&cases.conditions[case[index]]) else {
                 continue;
             };
-            split.push(
-                arms.iter()
-                    .map(|arm| {
-                        let mut case = conditions.to_vec();
-                        case.remove(index);
-                        case.extend(conjuncts(arm).into_iter().cloned());
-                        case
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
-        for (column, labels) in self.label_columns(table, conditions)? {
-            split.push(
-                labels
-                    .into_iter()
-                    .map(|label| {
-                        let mut case = conditions.to_vec();
-                        case.push(labelled(&column, label));
-                        case
-                    })
-                    .collect(),
-            );
-        }
-        'splits: for cases in split {
-            for case in cases {
-                if !admits(&case)?
-                    && (splits <= 1 || !self.admits_by_cases(table, &case, admits, splits - 1)?)
-                {
-                    continue 'splits;
-                }
+            let mut others = case.to_vec();
+            others.remove(index);
+            let arms = arms
+                .iter()
+                .map(|arm| conjuncts(arm).into_iter().cloned().collect());
+            if self.admits_split(table, &others, arms, admits, splits, cases)? {
+                return Ok(true);
             }
-            return Ok(true);
+        }
+        for (column, labels) in labels {
+            let arms = labels
+                .into_iter()
+                .map(|label| vec![labelled(&column, label)]);
+            if self.admits_split(table, case, arms, admits, splits, cases)? {
+                return Ok(true);
+            }
         }
         Ok(false)
+    }
+
+    /// Whether [`Self::admits_case`] holds of the conditions of `others`
+    /// beside those of each of `arms`.
+    fn admits_split(
+        &self,
+        table: &'a DB::Table,
+        others: &[usize],
+        arms: impl Iterator<Item = Vec<Expr>>,
+        admits: &impl Fn(Vec<Expr>) -> Result<bool, LookupError>,
+        splits: usize,
+        cases: &mut Cases,
+    ) -> Result<bool, LookupError> {
+        for arm in arms {
+            let mut case = others.to_vec();
+            case.extend(arm.into_iter().map(|condition| cases.position(condition)));
+            if !self.admits_case(table, &case, admits, splits, cases)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Each `NOT NULL` column of `table`, of an enum type, that a condition
@@ -3420,7 +3542,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
     fn label_columns(
         &self,
         table: &'a DB::Table,
-        conditions: &[Expr],
+        conditions: &[&Expr],
     ) -> Result<Vec<(String, Vec<String>)>, LookupError> {
         let database = self.body.confinement.database;
         let mut columns: Vec<(String, Vec<String>)> = Vec::new();
@@ -3434,13 +3556,15 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                     if columns.iter().any(|(held, _)| *held == name)
                         || conditions
                             .iter()
-                            .flat_map(fixed_by)
+                            .flat_map(|condition| fixed_by(condition))
                             .any(|(stated, _)| stated == name)
                     {
                         continue;
                     }
                     for column in table.columns(database)? {
-                        if column.stored_column_name() != name || may_hold_null(database, column)? {
+                        if column.stored_column_name() != name
+                            || self.body.confinement.may_hold_null(column)?
+                        {
                             continue;
                         }
                         if let Some(labels) = enum_labels(database, column) {
@@ -4237,7 +4361,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         });
         let mut tested_kinds = Vec::with_capacity(columns.len());
         for column in columns {
-            tested_kinds.push(discriminators(database, table, column, conditions)?);
+            tested_kinds.push(discriminators(confinement, table, column, conditions)?);
         }
         let mut alternatives = Vec::new();
         let mut walked = Vec::new();
@@ -4276,13 +4400,13 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             for (source, tested) in drawn.columns.iter().zip(&tested_kinds) {
                 if apart(
                     tested,
-                    &discriminators(database, drawn.table, source, &drawn.conditions)?,
+                    &discriminators(confinement, drawn.table, source, &drawn.conditions)?,
                 ) {
                     continue 'arms;
                 }
             }
             let met = self.drawn_met(drawn, arguments.as_deref(), &sets, visited)?;
-            let carried = carried_conditions(database, drawn, &met, table, columns)?;
+            let carried = carried_conditions(self.body.confinement, drawn, &met, table, columns)?;
             if carried.is_empty() {
                 return Ok(None);
             }
@@ -4355,7 +4479,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             kept,
             bound,
             parent,
-        }) = walked_key(database, walk, table, tested)?
+        }) = walked_key(self.body.confinement, walk, table, tested)?
         else {
             return Ok(None);
         };
@@ -4369,8 +4493,9 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             .collect();
         let mut alternatives = Vec::new();
         for (drawn, met) in seeded {
-            let seed = carried_conditions(database, drawn, met, walked, &[key])?;
-            let parts = match self.label_columns(walked, &seed)?.into_iter().next() {
+            let seed = carried_conditions(self.body.confinement, drawn, met, walked, &[key])?;
+            let stated: Vec<&Expr> = seed.iter().collect();
+            let parts = match self.label_columns(walked, &stated)?.into_iter().next() {
                 Some((column, labels)) => labels
                     .into_iter()
                     .map(|label| {
@@ -7193,11 +7318,12 @@ fn fixed_in<'e>(condition: &'e Expr, fixed: &[(Cow<'_, str>, &Expr)]) -> Cow<'e,
 /// to it. A step reaching `key` of `table` itself reaches the edge row,
 /// which holds each of its columns.
 fn kept_columns<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    confinement: &Confinement<'a, DB>,
     walk: &Walk<'a, DB>,
     table: &DB::Table,
     key: &DB::Column,
 ) -> Result<Option<KeptColumns<'a, DB>>, LookupError> {
+    let database = confinement.database;
     let mut started = false;
     let mut starts = Vec::new();
     let mut reaches = Vec::new();
@@ -7215,7 +7341,7 @@ fn kept_columns<'a, DB: DatabaseLike>(
             if pairs
                 .iter()
                 .any(|&(host, referenced)| host == end && referenced == key)
-                && binds(database, foreign_key, end)?
+                && confinement.binds(foreign_key, end)?
             {
                 started |= end == walk.from;
                 held.extend(pairs.iter().copied().filter(|&(host, _)| host != end));
@@ -7289,13 +7415,14 @@ fn paired_condition<DB: DatabaseLike>(
 /// onto, its columns paired by the key. `None` when neither table is
 /// walked.
 fn walked_key<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    confinement: &Confinement<'a, DB>,
     walk: &Walk<'a, DB>,
     table: &'a DB::Table,
     tested: &'a DB::Column,
 ) -> Result<Option<KeptRow<'a, DB>>, LookupError> {
+    let database = confinement.database;
     if unique_within(database, table, slice::from_ref(&tested))?
-        && let Some(kept) = kept_columns(database, walk, table, tested)?
+        && let Some(kept) = kept_columns(confinement, walk, table, tested)?
     {
         return Ok(Some(KeptRow {
             table,
@@ -7318,12 +7445,12 @@ fn walked_key<'a, DB: DatabaseLike>(
         let Some(&(_, key)) = pairs.iter().find(|&&(host, _)| host == tested) else {
             continue;
         };
-        if !binds(database, foreign_key, tested)?
+        if !confinement.binds(foreign_key, tested)?
             || !unique_within(database, referenced, slice::from_ref(&key))?
         {
             continue;
         }
-        let Some(kept) = kept_columns(database, walk, referenced, key)? else {
+        let Some(kept) = kept_columns(confinement, walk, referenced, key)? else {
             continue;
         };
         return Ok(Some(KeptRow {
@@ -7594,13 +7721,14 @@ fn unique_within<DB: DatabaseLike>(
 /// `table`, a foreign key of the drawn row that binds it and maps each
 /// source onto its column carries those on each column it maps onto one
 /// compared alike.
-fn carried_conditions<DB: DatabaseLike>(
-    database: &DB,
-    drawn: &Drawn<'_, DB>,
+fn carried_conditions<'a, DB: DatabaseLike>(
+    confinement: &Confinement<'a, DB>,
+    drawn: &Drawn<'a, DB>,
     conditions: &[Expr],
     table: &DB::Table,
     columns: &[&DB::Column],
 ) -> Result<Vec<Expr>, LookupError> {
+    let database = confinement.database;
     let sources = drawn.columns.as_slice();
     let unique = unique_within(database, table, columns)?;
     if unique && sources == columns {
@@ -7619,7 +7747,7 @@ fn carried_conditions<DB: DatabaseLike>(
             }
             let mut bound = false;
             for source in sources {
-                bound = bound || binds(database, foreign_key, source)?;
+                bound = bound || confinement.binds(foreign_key, source)?;
             }
             if !bound {
                 continue;
@@ -7678,11 +7806,12 @@ struct Pinned<'a, DB: DatabaseLike> {
 /// key fills from a column pinned before, the first also those `conditions`
 /// fix, counting only enum and text columns compared by identity.
 fn discriminators<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    confinement: &Confinement<'a, DB>,
     table: &'a DB::Table,
     column: &'a DB::Column,
     conditions: &[Expr],
 ) -> Result<Vec<Pinned<'a, DB>>, LookupError> {
+    let database = confinement.database;
     let mut fixed = Vec::new();
     for (name, values) in conditions.iter().flat_map(fixed_by) {
         if let Some(column) = column_named(database, table, &name)?
@@ -7700,9 +7829,7 @@ fn discriminators<'a, DB: DatabaseLike>(
         }
         visited.push(column);
         for held in table.columns(database)? {
-            if let Some(values) = held_values(database, held)? {
-                fixed.extend(pin(database, held, &values)?);
-            }
+            fixed.extend(confinement.pinned(held)?);
         }
         if unique_within(database, table, slice::from_ref(&column))? {
             pinned.extend(fixed.iter().map(|(fixed_column, values)| Pinned {
@@ -7713,7 +7840,7 @@ fn discriminators<'a, DB: DatabaseLike>(
             }));
         }
         for foreign_key in column.foreign_keys(database)? {
-            if !binds(database, foreign_key, column)? {
+            if !confinement.binds(foreign_key, column)? {
                 continue;
             }
             let pairs = key_pairs(database, foreign_key)?;
