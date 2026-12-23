@@ -11,7 +11,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::grant_support::{ClientRoles, grantee_list, grants_privilege},
+    rules::grant_support::{ClientRoles, InstalledGrants, grantee_list, grants_privilege},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -172,12 +172,14 @@ fn report_truncate<DB: DatabaseLike>(
     }
     let deployment = reporter.deployment();
     let roles = LazyCell::new(|| ClientRoles::new(database, deployment));
+    let installed = InstalledGrants::new(table.extension_privileges(database)?);
     let grantees: BTreeSet<String> = table
         .grants(database)?
         .filter(|grant| {
             grants_privilege(database, *grant, |action| {
                 matches!(action, Action::Truncate)
             }) && reaches(&roles, grant)
+                && !installed.hold(database, grant)
         })
         .map(|grant| grantee_list(database, grant))
         .collect();

@@ -9,7 +9,9 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::grant_support::{ClientRoles, column_grants_on, grantee_list, grants_privilege},
+    rules::grant_support::{
+        ClientRoles, InstalledGrants, column_grants_on, grantee_list, grants_privilege,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
@@ -95,15 +97,20 @@ impl<DB: DatabaseLike> TableRule for ReferencesGrantedToClientRole<DB> {
         let deployment = reporter.deployment();
         let roles = LazyCell::new(|| ClientRoles::new(database, deployment));
         let references = |action: &Action| matches!(action, Action::References { .. });
+        let installed = InstalledGrants::new(table.extension_privileges(database)?);
         let mut grantees = BTreeSet::new();
         for grant in table.grants(database)? {
-            if grants_privilege(database, grant, references) && roles.reach_client(database, grant)
+            if grants_privilege(database, grant, references)
+                && roles.reach_client(database, grant)
+                && !installed.hold(database, grant)
             {
                 grantees.insert(grantee_list(database, grant));
             }
         }
         for grant in column_grants_on(database, table) {
-            if grants_privilege(database, grant, references) && roles.reach_client(database, grant)
+            if grants_privilege(database, grant, references)
+                && roles.reach_client(database, grant)
+                && !installed.hold_columns(database, grant)
             {
                 grantees.insert(grantee_list(database, grant));
             }

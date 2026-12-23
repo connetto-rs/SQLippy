@@ -1,23 +1,158 @@
 //! Facts about grants to the client roles a deployment declares, shared by the
 //! grant rules.
 
-use std::{borrow::Cow, cell::LazyCell, collections::BTreeSet};
+use std::{borrow::Cow, cell::LazyCell, collections::BTreeSet, mem};
 
 use sql_traits::{
     errors::LookupError,
+    structs::{ExtensionGrant, PrivilegeHolder},
     traits::{
         ColumnGrantLike, ColumnLike, DatabaseLike, FunctionLike, GrantLike, Relation, RoleLike,
         TableLike,
     },
     utils::identifier_resolution::normalize_identifier,
 };
-use sqlparser::ast::{Action, Grantee, GranteeName};
+use sqlparser::ast::{Action, Grantee, GranteeName, Ident};
 
 use crate::{
     deployment::Deployment,
     engine::Engine,
-    rules::policy_support::{Command, held_by_name, policy_roles},
+    rules::policy_support::{Command, held_by_name, held_roles, policy_roles},
 };
+
+/// The privileges the install script of an extension left on an object the
+/// extension owns, none for an object no extension owns.
+#[derive(Default)]
+pub(crate) struct InstalledGrants<'a>(Vec<ExtensionGrant<'a>>);
+
+impl<'a> InstalledGrants<'a> {
+    /// Reads what `extension_privileges` answers for one object.
+    pub(crate) fn new(grants: impl Iterator<Item = ExtensionGrant<'a>>) -> Self {
+        Self(grants.collect())
+    }
+
+    /// Whether the install script granted each privilege of the relation
+    /// grant `grant`.
+    pub(crate) fn hold<DB: DatabaseLike>(&self, database: &DB, grant: &DB::TableGrant) -> bool {
+        self.hold_on(database, grant, &[None], ExtensionGrant::privileges)
+    }
+
+    /// Whether the install script granted each privilege of the column grant
+    /// `grant` on each of its columns.
+    pub(crate) fn hold_columns<DB: DatabaseLike>(
+        &self,
+        database: &DB,
+        grant: &DB::ColumnGrant,
+    ) -> bool {
+        self.hold_on(
+            database,
+            grant,
+            &column_names(grant),
+            ExtensionGrant::privileges,
+        )
+    }
+
+    /// As [`hold`](Self::hold), for privileges granted `WITH GRANT OPTION`.
+    pub(crate) fn hold_grantable<DB: DatabaseLike>(
+        &self,
+        database: &DB,
+        grant: &DB::TableGrant,
+    ) -> bool {
+        self.hold_on(database, grant, &[None], ExtensionGrant::grantable)
+    }
+
+    /// As [`hold_columns`](Self::hold_columns), for privileges granted `WITH
+    /// GRANT OPTION`.
+    pub(crate) fn hold_columns_grantable<DB: DatabaseLike>(
+        &self,
+        database: &DB,
+        grant: &DB::ColumnGrant,
+    ) -> bool {
+        self.hold_on(
+            database,
+            grant,
+            &column_names(grant),
+            ExtensionGrant::grantable,
+        )
+    }
+
+    /// Whether `installed` lists each privilege of `grant`, on each of
+    /// `columns` or on the relation for `None`, for each of its grantees.
+    fn hold_on<DB: DatabaseLike>(
+        &self,
+        database: &DB,
+        grant: &impl GrantLike<DB = DB>,
+        columns: &[Option<Cow<'_, str>>],
+        installed: impl for<'g> Fn(&'g ExtensionGrant<'a>) -> &'g [Action],
+    ) -> bool {
+        if self.0.is_empty() || grant.is_all_privileges() {
+            return false;
+        }
+        grant.grantees(database).all(|grantee| {
+            let role = grantee_role(grantee);
+            let held: Vec<&Action> = self
+                .0
+                .iter()
+                .filter(|entry| match (entry.holder(), &role) {
+                    (PrivilegeHolder::Public, None) => true,
+                    (PrivilegeHolder::Role(name), Some(role)) => name == role,
+                    _ => false,
+                })
+                .flat_map(&installed)
+                .collect();
+            grant.privileges(database).all(|action| {
+                columns.iter().all(|column| {
+                    held.iter()
+                        .any(|held| covers(held, action, column.as_deref()))
+                })
+            })
+        })
+    }
+
+    /// Whether the install script left `EXECUTE` to `holder`.
+    fn hold_execute(&self, holder: &PrivilegeHolder<'_>) -> bool {
+        self.0.iter().any(|entry| entry.holder() == holder)
+    }
+
+    /// Whether the install script left one of `roles` the right to grant the
+    /// function's `EXECUTE`.
+    pub(crate) fn hold_grantable_execute(&self, roles: &BTreeSet<String>) -> bool {
+        self.0.iter().any(|entry| {
+            !entry.grantable().is_empty()
+                && matches!(entry.holder(), PrivilegeHolder::Role(name) if roles.contains(name.as_ref()))
+        })
+    }
+}
+
+/// The columns a column grant names, as PostgreSQL stores them.
+fn column_names(grant: &impl ColumnGrantLike) -> Vec<Option<Cow<'_, str>>> {
+    grant
+        .column_names()
+        .map(|(name, quoted)| Some(normalize_identifier(name, quoted)))
+        .collect()
+}
+
+/// Whether the installed privilege `held` is the one `action` names, on
+/// `column` or on the relation for `None`.
+fn covers(held: &Action, action: &Action, column: Option<&str>) -> bool {
+    mem::discriminant(held) == mem::discriminant(action)
+        && match (action_columns(held), column) {
+            (None, None) => true,
+            (Some(columns), Some(column)) => columns.iter().any(|held| held.value == column),
+            _ => false,
+        }
+}
+
+/// The columns a privilege is limited to, or `None` for one on the relation.
+fn action_columns(action: &Action) -> Option<&[Ident]> {
+    match action {
+        Action::Select { columns }
+        | Action::Insert { columns }
+        | Action::Update { columns }
+        | Action::References { columns } => columns.as_deref(),
+        _ => None,
+    }
+}
 
 /// Whether the schema proves that every role writing through `policy` lacks
 /// `command`'s privilege on `attribute` of `table`, for an `INSERT` or an
@@ -61,15 +196,26 @@ pub(crate) fn withheld<DB: DatabaseLike>(
     Ok(true)
 }
 
+/// Whether `PUBLIC` holds `EXECUTE` on `function` other than from the install
+/// script of the extension owning it.
+pub(crate) fn opened_to_public<DB: DatabaseLike>(
+    database: &DB,
+    function: &DB::Function,
+) -> Result<bool, LookupError> {
+    Ok(function.is_executable_by_public(database)?
+        && !InstalledGrants::new(function.extension_privileges(database)?)
+            .hold_execute(&PrivilegeHolder::Public))
+}
+
 /// The callers that may execute `function`, quoted for messages. They are
-/// `PUBLIC` alone while it holds `EXECUTE`, else the
+/// `PUBLIC` alone while it is [opened to it](opened_to_public), else the
 /// [granted callers](granted_callers).
 pub(crate) fn function_callers<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
     function: &DB::Function,
 ) -> Result<Vec<String>, LookupError> {
-    if function.is_executable_by_public(database)? {
+    if opened_to_public(database, function)? {
         return Ok(vec!["PUBLIC".to_owned()]);
     }
     Ok(granted_callers(database, deployment, function)?
@@ -80,21 +226,34 @@ pub(crate) fn function_callers<DB: DatabaseLike>(
 
 /// Each declared anonymous and app role the schema creates that holds
 /// `EXECUTE` on `function`, by a grant to the role or a role it inherits, or
-/// by default privileges.
+/// by default privileges. On a function an extension owns, what its install
+/// script left does not count.
 pub(crate) fn granted_callers<'db, DB: DatabaseLike>(
     database: &'db DB,
     deployment: &Deployment,
     function: &DB::Function,
 ) -> Result<Vec<&'db DB::Role>, LookupError> {
+    let installed = InstalledGrants::new(function.extension_privileges(database)?);
     let mut callers = Vec::new();
     for role in deployment
         .anonymous_roles()
         .chain(deployment.app_roles())
         .filter_map(|name| database.role(name))
     {
-        if function.can_execute(role, database)? {
-            callers.push(role);
+        if !function.can_execute(role, database)? {
+            continue;
         }
+        if !installed.0.is_empty() {
+            let held = held_roles(database, role);
+            let granted = function.execute_holders(database)?.any(|holder| {
+                matches!(&holder, PrivilegeHolder::Role(name) if held.contains(name.as_ref()))
+                    && !installed.hold_execute(&holder)
+            });
+            if !granted {
+                continue;
+            }
+        }
+        callers.push(role);
     }
     Ok(callers)
 }
@@ -315,7 +474,8 @@ pub(crate) fn column_grants_on<'db, DB: DatabaseLike>(
 }
 
 /// How a client role reaches `table`: an exposed schema, or a table or column
-/// grant reaching a client role, phrased for messages.
+/// grant reaching a client role that no extension installed, phrased for
+/// messages.
 pub(crate) fn client_reach<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
@@ -327,13 +487,14 @@ pub(crate) fn client_reach<DB: DatabaseLike>(
         reasons.insert(format!("sits in the exposed schema '{schema}'"));
     }
     let roles = LazyCell::new(|| ClientRoles::new(database, deployment));
+    let installed = InstalledGrants::new(table.extension_privileges(database)?);
     for grant in table.grants(database)? {
-        if roles.reach_client(database, grant) {
+        if roles.reach_client(database, grant) && !installed.hold(database, grant) {
             reasons.insert(format!("is granted to {}", grantee_list(database, grant)));
         }
     }
     for grant in column_grants_on(database, table) {
-        if roles.reach_client(database, grant) {
+        if roles.reach_client(database, grant) && !installed.hold_columns(database, grant) {
             reasons.insert(format!("is granted to {}", grantee_list(database, grant)));
         }
     }

@@ -27,7 +27,7 @@ fn every_finding(
 }
 
 #[test]
-fn postgis_is_reported_only_for_what_public_reads() {
+fn postgis_is_not_reported() {
     let database = with_extensions("CREATE EXTENSION postgis VERSION '3.7.0';");
     assert!(
         database.functions().any(|function| {
@@ -38,19 +38,101 @@ fn postgis_is_reported_only_for_what_public_reads() {
         }),
         "the catalog holds no PostGIS function"
     );
+    assert_eq!(every_finding(Deployment::default(), &database), []);
+}
+
+const OBJECTS: &str = r#"
+    CREATE EXTENSION "uuid-ossp";
+    CREATE TABLE "Closed" ("Key" INT PRIMARY KEY, "Other" INT);
+    ALTER TABLE "Closed" ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE "Closed" FORCE ROW LEVEL SECURITY;
+    CREATE POLICY few ON "Closed" FOR SELECT TO reporting USING ("Key" = 1);
+    CREATE TABLE "Open" ("Key" INT PRIMARY KEY, "Other" INT);
+    CREATE VIEW "Seen" AS SELECT "Key" FROM "Open";
+    CREATE MATERIALIZED VIEW "Stored" AS SELECT "Key" FROM "Closed";
+    CREATE MATERIALIZED VIEW "Kept" AS SELECT "Key" FROM "Open";
+    CREATE FUNCTION peek() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+      SET search_path = public, pg_temp AS 'SELECT "Key" FROM "Closed"';"#;
+
+const INSTALL: &str = r#"
+    ALTER EXTENSION "uuid-ossp" ADD TABLE "Closed";
+    ALTER EXTENSION "uuid-ossp" ADD TABLE "Open";
+    ALTER EXTENSION "uuid-ossp" ADD VIEW "Seen";
+    ALTER EXTENSION "uuid-ossp" ADD MATERIALIZED VIEW "Stored";
+    ALTER EXTENSION "uuid-ossp" ADD MATERIALIZED VIEW "Kept";
+    ALTER EXTENSION "uuid-ossp" ADD FUNCTION peek();"#;
+
+#[test]
+fn a_grant_is_reported_only_when_the_schema_makes_it_on_an_installed_object() {
+    let grants = r#"
+        GRANT SELECT ("Other") ON "Closed" TO authenticated WITH GRANT OPTION;
+        GRANT REFERENCES ("Other") ON "Closed" TO authenticated;
+        GRANT REFERENCES, TRUNCATE ON "Closed" TO anon;
+        GRANT SELECT ON "Open", "Seen", "Stored", "Kept" TO PUBLIC;
+        REVOKE EXECUTE ON FUNCTION peek() FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION peek() TO authenticated WITH GRANT OPTION;"#;
     assert_eq!(
-        every_finding(Deployment::default(), &database),
+        every_finding(
+            supabase(),
+            &with_extensions(&format!("{ROLES}{OBJECTS}{grants}{INSTALL}"))
+        ),
+        []
+    );
+    assert_eq!(
+        every_finding(
+            supabase(),
+            &with_extensions(&format!("{ROLES}{OBJECTS}{INSTALL}{grants}"))
+        ),
         [
-            finding(
-                "owner_rights_view_exposed",
-                Level::Warn,
-                "geography_columns"
-            ),
-            finding("owner_rights_view_exposed", Level::Warn, "geometry_columns"),
+            finding("grant_option_to_client_role", Level::Warn, "Closed"),
+            finding("references_granted_to_client_role", Level::Warn, "Closed"),
+            finding("truncate_granted_to_anonymous_role", Level::Deny, "Closed"),
+            finding("materialized_view_exposed", Level::Warn, "Kept"),
             finding(
                 "reachable_table_without_row_level_security",
                 Level::Warn,
-                "spatial_ref_sys"
+                "Open"
+            ),
+            finding("owner_rights_view_exposed", Level::Warn, "Seen"),
+            finding("reachable_materialized_view", Level::Warn, "Stored"),
+            finding(
+                "exposed_definer_over_protected_table",
+                Level::Warn,
+                "peek()"
+            ),
+            finding("grant_option_to_client_role", Level::Warn, "peek()"),
+        ]
+    );
+}
+
+#[test]
+fn a_grant_wider_than_the_installed_one_is_reported() {
+    let installed = format!(
+        r#"{ROLES}{OBJECTS}
+           GRANT SELECT ("Key") ON "Seen", "Stored", "Kept" TO anon;
+           GRANT REFERENCES ("Key") ON "Closed" TO anon;
+           GRANT SELECT ("Key") ON "Closed" TO anon;{INSTALL}"#
+    );
+    assert_eq!(every_finding(supabase(), &with_extensions(&installed)), []);
+    assert_eq!(
+        every_finding(
+            supabase(),
+            &with_extensions(&format!(
+                r#"{installed}
+                   GRANT SELECT ON "Seen" TO anon;
+                   GRANT REFERENCES ("Other") ON "Closed" TO anon;
+                   GRANT SELECT ("Key") ON "Closed" TO anon WITH GRANT OPTION;
+                   GRANT EXECUTE ON FUNCTION peek() TO authenticated;"#
+            ))
+        ),
+        [
+            finding("grant_option_to_client_role", Level::Warn, "Closed"),
+            finding("references_granted_to_client_role", Level::Warn, "Closed"),
+            finding("owner_rights_view_exposed", Level::Warn, "Seen"),
+            finding(
+                "exposed_definer_over_protected_table",
+                Level::Warn,
+                "peek()"
             ),
         ]
     );
@@ -67,16 +149,17 @@ fn only_grants_and_policies_are_reported_on_the_relations_an_extension_owns() {
            CREATE MATERIALIZED VIEW "Stored" AS SELECT * FROM "Child";
            ALTER TABLE "Parent" ENABLE ROW LEVEL SECURITY;
            ALTER TABLE "Parent" FORCE ROW LEVEL SECURITY;
-           CREATE POLICY everyone ON "Parent" USING (true);
-           GRANT SELECT ON "Parent" TO authenticated WITH GRANT OPTION;"#
+           CREATE POLICY everyone ON "Parent" USING (true);"#
     );
+    let grant = r#"GRANT SELECT ON "Parent" TO authenticated WITH GRANT OPTION;"#;
     let owned = format!(
         r#"{schema}
            ALTER EXTENSION "uuid-ossp" ADD TABLE "Parent";
            ALTER EXTENSION "uuid-ossp" ADD TABLE "Child";
-           ALTER EXTENSION "uuid-ossp" ADD MATERIALIZED VIEW "Stored";"#
+           ALTER EXTENSION "uuid-ossp" ADD MATERIALIZED VIEW "Stored";
+           {grant}"#
     );
-    let written = every_finding(supabase(), &with_extensions(&schema));
+    let written = every_finding(supabase(), &with_extensions(&format!("{schema}{grant}")));
     for object in ["Parent.Key", "Child.Link", "Child.Lookup", "Stored"] {
         assert!(
             written.iter().any(|(_, _, reported)| reported == object),
