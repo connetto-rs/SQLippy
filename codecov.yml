@@ -1,0 +1,6 @@
+# The two test shards and the doctests of .github/workflows/rust.yml each upload a report.
+codecov:
+  notify:
+    after_n_builds: 3
+comment:
+  after_n_builds: 3
