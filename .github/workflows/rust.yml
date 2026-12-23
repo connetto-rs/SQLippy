@@ -29,7 +29,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
     - name: Cache cargo registry
@@ -67,7 +67,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
         components: clippy
@@ -88,7 +88,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
     - name: Rust Cache
@@ -127,7 +127,7 @@ jobs:
         # Names the flags cargo-llvm-cov adds, which the action's key cannot see.
         shared-key: llvm-cov-release
         workspaces: ". -> target/llvm-cov-target"
-        save-if: true
+        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Build the instrumented tests
       run: cargo llvm-cov nextest-archive --release --workspace --all-targets --archive-file tests.tar.zst
     - name: Upload the test archive
