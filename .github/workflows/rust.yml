@@ -8,6 +8,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: false
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  # A dated nightly keeps the coverage cache warm, and doctest coverage needs nightly.
+  COVERAGE_TOOLCHAIN: nightly-2026-12-23
 
 permissions:
   contents: read
@@ -25,7 +29,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
         toolchain: stable
     - name: Cache cargo registry
@@ -50,8 +54,9 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@nightly
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
+        toolchain: nightly
         components: rustfmt
     - name: Check formatting
       run: cargo fmt --all -- --check
@@ -62,11 +67,14 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
+        toolchain: stable
         components: clippy
     - name: Rust Cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Install dependencies
       run: |
         sudo apt-get update
@@ -80,26 +88,121 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      with:
+        toolchain: stable
     - name: Rust Cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Check documentation
       run: cargo doc --no-deps --document-private-items
       env:
         RUSTDOCFLAGS: -D warnings
 
-  coverage:
-    name: Code Coverage
+  coverage-build:
+    name: Build coverage tests
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        persist-credentials: false
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@nightly
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
+        toolchain: ${{ env.COVERAGE_TOOLCHAIN }}
         components: llvm-tools-preview
-    - name: Install cargo-llvm-cov
+    - name: Install coverage tools
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: cargo-llvm-cov,nextest
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libpq-dev
+    - name: Cache instrumented dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        # Names the flags cargo-llvm-cov adds, which the action's key cannot see.
+        shared-key: llvm-cov-release
+        workspaces: ". -> target/llvm-cov-target"
+        save-if: true
+    - name: Build the instrumented tests
+      run: cargo llvm-cov nextest-archive --release --workspace --all-targets --archive-file tests.tar.zst
+    - name: Upload the test archive
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: coverage-tests
+        path: tests.tar.zst
+        compression-level: 0
+        retention-days: 1
+
+  # after_n_builds in codecov.yml counts these shards and the doctests.
+  coverage:
+    name: Code Coverage (tests ${{ matrix.shard }}/2)
+    needs: coverage-build
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        persist-credentials: false
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: ${{ env.COVERAGE_TOOLCHAIN }}
+        components: llvm-tools-preview
+    - name: Install coverage tools
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: cargo-llvm-cov,nextest
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libpq-dev
+    - name: Download the test archive
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: coverage-tests
+    # Reporting in the same command would fetch every git dependency again.
+    - name: Run tests under coverage
+      env:
+        # Pools the profiles, since nextest runs one process per test.
+        LLVM_PROFILE_FILE_NAME: sqlippy-%4m.profraw
+        SHARD: ${{ matrix.shard }}
+      run: |
+        mkdir -p target/llvm-cov-target/tmp
+        cargo llvm-cov nextest --no-report --archive-file tests.tar.zst --workspace-remap . \
+          --partition "slice:${SHARD}/2" --no-fail-fast
+        cargo llvm-cov report --nextest-archive-file tests.tar.zst --lcov --output-path target/coverage.lcov
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        files: target/coverage.lcov
+        name: tests-${{ matrix.shard }}
+        # A lost upload would leave the Codecov status unposted.
+        fail_ci_if_error: true
+
+  coverage-doctests:
+    name: Code Coverage (doctests)
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        persist-credentials: false
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: ${{ env.COVERAGE_TOOLCHAIN }}
+        components: llvm-tools-preview
+    - name: Install coverage tools
       uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
       with:
         tool: cargo-llvm-cov
@@ -107,17 +210,22 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y libpq-dev
-    - name: Generate coverage
+    - name: Cache instrumented dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        # Names the flags cargo-llvm-cov adds, which the action's key cannot see.
+        shared-key: llvm-cov-release
+        workspaces: ". -> target/llvm-cov-target"
+        save-if: false
+    - name: Run doctests under coverage
       run: |
-        mkdir -p target/coverage
-        cargo llvm-cov --workspace --all-targets --no-report
-        cargo llvm-cov --workspace --doc --no-clean --lcov --output-path target/coverage/coverage.lcov
-      env:
-        CARGO_INCREMENTAL: 0
-        CARGO_PROFILE_DEV_DEBUG: 0
+        mkdir -p target
+        cargo llvm-cov --release --workspace --doc --lcov --output-path target/coverage.lcov
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
-        files: target/coverage/coverage.lcov
-        fail_ci_if_error: false
+        files: target/coverage.lcov
+        name: doctests
+        # A lost upload would leave the Codecov status unposted.
+        fail_ci_if_error: true
