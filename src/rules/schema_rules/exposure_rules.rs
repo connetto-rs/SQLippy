@@ -551,7 +551,7 @@ impl<DB: DatabaseLike> SchemaRule for SecurityBarrierMissingOnFilteringView<DB> 
                 continue;
             }
             let name = view.view_name();
-            reporter.view(
+            reporter.view_privilege(
                 view,
                 format!(
                     "View '{name}' filters rows in its WHERE and {}, without security_barrier, so a caller's leaky function or an index scan can see the hidden rows.",
@@ -717,7 +717,7 @@ impl<DB: DatabaseLike> SchemaRule for OwnerRightsViewExposed<DB> {
             let owner = view
                 .owner(database)?
                 .map_or_else(|| "its owner".to_owned(), |owner| format!("'{owner}'"));
-            reporter.view(
+            reporter.view_privilege(
                 view,
                 format!(
                     "View '{name}' {} and reads its sources with the privileges and policies of {owner}, so a client reads what {owner} may read.",
@@ -809,7 +809,7 @@ impl<DB: DatabaseLike> SchemaRule for MaterializedViewExposed<DB> {
                 continue;
             }
             let name = view.view_name();
-            reporter.materialized_view(
+            reporter.materialized_view_privilege(
                 view,
                 format!(
                     "Materialized view '{name}' {}, so a client reads every row it stored, which no policy filters.",

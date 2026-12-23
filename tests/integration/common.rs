@@ -35,8 +35,12 @@ pub fn findings_in<DB: DatabaseLike>(
 ) -> Vec<(String, Level, String)> {
     let mut constrainer = constrainer.into();
     constrainer.set_deployment(deployment);
-    constrainer
-        .diagnostics(database)
+    identified(constrainer.diagnostics(database))
+}
+
+/// Rule name, level and object of every violation, failing on anything else.
+pub fn identified<DB: DatabaseLike>(errors: Vec<Error<DB>>) -> Vec<(String, Level, String)> {
+    errors
         .into_iter()
         .map(|error| match error {
             Error::Violation(violation) => (

@@ -223,11 +223,38 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
     /// Reports a violation on a table, unless an allowance for this rule
     /// names the table.
     ///
+    /// A table an extension owns is skipped, since its install script owns
+    /// the definition. A violation raised by the privileges or the row-level
+    /// security on it goes through [`Self::table_privilege`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interruption::Lookup`] when the table is not in the schema,
+    /// and [`Interruption::Halted`] when the caller needs no further
+    /// violations.
+    pub fn table(
+        &mut self,
+        table: &DB::Table,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
+        if table.extension(self.database)?.is_some() {
+            return Ok(());
+        }
+        self.table_privilege(table, message, resolution)
+    }
+
+    /// Reports a violation raised by the privileges or the row-level security
+    /// on a table, unless an allowance for this rule names the table.
+    ///
+    /// Unlike [`Self::table`], this reports a table an extension owns as
+    /// well, since the schema sets both on it.
+    ///
     /// # Errors
     ///
     /// Returns [`Interruption::Halted`] when the caller needs no further
     /// violations.
-    pub fn table(
+    pub fn table_privilege(
         &mut self,
         table: &DB::Table,
         message: String,
@@ -250,9 +277,13 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
     /// Reports a violation on a column, unless an allowance for this rule
     /// names the column.
     ///
+    /// A column of a table an extension owns is skipped, as in
+    /// [`Self::table`].
+    ///
     /// # Errors
     ///
-    /// Returns [`Interruption::Halted`] when the caller needs no further
+    /// Returns [`Interruption::Lookup`] when the column's table is not in the
+    /// schema, and [`Interruption::Halted`] when the caller needs no further
     /// violations.
     pub fn column(
         &mut self,
@@ -261,6 +292,9 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         resolution: String,
     ) -> Result<(), Interruption> {
         let table = column.table(self.database);
+        if table.extension(self.database)?.is_some() {
+            return Ok(());
+        }
         if self.excused(|allowance| {
             allowance.names_table(table)
                 && matches!(allowance.object, AllowedObject::Column(allowed) if IdentifierCase::Folded.identifiers_match(
@@ -283,6 +317,9 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
 
     /// Reports a violation on a foreign key, named by its constraint name,
     /// unless an allowance for this rule names that constraint.
+    ///
+    /// A foreign key on a table an extension owns is skipped, one the schema adds
+    /// included, since PostgreSQL records no extension membership for it.
     ///
     /// # Errors
     ///
@@ -329,6 +366,9 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         resolution: String,
     ) -> Result<(), Interruption> {
         let host = foreign_key.host_table(self.database);
+        if host.extension(self.database)?.is_some() {
+            return Ok(());
+        }
         let name = foreign_key.constraint_name(self.database)?;
         if self.excused(|allowance| {
             let allowed = match (allowance.object, event) {
@@ -387,6 +427,9 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
     /// Reports a violation on an index created with `CREATE INDEX`, unless an
     /// allowance for this rule names it.
     ///
+    /// An index on a table an extension owns is skipped, one the schema adds
+    /// included, since PostgreSQL records no extension membership for it.
+    ///
     /// # Errors
     ///
     /// Returns [`Interruption::Lookup`] when the index's table or columns are
@@ -416,6 +459,9 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         resolution: String,
     ) -> Result<(), Interruption> {
         let table = index.table(self.database);
+        if table.extension(self.database)?.is_some() {
+            return Ok(());
+        }
         let name = index_name(index, self.database)?;
         if self.excused(|allowance| {
             allowance.names_table(table)
@@ -438,11 +484,38 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
     /// Reports a violation on a view, unless an allowance for this rule
     /// names the view.
     ///
+    /// A view an extension owns is skipped, since its install script owns
+    /// the definition. A violation raised by the privileges on it goes through
+    /// [`Self::view_privilege`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interruption::Lookup`] when the view is not in the schema,
+    /// and [`Interruption::Halted`] when the caller needs no further
+    /// violations.
+    pub fn view(
+        &mut self,
+        view: &DB::View,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
+        if view.extension(self.database)?.is_some() {
+            return Ok(());
+        }
+        self.view_privilege(view, message, resolution)
+    }
+
+    /// Reports a violation raised by the privileges on a view, unless an
+    /// allowance for this rule names the view.
+    ///
+    /// Unlike [`Self::view`], this reports a view an extension owns as
+    /// well, whose privileges the schema grants and revokes.
+    ///
     /// # Errors
     ///
     /// Returns [`Interruption::Halted`] when the caller needs no further
     /// violations.
-    pub fn view(
+    pub fn view_privilege(
         &mut self,
         view: &DB::View,
         message: String,
@@ -465,11 +538,38 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
     /// Reports a violation on a materialized view, unless an allowance for
     /// this rule names the materialized view.
     ///
+    /// A materialized view an extension owns is skipped, since its install script owns
+    /// the definition. A violation raised by the privileges on it goes through
+    /// [`Self::materialized_view_privilege`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interruption::Lookup`] when the materialized view is not in the schema,
+    /// and [`Interruption::Halted`] when the caller needs no further
+    /// violations.
+    pub fn materialized_view(
+        &mut self,
+        view: &DB::MaterializedView,
+        message: String,
+        resolution: String,
+    ) -> Result<(), Interruption> {
+        if view.extension(self.database)?.is_some() {
+            return Ok(());
+        }
+        self.materialized_view_privilege(view, message, resolution)
+    }
+
+    /// Reports a violation raised by the privileges on a materialized view, unless an
+    /// allowance for this rule names the materialized view.
+    ///
+    /// Unlike [`Self::materialized_view`], this reports a materialized view an extension owns as
+    /// well, whose privileges the schema grants and revokes.
+    ///
     /// # Errors
     ///
     /// Returns [`Interruption::Halted`] when the caller needs no further
     /// violations.
-    pub fn materialized_view(
+    pub fn materialized_view_privilege(
         &mut self,
         view: &DB::MaterializedView,
         message: String,
@@ -599,9 +699,13 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
 
     /// Reports a violation on a user-defined type.
     ///
+    /// A type an extension owns is skipped, since its install script owns the
+    /// definition.
+    ///
     /// # Errors
     ///
-    /// Returns [`Interruption::Halted`] when the caller needs no further
+    /// Returns [`Interruption::Lookup`] when the type is not in the schema,
+    /// and [`Interruption::Halted`] when the caller needs no further
     /// violations.
     pub fn user_defined_type(
         &mut self,
@@ -609,6 +713,9 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         message: String,
         resolution: String,
     ) -> Result<(), Interruption> {
+        if user_defined_type.extension(self.database)?.is_some() {
+            return Ok(());
+        }
         let object = user_defined_type.name().to_owned();
         self.emit(
             Location::UserDefinedType(Box::new(user_defined_type.clone())),

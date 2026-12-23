@@ -121,7 +121,7 @@ impl<DB: DatabaseLike> TableRule for ChildWithoutRowLevelSecurity<DB> {
         }
         if let Some(parent) = protected_ancestor(database, table)? {
             let (name, parent) = (table.table_name(), parent.table_name());
-            reporter.table(
+            reporter.table_privilege(
                 table,
                 format!("Table '{name}' descends from '{parent}', which has row-level security, but has none itself, so naming '{name}' directly applies no policy."),
                 format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY; and give it the policies of '{parent}'."),
@@ -142,7 +142,7 @@ impl<DB: DatabaseLike> SchemaRule for ChildWithoutRowLevelSecurity<DB> {
         for table in database.foreign_tables() {
             if let Some(parent) = protected_ancestor(database, table)? {
                 let (name, parent) = (table.table_name(), parent.table_name());
-                reporter.table(
+                reporter.table_privilege(
                     table,
                     format!("Foreign table '{name}' descends from '{parent}', which has row-level security, and PostgreSQL refuses row-level security on a foreign table, so naming '{name}' directly applies no policy."),
                     format!("Revoke every privilege on '{name}' from roles that may not read all of its remote rows, or detach it from '{parent}'."),

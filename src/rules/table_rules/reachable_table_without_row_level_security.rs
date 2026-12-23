@@ -105,7 +105,7 @@ impl<DB: DatabaseLike> TableRule for ReachableTableWithoutRowLevelSecurity<DB> {
         }
         let name = table.table_name();
         let reasons = reasons.into_iter().collect::<Vec<_>>().join(" and ");
-        reporter.table(
+        reporter.table_privilege(
             table,
             format!("Table '{name}' has no row-level security and {reasons}, so a client role reaches every row."),
             format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY; with policies for what clients may do, or a SELECT USING (true) policy and no write policy for a reference table."),

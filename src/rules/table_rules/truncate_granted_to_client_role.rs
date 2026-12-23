@@ -186,7 +186,7 @@ fn report_truncate<DB: DatabaseLike>(
     }
     let name = table.table_name();
     let grantees = grantees.into_iter().collect::<Vec<_>>().join(", ");
-    reporter.table(
+    reporter.table_privilege(
         table,
         format!("TRUNCATE on '{name}' is granted to {grantees}, which empties the table whatever its row-level security policies allow."),
         format!("REVOKE TRUNCATE ON {name} FROM {grantees}; and delete through policies instead."),

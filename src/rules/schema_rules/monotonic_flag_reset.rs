@@ -255,7 +255,7 @@ impl<DB: DatabaseLike> SchemaRule for MonotonicFlagReset<DB> {
                 }
             }
             if writable {
-                reporter.table(table,
+                reporter.table_privilege(table,
                     format!("Clients can reset irreversible column '{column_name}' on '{table_name}'."),
                     format!("Protect '{column_name}' with a BEFORE UPDATE row trigger reading OLD and NEW, or require its initial state in every permissive UPDATE USING clause."))?;
             }

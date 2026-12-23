@@ -117,7 +117,7 @@ impl<DB: DatabaseLike> TableRule for GrantOptionToClientRole<DB> {
         }
         let name = table.table_name();
         let grantees = grantees.into_iter().collect::<Vec<_>>().join(", ");
-        reporter.table(
+        reporter.table_privilege(
             table,
             format!("Privileges on '{name}' are granted to {grantees} WITH GRANT OPTION, so the grantee can hand them to any role."),
             format!("Grant to {grantees} without WITH GRANT OPTION, or REVOKE GRANT OPTION FOR ... ON {name} FROM {grantees};"),
