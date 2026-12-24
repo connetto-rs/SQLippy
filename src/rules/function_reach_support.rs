@@ -152,6 +152,15 @@ const POSTGRESQL_KEYWORD_FUNCTIONS: [&str; 9] = [
     "nullif",
 ];
 
+/// Whether `function` is one of the expressions PostgreSQL's grammar spells
+/// as a keyword call, such as `NULLIF`, which reaches no function and runs
+/// nothing besides its arguments.
+pub(crate) fn is_keyword_function(function: &Function) -> bool {
+    POSTGRESQL_KEYWORD_FUNCTIONS
+        .iter()
+        .any(|known| calls_builtin(function, known, Engine::PostgreSql))
+}
+
 /// Whether `function` calls the built-in function `known` of `engine`. On
 /// PostgreSQL that is a catalog function, or a keyword function such as
 /// `NULLIF` written unqualified and unquoted. On SQLite it is an

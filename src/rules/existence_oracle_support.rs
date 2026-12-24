@@ -1501,7 +1501,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// A row meeting a condition whose rows the permissive policies are
     /// declared to admit passes them. Policies `role` may not evaluate pass
     /// no row. Each clause and condition is read as [`Self::listed`] writes
-    /// it.
+    /// it, and again with the scalar helpers they call unfolded.
     fn reads_matched_rows(
         &self,
         restrictive: &[&Expr],
@@ -1525,16 +1525,24 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             confinement: self,
             role,
         };
+        let unfolded = OnceCell::new();
         admits(
             gates,
             &reading,
             &self.readable,
             |condition| is_tautology(self.database, self.parent, condition),
-            |condition| match self.listed(condition.original)? {
-                Some(listed) => {
-                    reading.gate_implies(&held, &permissive, &Condition::new(&reading, &listed))
-                }
-                None => reading.gate_implies(&held, &permissive, condition),
+            |condition| {
+                let listed = self.listed(condition.original)?;
+                let listed_condition;
+                let condition = match &listed {
+                    Some(listed) => {
+                        listed_condition = Condition::new(&reading, listed);
+                        &listed_condition
+                    }
+                    None => condition,
+                };
+                Ok(reading.gate_implies(&held, &permissive, condition)?
+                    || reading.unfolded_implies(&held, &permissive, &unfolded, condition)?)
             },
         )
         .map(|refused| refused.is_none())
@@ -4288,7 +4296,8 @@ struct Reading<'c, 'a, DB: DatabaseLike> {
 impl<DB: DatabaseLike> Reading<'_, '_, DB> {
     /// Whether every written row meeting each of `restrictive` and one of
     /// `permissive`, when it holds any, meets `condition`, because a
-    /// restrictive clause or every permissive one implies it, or each of its
+    /// restrictive clause, their conjunction where the condition holds
+    /// alternatives, or every permissive one implies it, or each of its
     /// conjuncts. A clause may assume the restrictive clauses beside it.
     fn gate_implies(
         &self,
@@ -4302,6 +4311,17 @@ impl<DB: DatabaseLike> Reading<'_, '_, DB> {
             .collect();
         for clause in restrictive {
             if clause_implies(self, clause, condition, &context)? {
+                return Ok(true);
+            }
+        }
+        if let [first, second, rest @ ..] = restrictive
+            && disjuncts(condition.original).len() > 1
+        {
+            let conjunction = rest.iter().fold(
+                conjoined((*first).clone(), (*second).clone()),
+                |left, right| conjoined(left, (*right).clone()),
+            );
+            if clause_implies(self, &conjunction, condition, &context)? {
                 return Ok(true);
             }
         }
@@ -4326,6 +4346,72 @@ impl<DB: DatabaseLike> Reading<'_, '_, DB> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether [`Self::gate_implies`] holds once `restrictive`, `permissive`
+    /// and `condition` are written as [`HelperSets::scalars_unfolded`] writes
+    /// them, when that rewrites one of them. `unfolded` holds the clauses so
+    /// written, `None` where none is rewritten, read once.
+    fn unfolded_implies(
+        &self,
+        restrictive: &[&Expr],
+        permissive: &[&Expr],
+        unfolded: &OnceCell<Option<(Vec<Expr>, Vec<Expr>)>>,
+        condition: &Condition<'_, u64>,
+    ) -> Result<bool, LookupError> {
+        let sets = &self.confinement.sets;
+        if unfolded.get().is_none() {
+            let read = |clauses: &[&Expr]| {
+                clauses
+                    .iter()
+                    .map(|clause| sets.scalars_unfolded(clause))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let (restrictive_read, permissive_read) = (read(restrictive)?, read(permissive)?);
+            let written = |clauses: &[&Expr], read: Vec<Option<Rc<Expr>>>| -> Vec<Expr> {
+                clauses
+                    .iter()
+                    .zip(read)
+                    .map(|(clause, read)| {
+                        read.map_or_else(|| (*clause).clone(), Rc::unwrap_or_clone)
+                    })
+                    .collect()
+            };
+            let rewritten = restrictive_read
+                .iter()
+                .chain(&permissive_read)
+                .any(Option::is_some);
+            let _ = unfolded.set(rewritten.then(|| {
+                (
+                    written(restrictive, restrictive_read),
+                    written(permissive, permissive_read),
+                )
+            }));
+        }
+        let target = sets.scalars_unfolded(condition.original)?;
+        let premises = unfolded.get().and_then(Option::as_ref);
+        if target.is_none() && premises.is_none() {
+            return Ok(false);
+        }
+        let target = target.as_deref().map(|target| Condition::new(self, target));
+        let condition = target.as_ref().unwrap_or(condition);
+        match premises {
+            Some((restrictive, permissive)) => {
+                let restrictive: Vec<&Expr> = restrictive.iter().collect();
+                let permissive: Vec<&Expr> = permissive.iter().collect();
+                self.gate_implies(&restrictive, &permissive, condition)
+            }
+            None => self.gate_implies(restrictive, permissive, condition),
+        }
+    }
+}
+
+/// `left AND right`.
+fn conjoined(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::And,
+        right: Box::new(right),
     }
 }
 
@@ -4942,7 +5028,7 @@ fn requalified(expression: &Expr, rename: impl FnMut(&Expr) -> Option<String>) -
 /// expression from nothing written as that expression and a qualified
 /// column reference outside subqueries written bare, so that conditions on
 /// one row compare as written.
-fn normalized(expression: &Expr) -> Expr {
+pub(crate) fn normalized(expression: &Expr) -> Expr {
     struct Normalizer {
         depth: usize,
     }
@@ -5004,7 +5090,8 @@ fn scalar(query: &Query) -> Option<&Expr> {
 /// it. Each arm of a gate, a permissive term or a disjunct among its
 /// conjuncts, may be excused by a different proof. Every written row whose key
 /// is checked also meets each of `guards`, and a guard settling the key as
-/// a check's conjunct would confines it.
+/// a check's conjunct would confines it. A guard no row meets once the
+/// scalar helpers it calls are unfolded lets no key be checked.
 pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
     confinement: &Confinement<'a, DB>,
     child: &'a DB::Table,
@@ -5019,6 +5106,11 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
     };
     for guard in guards {
         if confinement.settles_key(guard)? {
+            return Ok(false);
+        }
+        if let Some(unfolded) = confinement.sets.scalars_unfolded(guard)?
+            && is_contradiction(confinement.database, child, &unfolded)?
+        {
             return Ok(false);
         }
     }

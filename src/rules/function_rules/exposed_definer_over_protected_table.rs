@@ -76,7 +76,7 @@ use crate::{
         grant_support::{function_callers, granted_callers, opened_to_public, schema_of},
         helper_set_support::HelperSets,
         implication_support::{alternatives, left_to_prove},
-        inline_support::selected_expression,
+        inline_support::{returns_type_of, selected_expression},
         key_support::{binds, equality_keys, key_pairs, no_inheritors},
         ladder_support::{
             called, listed_arguments, plain, positional_arguments, relation_arguments,
@@ -9946,49 +9946,6 @@ fn helper_value<DB: DatabaseLike>(
         &ExpressionScope::Empty,
     ) && reads_alike_anywhere(database, value))
     .then(|| value.clone())
-}
-
-/// Whether `value`, resolved in `scope`, takes the type `call`, resolved in
-/// `call_scope`, returns. An untyped `NULL` takes any type, and an untyped
-/// string literal `text`.
-fn returns_type_of<DB: DatabaseLike>(
-    database: &DB,
-    value: &Expr,
-    scope: &ExpressionScope<'_, '_, DB>,
-    call: &Expr,
-    call_scope: &ExpressionScope<'_, '_, DB>,
-) -> bool {
-    let typed = || {
-        let value_context =
-            ExpressionContext::for_expression(value, scope, database, IdentifierCase::Folded)?;
-        let call_context =
-            ExpressionContext::for_expression(call, call_scope, database, IdentifierCase::Folded)?;
-        let (value_type, returned) = (value_context.type_of(value)?, call_context.type_of(call)?);
-        let returns = |name: &str| matches!(&returned, OperandType::Known { type_name, .. } if type_name.name() == name);
-        Ok::<_, LookupError>(
-            matches!(
-                (&value_type, &returned),
-                (
-                    OperandType::Known { type_name, .. },
-                    OperandType::Known { type_name: declared, .. },
-                ) if type_name == declared
-            ) || matches!(value_type, OperandType::UntypedLiteral)
-                && match value {
-                    Expr::Value(ValueWithSpan {
-                        value: Value::SingleQuotedString(_),
-                        ..
-                    }) => returns("text"),
-                    _ => matches!(
-                        value,
-                        Expr::Value(ValueWithSpan {
-                            value: Value::Null,
-                            ..
-                        })
-                    ),
-                },
-        )
-    };
-    typed().is_ok_and(|alike| alike)
 }
 
 /// The functions `call` may reach.
