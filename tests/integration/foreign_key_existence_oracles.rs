@@ -4570,6 +4570,12 @@ fn a_check_calling_a_scalar_helper_reads_as_the_helper_body() {
             vec!["refs.refs_resource"],
         ),
         (
+            format!("{VERBED} AS $$ SELECT allowed_for($2) $$;"),
+            "allowed_for('insert')",
+            "scope_allows('insert')",
+            vec!["refs.refs_resource"],
+        ),
+        (
             format!("{VERBED} AS $$ SELECT allowed_for(missing) $$;"),
             "allowed_for('insert')",
             "scope_allows('insert')",
