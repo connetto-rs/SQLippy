@@ -620,7 +620,7 @@ fn stored_field(query: &Query, new_rows: &str) -> Option<String> {
     }
     let exposed = alias
         .as_ref()
-        .map_or_else(|| Cow::Borrowed(new_rows), |alias| stored(&alias.name));
+        .map_or(Cow::Borrowed(new_rows), |alias| stored(&alias.name));
     let field = match unwrapped(projected) {
         Expr::Identifier(field) => field,
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
