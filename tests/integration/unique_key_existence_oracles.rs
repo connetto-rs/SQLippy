@@ -3538,14 +3538,15 @@ fn a_restrictive_read_two_disjunctions_behind_others_leave_open_is_reported() {
 
 /// Notes keyed by the ids `readable()` draws from rows of `refs`, which the
 /// client reads only when `a0 = 1 AND a1 = 1`. The helper keeps rows
-/// meeting `guards` disjunctions on other columns, a disjunction each arm of
-/// which holds `a0 = 1`, and `last`.
-fn refs_notes(guards: usize, last: &str) -> String {
+/// meeting `guards` disjunctions on other columns, each of `= 1` and
+/// `alternative`, a disjunction each arm of which holds `a0 = 1`, and
+/// `last`.
+fn refs_notes(guards: usize, alternative: &str, last: &str) -> String {
     let mut columns = String::new();
     let mut guarded = String::new();
     for guard in 2..guards + 2 {
         write!(columns, ", c{guard} INT").expect("writing to a String succeeds");
-        write!(guarded, "(c{guard} = 1 OR c{guard} IN (SELECT one())) AND ")
+        write!(guarded, "(c{guard} = 1 OR c{guard} {alternative}) AND ")
             .expect("writing to a String succeeds");
     }
     format!(
@@ -3574,6 +3575,7 @@ fn a_row_two_disjunctions_behind_others_settle_jointly_is_readable() {
     for guards in [0, 4] {
         let sql = refs_notes(
             guards,
+            "IN (SELECT one())",
             "((a1 = 1 AND c1 = 1) OR (a1 = 1 AND c1 IN (SELECT one())))",
         );
         assert!(
@@ -3586,12 +3588,49 @@ fn a_row_two_disjunctions_behind_others_settle_jointly_is_readable() {
 #[test]
 fn a_row_two_disjunctions_behind_others_leave_unreadable_is_reported() {
     for guards in [0, 4] {
-        let sql = refs_notes(guards, "((a1 = 1 AND c1 = 1) OR c1 IN (SELECT one()))");
+        let sql = refs_notes(
+            guards,
+            "IN (SELECT one())",
+            "((a1 = 1 AND c1 = 1) OR c1 IN (SELECT one()))",
+        );
         assert!(
             objects(&sql).contains(&"notes.notes_pkey".to_owned()),
             "{guards}"
         );
     }
+}
+
+#[test]
+fn a_row_a_disjunction_over_a_joined_row_settles_behind_many_others_is_readable() {
+    for guards in [0, 6] {
+        let sql = edited(
+            &refs_notes(
+                guards,
+                "= 2",
+                "((a1 = 1 AND mark = 1) OR (a1 = 1 AND c1 IN (SELECT one())))",
+            ),
+            &[
+                (
+                    "CREATE TABLE notes",
+                    "CREATE TABLE marks (mark INT); CREATE TABLE notes",
+                ),
+                (
+                    "SELECT id FROM refs WHERE",
+                    "SELECT id FROM refs, marks WHERE",
+                ),
+            ],
+        );
+        assert!(
+            !objects(&sql).contains(&"notes.notes_pkey".to_owned()),
+            "{guards}"
+        );
+    }
+}
+
+#[test]
+fn a_row_disjunctions_behind_many_others_leave_unreadable_is_reported() {
+    let sql = refs_notes(12, "= 2", "((a1 = 1 AND c1 = 1) OR c1 IN (SELECT one()))");
+    assert!(objects(&sql).contains(&"notes.notes_pkey".to_owned()));
 }
 
 #[test]
