@@ -115,6 +115,7 @@ impl<DB: DatabaseLike> TableRule for NullCredentialRead<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !table.has_row_level_security(database)? {
             return Ok(());
         }
@@ -132,7 +133,7 @@ impl<DB: DatabaseLike> TableRule for NullCredentialRead<DB> {
                 {
                     continue;
                 }
-                let judge = CredentialJudge::new(database, policy, deployment);
+                let judge = CredentialJudge::new(truths, policy, deployment);
                 for clause in applied(database, policy, Command::Select)? {
                     if clause.stage == Stage::Filter && judge.requires(clause.expression)? {
                         guarded = true;
@@ -151,7 +152,7 @@ impl<DB: DatabaseLike> TableRule for NullCredentialRead<DB> {
             {
                 continue;
             }
-            let judge = CredentialJudge::new(database, policy, deployment);
+            let judge = CredentialJudge::new(truths, policy, deployment);
             let mut sites: Vec<PolicySite<DB>> = Vec::new();
             for clause in applied(database, policy, Command::Select)? {
                 if clause.stage != Stage::Filter {

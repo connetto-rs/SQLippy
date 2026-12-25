@@ -400,6 +400,7 @@ impl<DB: DatabaseLike> SchemaRule for DeferredCheckDeletedRow<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for (function, trigger) in triggers_with_functions(database) {
             let deferrable = trigger
                 .deferral()
@@ -415,7 +416,7 @@ impl<DB: DatabaseLike> SchemaRule for DeferredCheckDeletedRow<DB> {
                 continue;
             };
             let mut keys = Vec::new();
-            for key in equality_keys(database, table)? {
+            for key in equality_keys(truths, table)? {
                 keys.push(
                     key.iter()
                         .map(|column| {

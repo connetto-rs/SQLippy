@@ -1,5 +1,6 @@
 //! Submodule providing the `SuperkeyPrimaryKey` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
@@ -96,14 +97,15 @@ struct CheckedReference<'db, DB: DatabaseLike> {
 /// from skipping a row. A deferrable key counts, checked by the end of its
 /// transaction.
 fn checked_references<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
     primary_key: &[&'db DB::Column],
 ) -> Result<Vec<CheckedReference<'db, DB>>, LookupError> {
+    let database = truths.database();
     let mut found = Vec::new();
     for foreign_key in table.foreign_keys(database)? {
         if !foreign_key.is_validated(database)?
-            || !checked_whenever_set(database, foreign_key, primary_key)?
+            || !checked_whenever_set(truths, foreign_key, primary_key)?
         {
             continue;
         }
@@ -116,7 +118,7 @@ fn checked_references<'db, DB: DatabaseLike>(
         found.push(CheckedReference {
             foreign_key,
             pairs,
-            keys: equality_keys(database, foreign_key.referenced_table(database)?)?,
+            keys: equality_keys(truths, foreign_key.referenced_table(database)?)?,
         });
     }
     Ok(found)
@@ -238,12 +240,13 @@ impl<DB: DatabaseLike> SuperkeyPrimaryKey<DB> {
     /// through foreign keys of `table`, each removed before the next is
     /// sought.
     fn report_determined(
-        database: &DB,
+        truths: Truths<'_, DB>,
         table: &DB::Table,
         primary_key: &[&DB::Column],
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
-        let references = checked_references(database, table, primary_key)?;
+        let database = truths.database();
+        let references = checked_references(truths, table, primary_key)?;
         let deployment = reporter.deployment();
         let mut probed = None;
         let mut key = primary_key.to_vec();
@@ -253,11 +256,11 @@ impl<DB: DatabaseLike> SuperkeyPrimaryKey<DB> {
                 probed
             } else {
                 let kept = kept_keys(database, table)?;
-                let wide = probes(database, deployment, table, primary_key, true, &kept)?;
+                let wide = probes(truths, deployment, table, primary_key, true, &kept)?;
                 probed.insert((kept, wide))
             };
             Ok(opens_nothing(
-                &probes(database, deployment, table, narrowed, true, kept)?,
+                &probes(truths, deployment, table, narrowed, true, kept)?,
                 wide,
             ))
         })? {
@@ -340,12 +343,13 @@ impl<DB: DatabaseLike> TableRule for SuperkeyPrimaryKey<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let primary_key: Vec<&DB::Column> = table.primary_key_columns(database)?.collect();
         if primary_key.len() < 2 {
             return Ok(());
         }
         let mut contained: Vec<Vec<&DB::Column>> = Vec::new();
-        for key in equality_keys(database, table)? {
+        for key in equality_keys(truths, table)? {
             if key.len() < primary_key.len()
                 && key.iter().all(|column| primary_key.contains(column))
                 && !contained.iter().any(|found| {
@@ -356,7 +360,7 @@ impl<DB: DatabaseLike> TableRule for SuperkeyPrimaryKey<DB> {
             }
         }
         if contained.is_empty() {
-            return Self::report_determined(database, table, &primary_key, reporter);
+            return Self::report_determined(truths, table, &primary_key, reporter);
         }
         let keys = contained
             .iter()

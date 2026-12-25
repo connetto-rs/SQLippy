@@ -1,6 +1,7 @@
 //! Submodule providing the `DuplicateColumnNameInExtensionGraph` constraint,
 //! which enforces that column names are unique within an extension graph.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
@@ -175,9 +176,10 @@ CREATE TABLE notes (id INT PRIMARY KEY REFERENCES records (id), description TEXT
 /// describe one entity. `None` when the key may join rows of two entities or
 /// skip a row.
 fn entity_equalities<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     foreign_key: &'db DB::ForeignKey,
 ) -> Result<Option<KeyPairs<'db, DB>>, LookupError> {
+    let database = truths.database();
     if !foreign_key.is_enforced(database) {
         return Ok(None);
     }
@@ -206,7 +208,7 @@ fn entity_equalities<'db, DB: DatabaseLike>(
     }
     if !foreign_key.match_full(database) {
         for (host, _) in &pairs {
-            if may_hold_null(database, *host)? {
+            if may_hold_null(truths, *host)? {
                 return Ok(None);
             }
         }
@@ -225,9 +227,10 @@ impl<DB: DatabaseLike> DuplicateColumnNameInExtensionGraph<DB> {
     /// reported unless every same-named column of the hierarchy is in its
     /// group.
     fn find_duplicate_columns<'db>(
-        database: &'db DB,
+        truths: Truths<'db, DB>,
         table: &'db DB::Table,
     ) -> Result<Vec<&'db DB::Column>, LookupError> {
+        let database = truths.database();
         let mut tables: Vec<&DB::Table> = vec![table];
         let mut tables_to_check: Vec<&DB::Table> = table.extended_tables(database)?.collect();
         while let Some(extended_table) = tables_to_check.pop() {
@@ -248,7 +251,7 @@ impl<DB: DatabaseLike> DuplicateColumnNameInExtensionGraph<DB> {
             next += 1;
             for foreign_key in host.foreign_keys(database)? {
                 let referenced = foreign_key.referenced_table(database)?;
-                if let Some(pairs) = entity_equalities(database, foreign_key)? {
+                if let Some(pairs) = entity_equalities(truths, foreign_key)? {
                     equalities.extend(pairs);
                     if !tables.contains(&referenced) {
                         tables.push(referenced);
@@ -307,12 +310,13 @@ impl<DB: DatabaseLike> TableRule for DuplicateColumnNameInExtensionGraph<DB> {
 
     fn check_table(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let table_name = table.table_name();
-        for column in Self::find_duplicate_columns(database, table)? {
+        for column in Self::find_duplicate_columns(truths, table)? {
             let column_name = column.column_name();
             reporter.column(
                 column,

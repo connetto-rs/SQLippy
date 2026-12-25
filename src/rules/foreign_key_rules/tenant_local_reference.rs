@@ -1,5 +1,6 @@
 //! Submodule providing the `TenantLocalReference` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
@@ -117,11 +118,11 @@ fn pairs_tenants<DB: DatabaseLike>(
 /// Whether `table` has a primary or unique key over exactly `columns`, in
 /// any order, that is not deferrable, which a foreign key to them requires.
 fn has_key_over<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     columns: &[&DB::Column],
 ) -> Result<bool, LookupError> {
-    Ok(equality_keys(database, table)?
+    Ok(equality_keys(truths, table)?
         .iter()
         .any(|key| key.len() == columns.len() && columns.iter().all(|column| key.contains(column))))
 }
@@ -160,18 +161,19 @@ type RootBinding<'db, DB> = (
 /// holds a column of `set`, checks every row in which every column of `set`
 /// holds a value and binds every column of `tenant`.
 fn root_bindings<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
     tenant: &[&'db DB::Column],
     set: &[&'db DB::Column],
 ) -> Result<Vec<RootBinding<'db, DB>>, LookupError> {
+    let database = truths.database();
     let mut bindings = Vec::new();
     for foreign_key in table.foreign_keys(database)? {
         if !foreign_key
             .host_columns(database)?
             .any(|column| set.contains(&column))
             || !foreign_key.is_validated(database)?
-            || !checked_whenever_set(database, foreign_key, set)?
+            || !checked_whenever_set(truths, foreign_key, set)?
         {
             continue;
         }
@@ -198,24 +200,24 @@ fn root_bindings<'db, DB: DatabaseLike>(
 /// `foreign_key` checks holds a value in every one of its columns, so each
 /// binding needs to check only the rows that do.
 fn share_root_row<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     foreign_key: &'db DB::ForeignKey,
     (host, host_tenant): (&'db DB::Table, &[&'db DB::Column]),
     (parent, parent_tenant): (&'db DB::Table, &[&'db DB::Column]),
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     if host_tenant.len() != parent_tenant.len() {
         return Ok(false);
     }
     let pairs = key_pairs(database, foreign_key)?;
     let (hosts, parents): (Vec<&DB::Column>, Vec<&DB::Column>) = pairs.iter().copied().unzip();
-    let mut parent_bindings = root_bindings(database, parent, parent_tenant, &parents)?;
+    let mut parent_bindings = root_bindings(truths, parent, parent_tenant, &parents)?;
     parent_bindings.push((
         parent,
         parent_tenant.iter().map(|&column| vec![column]).collect(),
         parents.iter().map(|&column| (column, column)).collect(),
     ));
-    for (root, host_tenant_roots, host_pairs) in root_bindings(database, host, host_tenant, &hosts)?
-    {
+    for (root, host_tenant_roots, host_pairs) in root_bindings(truths, host, host_tenant, &hosts)? {
         for (parent_root, parent_tenant_roots, parent_pairs) in &parent_bindings {
             if *parent_root != root
                 || !host_tenant_roots.iter().zip(parent_tenant_roots).all(
@@ -237,7 +239,7 @@ fn share_root_row<'db, DB: DatabaseLike>(
                 })
                 .collect();
             if !shared.is_empty()
-                && equality_keys(database, root)?
+                && equality_keys(truths, root)?
                     .iter()
                     .any(|key| key.iter().all(|column| shared.contains(column)))
             {
@@ -295,6 +297,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for TenantLocalReference<DB> {
         foreign_key: &<Self::Database as DatabaseLike>::ForeignKey,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let host = foreign_key.host_table(database);
         let parent = foreign_key.referenced_table(database)?;
         let Some(host_tenant) = tenant_columns(database, reporter.deployment(), host)? else {
@@ -310,13 +313,13 @@ impl<DB: DatabaseLike> ForeignKeyRule for TenantLocalReference<DB> {
             if wider.referenced_table(database)? == parent
                 && pairs_tenants(database, wider, &host_tenant, &parent_tenant)?
                 && wider.is_validated(database)?
-                && checks_every_row_of(database, wider, foreign_key)?
+                && checks_every_row_of(truths, wider, foreign_key)?
             {
                 return Ok(());
             }
         }
         if share_root_row(
-            database,
+            truths,
             foreign_key,
             (host, &host_tenant),
             (parent, &parent_tenant),
@@ -335,7 +338,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for TenantLocalReference<DB> {
             let reference = format!(
                 "reference {parent_name} ({parent_list}) from ({host_list}) of '{host_name}'"
             );
-            if has_key_over(database, parent, &parent_columns)? {
+            if has_key_over(truths, parent, &parent_columns)? {
                 format!("Make the key {reference}")
             } else {
                 format!(

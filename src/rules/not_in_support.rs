@@ -1,6 +1,7 @@
 //! `NOT IN` over a subquery or a list holding a `NULL`, shared by the rules
 //! reporting it.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
@@ -90,12 +91,14 @@ impl Nullability<'_> {
 
 /// The declared nullable output, with unknown outputs left unjudged.
 fn nullable_output<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     query: &Query,
 ) -> Result<Option<String>, LookupError> {
+    let database = truths.database();
     let types = ExpressionContext::new(query, database, IdentifierCase::Folded)?;
     let mut judge = OutputJudge {
         database,
+        truths,
         types: &types,
         visible: Vec::new(),
         visible_head: None,
@@ -111,6 +114,7 @@ fn nullable_output<DB: DatabaseLike>(
 /// Judges outputs in their declared scopes without rendering intermediate results.
 struct OutputJudge<'scope, 'query, 'database, DB: DatabaseLike> {
     database: &'database DB,
+    truths: Truths<'database, DB>,
     types: &'scope ExpressionContext<'query, 'database, DB>,
     visible: Vec<WithScope<'scope>>,
     visible_head: Option<usize>,
@@ -162,7 +166,7 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
         };
         let mut columns = table.columns(self.database)?;
         match (columns.next(), columns.next()) {
-            (Some(column), None) if may_hold_null(self.database, column)? => Ok(
+            (Some(column), None) if may_hold_null(self.truths, column)? => Ok(
                 Nullability::Nullable(Culprit::Column(table.table_name(), column.column_name())),
             ),
             _ => Ok(Nullability::Unknown),
@@ -218,15 +222,12 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
 
     /// Judges a stored column or a set definition reached through a wildcard.
     fn definition(
+        &self,
         definition: &ColumnDefinition<'scope, 'query, 'database, DB>,
     ) -> Result<Nullability<'scope>, LookupError> {
         Ok(match definition {
-            ColumnDefinition::Base {
-                table,
-                column,
-                database,
-            } => {
-                if may_hold_null(*database, column)? {
+            ColumnDefinition::Base { table, column, .. } => {
+                if may_hold_null(self.truths, column)? {
                     Nullability::Nullable(Culprit::Column(
                         (*table).table_name(),
                         (*column).column_name(),
@@ -241,12 +242,10 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
                 right,
                 ..
             } => {
-                let left = Self::definition(&left.definition())?;
+                let left = self.definition(&left.definition())?;
                 match operator {
-                    SetOperator::Union => left.union(Self::definition(&right.definition())?),
-                    SetOperator::Intersect => {
-                        left.intersect(Self::definition(&right.definition())?)
-                    }
+                    SetOperator::Union => left.union(self.definition(&right.definition())?),
+                    SetOperator::Intersect => left.intersect(self.definition(&right.definition())?),
                     SetOperator::Except | SetOperator::Minus => left,
                 }
             }
@@ -438,17 +437,17 @@ impl<'scope, 'query: 'scope, 'database: 'scope, DB: DatabaseLike>
                         self.visible[clause_position].length = length;
                         self.visible_head = parent;
                         match result? {
-                            Nullability::Unknown => Self::definition(&definition),
+                            Nullability::Unknown => self.definition(&definition),
                             result => Ok(result),
                         }
                     }
-                    None => Self::definition(&definition),
+                    None => self.definition(&definition),
                 },
             };
             self.visited.pop();
             return result;
         }
-        Self::definition(&definition)
+        self.definition(&definition)
     }
 
     /// Judges a selected output position within a query's visibility boundary.
@@ -803,7 +802,7 @@ fn same_name(ident: &Ident, value: &str, quoted: bool) -> bool {
 
 /// Collects the `NOT IN` subqueries and `NULL` lists of a node.
 struct NotIns<'db, DB: DatabaseLike> {
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     found: Vec<NotIn>,
 }
 
@@ -816,7 +815,7 @@ impl<DB: DatabaseLike> Visitor for NotIns<'_, DB> {
                 target: InTarget::Subquery(query),
                 negated: true,
                 ..
-            } => match nullable_output(self.database, query) {
+            } => match nullable_output(self.truths, query) {
                 Ok(nullable) => NotInOperand::Subquery(nullable),
                 Err(error) => return ControlFlow::Break(error),
             },
@@ -842,11 +841,11 @@ impl<DB: DatabaseLike> Visitor for NotIns<'_, DB> {
 
 /// The `NOT IN` subqueries and `NULL` lists a node holds.
 fn not_ins<DB: DatabaseLike, V: Walk + ?Sized>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     node: &V,
 ) -> Result<Vec<NotIn>, LookupError> {
     let mut found = NotIns {
-        database,
+        truths,
         found: Vec::new(),
     };
     walk(node, &mut found).break_value().map_or(Ok(()), Err)?;
@@ -866,10 +865,10 @@ pub(crate) struct NotInCheck {
 impl ExpressionFinder for NotInCheck {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        Ok(not_ins(database, node)?
+        Ok(not_ins(truths, node)?
             .into_iter()
             .filter_map(|not_in| {
                 (self.describe)(&not_in).map(|described| (described, not_in.expression))

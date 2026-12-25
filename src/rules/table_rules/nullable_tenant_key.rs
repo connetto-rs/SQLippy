@@ -96,12 +96,13 @@ impl<DB: DatabaseLike> TableRule for NullableTenantKey<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let Some(key) = tenant_columns(database, reporter.deployment(), table)? else {
             return Ok(());
         };
         let mut nullable = Vec::new();
         for column in key {
-            if may_hold_null(database, column)? {
+            if may_hold_null(truths, column)? {
                 nullable.push(column.column_name());
             }
         }

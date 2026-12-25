@@ -94,6 +94,7 @@ impl<DB: DatabaseLike> TableRule for TautologicalWithCheck<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for policy in table.policies(database)? {
             if !matches!(
                 policy.command(),
@@ -107,8 +108,8 @@ impl<DB: DatabaseLike> TableRule for TautologicalWithCheck<DB> {
             ) else {
                 continue;
             };
-            if is_tautology(database, table, check)?
-                && !is_tautology(database, table, using)?
+            if is_tautology(truths, table, check)?
+                && !is_tautology(truths, table, using)?
                 && reads_row(database, table, None, using)?
             {
                 let name = policy.name();

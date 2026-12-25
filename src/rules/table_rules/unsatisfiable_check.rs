@@ -102,8 +102,9 @@ impl<DB: DatabaseLike> TableRule for UnsatisfiableCheck<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for check_constraint in table.check_constraints(database)? {
-            let truth = check_constraint.truth_under(database, &[])?;
+            let truth = truths.check_truth_under(check_constraint, &[])?;
             if truth.raising != Raising::Always && !truth.outcomes.truth && !truth.outcomes.null {
                 let table_name = table.table_name();
                 let expression = check_constraint.expression(database).to_string();

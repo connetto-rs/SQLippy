@@ -1,6 +1,7 @@
 //! Submodule providing the query rules that read unique keys and foreign
 //! keys.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
@@ -149,6 +150,7 @@ impl<DB: DatabaseLike> QueryRule for UnorderedLimit<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         report(statement, reporter, |found| {
             check_queries(database, statement, |scope, query, existence| {
                 let Some(cap) = cap_of(query).filter(|_| !existence) else {
@@ -162,7 +164,7 @@ impl<DB: DatabaseLike> QueryRule for UnorderedLimit<DB> {
                     SetExpr::Select(select) if single_answer(select) => Some(true),
                     SetExpr::Select(select) => scope
                         .scope_for_select(select)
-                        .map(|local| determined(database, &local, select, &order))
+                        .map(|local| determined(truths, &local, select, &order))
                         .transpose()?
                         .flatten(),
                     _ => None,
@@ -245,13 +247,14 @@ impl<DB: DatabaseLike> QueryRule for UnorderedDistinctOn<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         report(statement, reporter, |found| {
             check_selects(database, statement, |scope, query, select| {
                 let Some(distinct @ Distinct::On(_)) = &select.distinct else {
                     return Ok(());
                 };
                 let order = order_of(query);
-                let verdict = determined(database, scope, select, &order)?;
+                let verdict = determined(truths, scope, select, &order)?;
                 if verdict == Some(false) || (verdict.is_none() && order.is_empty()) {
                     found.push(Finding {
                     object: distinct.to_string(),
@@ -645,12 +648,13 @@ fn read_outside<DB: DatabaseLike>(
 /// to something that does not read `instance` itself, a row-value equality
 /// read as one per field.
 fn matches_one<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     full: &ColumnScope<'_, '_, DB>,
     scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
     instance: &Instance<'_, DB>,
     condition: &Expr,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let mut pinned = Vec::new();
     for (left, right) in conjuncts(condition).into_iter().flat_map(equated) {
         for (side, other) in [(left, right), (right, left)] {
@@ -662,7 +666,7 @@ fn matches_one<DB: DatabaseLike>(
             }
         }
     }
-    Ok(equality_keys(database, instance.table)?.iter().any(|key| {
+    Ok(equality_keys(truths, instance.table)?.iter().any(|key| {
         key.iter().all(|column| {
             pinned
                 .iter()
@@ -733,6 +737,7 @@ impl<DB: DatabaseLike> QueryRule for UnreadOuterJoin<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         report(statement, reporter, |found| {
             check_scoped_selects(database, statement, |full, scope, query, select| {
                 let Some(instances) = instances(database, select) else {
@@ -769,7 +774,7 @@ impl<DB: DatabaseLike> QueryRule for UnreadOuterJoin<DB> {
                         for (side, factor) in sides {
                             let instance = &instances[side];
                             if read_outside(database, full, scope, query, select, instance, join)?
-                                || matches_one(database, full, scope, instance, condition)?
+                                || matches_one(truths, full, scope, instance, condition)?
                             {
                                 continue;
                             }

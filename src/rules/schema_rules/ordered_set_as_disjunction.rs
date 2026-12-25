@@ -1,5 +1,6 @@
 //! Submodule providing the `OrderedSetAsDisjunction` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
@@ -279,6 +280,7 @@ fn declared_domain<DB: DatabaseLike>(
 /// Builds the formula of a disjunction, registering its operands.
 struct Builder<'c, 'q, 'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     context: &'c ExpressionContext<'q, 'db, DB>,
     /// The `FROM` items an outer join pads with `NULL`, in the queries met
     /// so far.
@@ -332,7 +334,7 @@ impl<DB: DatabaseLike> Builder<'_, '_, '_, DB> {
                 Operand {
                     written,
                     domain: Some(domain),
-                    nullable: extended || may_hold_null(database, column)?,
+                    nullable: extended || may_hold_null(self.truths, column)?,
                 }
             }
             Some((ColumnDefinition::Parameter { function, ordinal }, _)) => Operand {
@@ -488,6 +490,7 @@ fn quoted(labels: impl IntoIterator<Item = impl AsRef<str>>, joint: &str) -> Str
 /// Collects the disjunctions that answer as an order comparison.
 struct Disjunctions<'c, 'q, 'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     context: &'c ExpressionContext<'q, 'db, DB>,
     /// Whether the first expression visited is a filter whose top-level
     /// conjuncts read `NULL` as `FALSE`.
@@ -531,6 +534,7 @@ impl<DB: DatabaseLike> Disjunctions<'_, '_, '_, DB> {
     fn judge(&mut self, expression: &Expr) -> Result<Option<TypedFinding>, LookupError> {
         let mut builder = Builder {
             database: self.database,
+            truths: self.truths,
             context: self.context,
             null_extended: &self.null_extended,
             operands: Vec::new(),
@@ -739,13 +743,15 @@ impl TypedFinder for Finder {
 
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
+        let database = truths.database();
         let mut disjunctions = Disjunctions {
             database,
+            truths,
             context,
             root_filter: clause,
             filters: HashSet::new(),

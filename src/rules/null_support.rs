@@ -1,6 +1,7 @@
 //! Stored columns whose rows may hold null, and the operators and calls
 //! that turn null on a null operand.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     structs::{
@@ -22,10 +23,10 @@ use sqlparser::ast::{BinaryOperator, Expr, Ident, IsNotNullSyntax, IsNullSyntax}
 /// Returns the lookup error reading the column or the checks of its table
 /// raised.
 pub(crate) fn may_hold_null<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
-    may_hold_null_where(database, column, &[])
+    may_hold_null_where(truths, column, &[])
 }
 
 /// Whether a row of the table of `column` passing every one of `filters`
@@ -38,10 +39,11 @@ pub(crate) fn may_hold_null<DB: DatabaseLike>(
 /// Returns the lookup error reading the column or the checks of its table
 /// raised.
 pub(crate) fn may_hold_null_where<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     column: &DB::Column,
     filters: &[&Expr],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     if !column.is_nullable(database)? {
         return Ok(false);
     }
@@ -65,8 +67,8 @@ pub(crate) fn may_hold_null_where<DB: DatabaseLike>(
         ))),
         syntax: IsNullSyntax::IsNull,
     };
-    Ok(table
-        .truth_under(database, &null, IdentifierCase::AsWritten, &assumptions)?
+    Ok(truths
+        .truth_under(table, &null, IdentifierCase::AsWritten, &assumptions)?
         .outcomes
         .truth)
 }
@@ -82,11 +84,12 @@ pub(crate) fn may_hold_null_where<DB: DatabaseLike>(
 /// Returns the lookup error reading the columns or the checks of their
 /// table raised.
 pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     column: &DB::Column,
     set: &[&DB::Column],
 ) -> Result<bool, LookupError> {
-    if !may_hold_null(database, column)? {
+    let database = truths.database();
+    if !may_hold_null(truths, column)? {
         return Ok(false);
     }
     let table = column.table(database);
@@ -115,8 +118,8 @@ pub(crate) fn may_hold_null_beside<DB: DatabaseLike>(
         expr: named(column),
         syntax: IsNullSyntax::IsNull,
     };
-    Ok(table
-        .truth_under(database, &null, IdentifierCase::AsWritten, &checks)?
+    Ok(truths
+        .truth_under(table, &null, IdentifierCase::AsWritten, &checks)?
         .outcomes
         .truth)
 }
@@ -183,10 +186,11 @@ pub(crate) fn null_test<C: ColumnLike>(column: &C, null: bool) -> Expr {
 ///
 /// Returns the lookup error reading the checks of `table` raised.
 pub(crate) fn null_together<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     columns: &[&DB::Column],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let [first, rest @ ..] = columns else {
         return Ok(true);
     };
@@ -202,8 +206,8 @@ pub(crate) fn null_together<DB: DatabaseLike>(
             outcomes: Outcomes::TRUE,
         });
         for target in &targets {
-            let outcomes = table
-                .truth_under(database, target, IdentifierCase::AsWritten, &assumptions)?
+            let outcomes = truths
+                .truth_under(table, target, IdentifierCase::AsWritten, &assumptions)?
                 .outcomes;
             let apart = if null {
                 outcomes.falsity

@@ -1,5 +1,6 @@
 //! Facts about row-level security policies shared by the policy rules.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::{
     predicate::{conjuncts, is_column_reference},
@@ -720,12 +721,12 @@ pub(crate) fn correlated_subqueries<DB: DatabaseLike>(
 
 /// Returns whether PostgreSQL can prove the expression true for every row.
 pub(crate) fn is_tautology<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     expression: &Expr,
 ) -> Result<bool, LookupError> {
-    Ok(admits_every_row(table.expression_truth(
-        database,
+    Ok(admits_every_row(truths.expression_truth(
+        table,
         expression,
         IdentifierCase::AsWritten,
     )?))
@@ -734,12 +735,12 @@ pub(crate) fn is_tautology<DB: DatabaseLike>(
 /// Returns whether PostgreSQL can prove the expression never true for any
 /// row.
 pub(crate) fn is_contradiction<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     expression: &Expr,
 ) -> Result<bool, LookupError> {
-    Ok(admits_no_row(table.expression_truth(
-        database,
+    Ok(admits_no_row(truths.expression_truth(
+        table,
         expression,
         IdentifierCase::AsWritten,
     )?))

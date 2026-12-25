@@ -20,6 +20,7 @@ use crate::{
         ReferentialEvent, SchemaAllowance, StatementAllowance, StatementSite, Violation,
     },
     lint::{Level, RuleMetadata},
+    rules::truth_support::Truths,
 };
 
 /// A schema allowance whose relation was resolved against the schema.
@@ -123,6 +124,7 @@ pub(crate) fn english_list(items: &[String]) -> String {
 /// effective level.
 pub struct Reporter<'run, DB: DatabaseLike> {
     database: &'run DB,
+    truths: Truths<'run, DB>,
     deployment: &'run Deployment,
     rule: &'static RuleMetadata,
     level: Level,
@@ -132,7 +134,7 @@ pub struct Reporter<'run, DB: DatabaseLike> {
 
 impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
     pub(crate) fn new(
-        database: &'run DB,
+        truths: Truths<'run, DB>,
         deployment: &'run Deployment,
         rule: &'static RuleMetadata,
         level: Level,
@@ -140,13 +142,19 @@ impl<'run, DB: DatabaseLike> Reporter<'run, DB> {
         sink: &'run mut dyn FnMut(Error<DB>) -> ControlFlow<()>,
     ) -> Self {
         Self {
-            database,
+            database: truths.database(),
+            truths,
             deployment,
             rule,
             level,
             allowances,
             sink,
         }
+    }
+
+    /// The database checked, with the truths every rule of the run shares.
+    pub(crate) fn truths(&self) -> Truths<'run, DB> {
+        self.truths
     }
 
     /// Returns the deployment the constrainer was configured with.

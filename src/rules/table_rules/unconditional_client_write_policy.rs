@@ -1,5 +1,6 @@
 //! Submodule providing the `UnconditionalClientWritePolicy` rule.
 
+use crate::rules::truth_support::Truths;
 use std::collections::BTreeSet;
 
 use sql_traits::{
@@ -149,11 +150,12 @@ fn is_literal_true(expression: &Expr) -> bool {
 /// Whether a trigger on `table` mints `foreign_key`, inserting the row it
 /// references from each new row's key.
 fn minted<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     foreign_key: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
-    let parent = Parent::new(database, table, foreign_key)?;
+    let database = truths.database();
+    let parent = Parent::new(truths, table, foreign_key)?;
     for trigger in parent.referenced().triggers(database)? {
         if row_trigger(trigger, TriggerPeriod::Before)
             && fires_on_insert(trigger)
@@ -183,10 +185,14 @@ fn minted<DB: DatabaseLike>(
 /// Whether every row an `INSERT` adds to `table` names only rows its own
 /// statement creates, since some foreign key is minted and every column is a
 /// column of a minted foreign key or generated.
-fn mints_new_rows<DB: DatabaseLike>(database: &DB, table: &DB::Table) -> Result<bool, LookupError> {
+fn mints_new_rows<DB: DatabaseLike>(
+    truths: Truths<'_, DB>,
+    table: &DB::Table,
+) -> Result<bool, LookupError> {
+    let database = truths.database();
     let mut minted_columns = Vec::new();
     for foreign_key in table.foreign_keys(database)? {
-        if minted(database, table, foreign_key)? {
+        if minted(truths, table, foreign_key)? {
             minted_columns.extend(foreign_key.host_columns(database)?);
         }
     }
@@ -227,6 +233,7 @@ impl<DB: DatabaseLike> TableRule for UnconditionalClientWritePolicy<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !table.has_row_level_security(database)? {
             return Ok(());
         }
@@ -243,8 +250,7 @@ impl<DB: DatabaseLike> TableRule for UnconditionalClientWritePolicy<DB> {
                         continue;
                     }
                     for clause in applied(database, *policy, command)? {
-                        if clause.stage == stage
-                            && !is_tautology(database, table, clause.expression)?
+                        if clause.stage == stage && !is_tautology(truths, table, clause.expression)?
                         {
                             continue 'callers;
                         }
@@ -256,7 +262,7 @@ impl<DB: DatabaseLike> TableRule for UnconditionalClientWritePolicy<DB> {
         if unguarded
             .iter()
             .any(|(command, _)| *command == Command::Insert)
-            && mints_new_rows(database, table)?
+            && mints_new_rows(truths, table)?
         {
             unguarded.retain(|(command, _)| *command != Command::Insert);
         }
@@ -286,7 +292,7 @@ impl<DB: DatabaseLike> TableRule for UnconditionalClientWritePolicy<DB> {
                     if clause.stage != stage
                         || (clause.clause == PolicyClause::Using
                             && !is_literal_true(clause.expression))
-                        || !is_tautology(database, table, clause.expression)?
+                        || !is_tautology(truths, table, clause.expression)?
                     {
                         continue;
                     }

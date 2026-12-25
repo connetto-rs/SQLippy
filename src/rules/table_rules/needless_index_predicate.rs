@@ -85,11 +85,12 @@ impl<DB: DatabaseLike> TableRule for NeedlessIndexPredicate<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for index in table.indices(database)? {
             let Some(predicate) = index.predicate() else {
                 continue;
             };
-            let truth = table.expression_truth(database, predicate, IdentifierCase::AsWritten)?;
+            let truth = truths.expression_truth(table, predicate, IdentifierCase::AsWritten)?;
             if truth.outcomes != Outcomes::TRUE || truth.raising != Raising::Never {
                 continue;
             }

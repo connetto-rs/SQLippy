@@ -1,6 +1,7 @@
 //! The walk shared by the rules judging how date and time values meet, and
 //! the equalities and the day-valued operands they read.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{fmt::Display, ops::ControlFlow};
 
@@ -263,11 +264,12 @@ impl<J: Judge> TypedFinder for Finder<J> {
 
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
+        let database = truths.database();
         Ok(located(&self.0, database, context, node)?
             .into_iter()
             .map(|(_, finding)| finding)

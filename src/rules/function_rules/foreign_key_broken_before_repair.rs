@@ -1,5 +1,6 @@
 //! Submodule providing the `ForeignKeyBrokenBeforeRepair` rule.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::predicate::conjuncts;
 use std::{
     collections::{HashMap, HashSet},
@@ -219,6 +220,7 @@ struct Finding {
 /// missing row with a later one that repairs them.
 struct Repairs<'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     /// Every enforced foreign key of the schema.
     keys: Vec<Key<'db, DB>>,
     /// The tables a row-level `AFTER INSERT` trigger running the function
@@ -519,14 +521,12 @@ impl<'db, DB: DatabaseLike> Repairs<'db, DB> {
         {
             return Ok(false);
         }
-        Ok(equality_keys(self.database, write.table)?
-            .iter()
-            .any(|key| {
-                key.iter().all(|column| {
-                    let name = column.stored_column_name();
-                    write.pinned(&name) == Some(new_column(&name).as_str())
-                })
-            }))
+        Ok(equality_keys(self.truths, write.table)?.iter().any(|key| {
+            key.iter().all(|column| {
+                let name = column.stored_column_name();
+                write.pinned(&name) == Some(new_column(&name).as_str())
+            })
+        }))
     }
 
     /// The rows `write` leaves referencing a missing row unless they are
@@ -731,6 +731,7 @@ impl<DB: DatabaseLike> FunctionRule for ForeignKeyBrokenBeforeRepair<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let Some(block) = plpgsql_block(function) else {
             return Ok(());
         };
@@ -776,6 +777,7 @@ impl<DB: DatabaseLike> FunctionRule for ForeignKeyBrokenBeforeRepair<DB> {
         }
         let mut repairs = Repairs {
             database,
+            truths,
             keys,
             inserted,
             orders: HashMap::new(),

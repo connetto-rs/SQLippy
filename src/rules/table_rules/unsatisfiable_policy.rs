@@ -103,6 +103,7 @@ impl<DB: DatabaseLike> TableRule for UnsatisfiablePolicy<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for policy in table.policies(database)? {
             if policy.policy_type() == CreatePolicyType::Restrictive {
                 continue;
@@ -114,7 +115,7 @@ impl<DB: DatabaseLike> TableRule for UnsatisfiablePolicy<DB> {
                     continue;
                 }
                 for clause in applied(database, policy, command)? {
-                    if !is_contradiction(database, table, clause.expression)? {
+                    if !is_contradiction(truths, table, clause.expression)? {
                         contributes = true;
                         break 'commands;
                     }

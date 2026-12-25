@@ -2,6 +2,7 @@
 //! function bodies and statements, walked for one kind of expression and
 //! reported by the rules finding it.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sql_traits::{
     errors::LookupError,
@@ -47,7 +48,7 @@ pub(crate) trait ExpressionFinder {
     /// Returns the lookup error resolving a name of `node` raised.
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError>;
 
@@ -59,11 +60,11 @@ pub(crate) trait ExpressionFinder {
     /// Returns the lookup error resolving a name of `node` raised.
     fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         _function: &DB::Function,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        self.find(database, node)
+        self.find(truths, node)
     }
 
     /// The findings of the check constraint `expression`, for a finder that
@@ -74,10 +75,10 @@ pub(crate) trait ExpressionFinder {
     /// Returns the lookup error resolving a name of `expression` raised.
     fn find_in_check<DB: DatabaseLike>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         expression: &Expr,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        self.find(database, expression)
+        self.find(truths, expression)
     }
 
     /// Why a finding is a problem, continuing its sentence.
@@ -94,10 +95,11 @@ pub(crate) fn check_schema<DB: DatabaseLike>(
     database: &DB,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
+    let truths = reporter.truths();
     let problem = finder.problem();
     let resolution = finder.resolution();
     for view in database.views() {
-        for (found, _) in finder.find(database, view.definition())? {
+        for (found, _) in finder.find(truths, view.definition())? {
             reporter.view(
                 view,
                 format!("View '{}' uses {found}, {problem}.", view.view_name()),
@@ -106,7 +108,7 @@ pub(crate) fn check_schema<DB: DatabaseLike>(
         }
     }
     for view in database.materialized_views() {
-        for (found, _) in finder.find(database, view.definition())? {
+        for (found, _) in finder.find(truths, view.definition())? {
             reporter.materialized_view(
                 view,
                 format!(
@@ -120,9 +122,9 @@ pub(crate) fn check_schema<DB: DatabaseLike>(
     for table in database.tables() {
         for policy in table.policies(database)? {
             for (clause, expression) in walked_clauses(database, policy)? {
-                for (found, _) in expression.map_or(Ok(Vec::new()), |expression| {
-                    finder.find(database, expression)
-                })? {
+                for (found, _) in expression
+                    .map_or(Ok(Vec::new()), |expression| finder.find(truths, expression))?
+                {
                     reporter.policies(
                         vec![PolicySite {
                             table: Box::new(table.clone()),
@@ -141,7 +143,7 @@ pub(crate) fn check_schema<DB: DatabaseLike>(
             }
         }
         for check in table.check_constraints(database)? {
-            for (found, _) in finder.find_in_check(database, check.expression(database))? {
+            for (found, _) in finder.find_in_check(truths, check.expression(database))? {
                 reporter.table(
                     table,
                     format!(
@@ -155,9 +157,9 @@ pub(crate) fn check_schema<DB: DatabaseLike>(
         }
     }
     for function in user_functions(database) {
-        let mut found = text_body_findings(finder, database, function)?;
+        let mut found = text_body_findings(finder, truths, function)?;
         if let Ok(Some(body)) = function.body_expression(database) {
-            found.extend(finder.find_in_body(database, function, body.as_ref())?);
+            found.extend(finder.find_in_body(truths, function, body.as_ref())?);
         }
         report_function(finder, database, function, found, reporter)?;
     }
@@ -173,8 +175,9 @@ pub(crate) fn check_text_bodies<DB: DatabaseLike>(
     database: &DB,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
+    let truths = reporter.truths();
     for function in user_functions(database) {
-        let found = text_body_findings(finder, database, function)?;
+        let found = text_body_findings(finder, truths, function)?;
         report_function(finder, database, function, found, reporter)?;
     }
     Ok(())
@@ -190,12 +193,12 @@ fn user_functions<DB: DatabaseLike>(database: &DB) -> impl Iterator<Item = &DB::
 /// The findings of the statements the text body of `function` runs.
 fn text_body_findings<DB: DatabaseLike>(
     finder: &impl ExpressionFinder,
-    database: &DB,
+    truths: Truths<'_, DB>,
     function: &DB::Function,
 ) -> Result<Vec<(String, String)>, LookupError> {
     let mut found = Vec::new();
     for statement in body_statements(function) {
-        found.extend(finder.find_in_body(database, function, &statement)?);
+        found.extend(finder.find_in_body(truths, function, &statement)?);
     }
     Ok(found)
 }
@@ -225,11 +228,11 @@ fn report_function<DB: DatabaseLike>(
 /// Reports the findings of a statement.
 pub(crate) fn check_statement<DB: DatabaseLike>(
     finder: &impl ExpressionFinder,
-    database: &DB,
     statement: &Statement,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
-    for (found, expression) in finder.find(database, statement)? {
+    let truths = reporter.truths();
+    for (found, expression) in finder.find(truths, statement)? {
         reporter.statement(
             statement,
             expression,

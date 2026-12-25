@@ -1,5 +1,6 @@
 //! Submodule providing the `ContradictoryChecks` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     structs::{Assumption, IdentifierCase, Outcomes},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, TableLike},
@@ -95,12 +96,13 @@ struct Demand<'a> {
 /// Tests whether the checks, but the `omitted` one, admit a row meeting
 /// `demand`.
 fn admits_row<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    truths: Truths<'a, DB>,
     table: &'a DB::Table,
     checks: &[&'a DB::CheckConstraint],
     omitted: Option<usize>,
     demand: Demand<'a>,
 ) -> Result<bool, Interruption> {
+    let database = truths.database();
     let assumptions: Vec<_> = checks
         .iter()
         .enumerate()
@@ -126,9 +128,9 @@ fn admits_row<'a, DB: DatabaseLike>(
                 }),
         )
         .collect();
-    Ok(table
+    Ok(truths
         .truth_under(
-            database,
+            table,
             &Expr::Value(Value::Boolean(true).into()),
             IdentifierCase::AsWritten,
             &assumptions,
@@ -140,18 +142,18 @@ fn admits_row<'a, DB: DatabaseLike>(
 /// Returns a set of `checks`, minimal by inclusion, that admits no row meeting
 /// `demand`, or `None` when they all admit one.
 fn contradicting<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    truths: Truths<'a, DB>,
     table: &'a DB::Table,
     checks: &[&'a DB::CheckConstraint],
     demand: Demand<'a>,
 ) -> Result<Option<Vec<&'a DB::CheckConstraint>>, Interruption> {
-    if admits_row(database, table, checks, None, demand)? {
+    if admits_row(truths, table, checks, None, demand)? {
         return Ok(None);
     }
     let mut set = checks.to_vec();
     let mut index = 0;
     while index < set.len() {
-        if admits_row(database, table, &set, Some(index), demand)? {
+        if admits_row(truths, table, &set, Some(index), demand)? {
             index += 1;
         } else {
             set.remove(index);
@@ -172,13 +174,14 @@ fn listed<DB: DatabaseLike>(database: &DB, checks: &[&DB::CheckConstraint]) -> S
 /// Reports each set of `checks` forcing columns `NULL`, with the columns whose
 /// `IS NOT NULL` tests `non_null` holds, and returns the checks it reported.
 fn report_forced_columns<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    truths: Truths<'a, DB>,
     table: &'a DB::Table,
     checks: &[&'a DB::CheckConstraint],
     column_names: &[&str],
     non_null: &'a [Expr],
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<Vec<&'a DB::CheckConstraint>, Interruption> {
+    let database = truths.database();
     let table_name = table.table_name();
     let mut named = vec![false; non_null.len()];
     let mut accounted = Vec::new();
@@ -191,7 +194,7 @@ fn report_forced_columns<'a, DB: DatabaseLike>(
             holding: None,
             non_null: std::slice::from_ref(test),
         };
-        let Some(set) = contradicting(database, table, checks, demand)? else {
+        let Some(set) = contradicting(truths, table, checks, demand)? else {
             continue;
         };
         let mut forced = Vec::new();
@@ -201,7 +204,7 @@ fn report_forced_columns<'a, DB: DatabaseLike>(
                 holding: None,
                 non_null: std::slice::from_ref(test),
             };
-            if !named[other] && !admits_row(database, table, &set, None, demand)? {
+            if !named[other] && !admits_row(truths, table, &set, None, demand)? {
                 named[other] = true;
                 forced.push(format!("'{}'", column_names[other]));
             }
@@ -231,6 +234,7 @@ impl<DB: DatabaseLike> TableRule for ContradictoryChecks<DB> {
         table: &DB::Table,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let mut eligible = Vec::new();
         let mut column_names = Vec::new();
         let mut non_null = Vec::new();
@@ -250,7 +254,7 @@ impl<DB: DatabaseLike> TableRule for ContradictoryChecks<DB> {
                 holding: None,
                 non_null: &tests,
             };
-            if !admits_row(database, table, &[check], None, alone)? {
+            if !admits_row(truths, table, &[check], None, alone)? {
                 continue;
             }
             for (name, test) in read.into_iter().zip(tests) {
@@ -264,7 +268,7 @@ impl<DB: DatabaseLike> TableRule for ContradictoryChecks<DB> {
         // A row making every check true with every column set meets every demand below.
         if eligible.len() < 2
             || admits_row(
-                database,
+                truths,
                 table,
                 &eligible,
                 None,
@@ -277,14 +281,8 @@ impl<DB: DatabaseLike> TableRule for ContradictoryChecks<DB> {
         {
             return Ok(());
         }
-        let accounted = report_forced_columns(
-            database,
-            table,
-            &eligible,
-            &column_names,
-            &non_null,
-            reporter,
-        )?;
+        let accounted =
+            report_forced_columns(truths, table, &eligible, &column_names, &non_null, reporter)?;
         eligible.retain(|check| !accounted.iter().any(|held| std::ptr::eq(*held, *check)));
         let table_name = table.table_name();
         let mut covered: Vec<&DB::CheckConstraint> = Vec::new();
@@ -299,7 +297,7 @@ impl<DB: DatabaseLike> TableRule for ContradictoryChecks<DB> {
                 .map(|(_, other)| *other)
                 .collect();
             let Some(killing) = contradicting(
-                database,
+                truths,
                 table,
                 &others,
                 Demand {

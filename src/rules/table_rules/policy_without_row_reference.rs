@@ -98,6 +98,7 @@ impl<DB: DatabaseLike> TableRule for PolicyWithoutRowReference<DB> {
         table: &DB::Table,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for policy in table.policies(database)? {
             if policy.policy_type() == CreatePolicyType::Restrictive {
                 continue;
@@ -118,8 +119,8 @@ impl<DB: DatabaseLike> TableRule for PolicyWithoutRowReference<DB> {
                         session_only = true;
                         continue;
                     }
-                    let truth = table.expression_truth(
-                        database,
+                    let truth = truths.expression_truth(
+                        table,
                         clause.expression,
                         IdentifierCase::AsWritten,
                     )?;

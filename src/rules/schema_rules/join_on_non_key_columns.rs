@@ -1,5 +1,6 @@
 //! Submodule providing the `JoinOnNonKeyColumns` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow, ptr};
 
@@ -72,6 +73,7 @@ impl<DB: DatabaseLike> Equality<'_, DB> {
 /// conditions fix to one value.
 struct Links<'s, 'r, 'a, 'b, 'c, DB: DatabaseLike> {
     database: &'s DB,
+    truths: Truths<'s, DB>,
     scope: &'s ColumnDefinitionScope<'a, 'b, 'c, DB>,
     relations: &'r [&'s TableFactor],
     /// The name and catalog table of each relation, `None` for a `WITH`
@@ -300,7 +302,7 @@ impl<'s, DB: DatabaseLike> Links<'s, '_, '_, '_, '_, DB> {
     /// Whether `columns` of `table` cover a unique key through which each
     /// row of the other side matches at most one of its rows.
     fn covers_key(&self, table: &DB::Table, columns: &[&DB::Column]) -> Result<bool, LookupError> {
-        Ok(equality_keys(self.database, table)?
+        Ok(equality_keys(self.truths, table)?
             .iter()
             .any(|key| key.iter().all(|column| columns.contains(column))))
     }
@@ -439,11 +441,12 @@ fn names_with_item(name: &ObjectName, ctes: &[String]) -> bool {
 /// the two tables they join, read in `scope` under the `WITH` items `ctes`
 /// its statement declares.
 fn non_key_joins<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
     select: &Select,
     ctes: &[String],
 ) -> Result<Vec<(String, String)>, LookupError> {
+    let database = truths.database();
     let mut own = Vec::new();
     for item in &select.from {
         relations(item, &mut own);
@@ -467,6 +470,7 @@ fn non_key_joins<DB: DatabaseLike>(
     }
     let mut links = Links {
         database,
+        truths,
         scope,
         relations: &own,
         tables,
@@ -488,6 +492,7 @@ fn non_key_joins<DB: DatabaseLike>(
 /// or `DELETE` a `WITH` item runs as that `SELECT` under the `WITH` clause.
 struct Roots<'d, DB: DatabaseLike> {
     database: &'d DB,
+    truths: Truths<'d, DB>,
     /// How many enclosing queries or data-modifying statements were read.
     depth: usize,
     found: Vec<(String, String)>,
@@ -502,9 +507,10 @@ impl<DB: DatabaseLike> Roots<'_, DB> {
         let mut ctes = WithItems(Vec::new());
         let _ = walk(&*root, &mut ctes);
         let database = self.database;
+        let truths = self.truths;
         let found = &mut self.found;
         check_query_selects(database, &root, |_, scope, _, select| {
-            found.extend(non_key_joins(database, scope, select, &ctes.0)?);
+            found.extend(non_key_joins(truths, scope, select, &ctes.0)?);
             Ok(())
         })
         .map_or_else(ControlFlow::Break, ControlFlow::Continue)
@@ -591,11 +597,13 @@ struct NonKeyJoins;
 impl ExpressionFinder for NonKeyJoins {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
+        let database = truths.database();
         let mut roots = Roots {
             database,
+            truths,
             depth: 0,
             found: Vec::new(),
         };
@@ -708,10 +716,10 @@ impl<DB: DatabaseLike> QueryRule for JoinOnNonKeyColumns<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&NonKeyJoins, database, statement, reporter)
+        check_statement(&NonKeyJoins, statement, reporter)
     }
 }

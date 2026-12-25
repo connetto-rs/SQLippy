@@ -110,6 +110,7 @@ impl<DB: DatabaseLike> TableRule for TautologicalPolicy<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for policy in table.policies(database)? {
             let restrictive = policy.policy_type() == CreatePolicyType::Restrictive;
             let mut clauses: Vec<(PolicyClause, &Expr)> = Vec::new();
@@ -120,7 +121,7 @@ impl<DB: DatabaseLike> TableRule for TautologicalPolicy<DB> {
                         continue;
                     }
                     for clause in applied(database, policy, command)? {
-                        if !is_tautology(database, table, clause.expression)? {
+                        if !is_tautology(truths, table, clause.expression)? {
                             restricts_nothing = false;
                             break 'commands;
                         }
@@ -134,7 +135,7 @@ impl<DB: DatabaseLike> TableRule for TautologicalPolicy<DB> {
                 }
             } else if let Some(using) = policy.using_expression(database)?
                 && !is_literal_true(using)
-                && is_tautology(database, table, using)?
+                && is_tautology(truths, table, using)?
             {
                 clauses.push((PolicyClause::Using, using));
             }

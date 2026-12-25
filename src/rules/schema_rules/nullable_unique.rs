@@ -1,5 +1,6 @@
 //! Submodule providing the `NullableUniqueColumn` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike},
@@ -22,14 +23,15 @@ use crate::{
 /// table's enforced and validated checks keep `NULL` together, so a `NULL`
 /// there means the row references nothing.
 fn is_optional_reference<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     external: &[Reference<'_, DB>],
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let table = column.table(database);
     for foreign_key in column.foreign_keys(database)? {
-        let nullable = nullable_host_columns(database, foreign_key)?;
-        if null_together(database, table, &nullable)? {
+        let nullable = nullable_host_columns(truths, foreign_key)?;
+        if null_together(truths, table, &nullable)? {
             return Ok(true);
         }
     }
@@ -39,11 +41,11 @@ fn is_optional_reference<DB: DatabaseLike>(
     {
         let mut nullable = Vec::new();
         for host in reference.host_columns() {
-            if may_hold_null(database, host)? {
+            if may_hold_null(truths, host)? {
                 nullable.push(host);
             }
         }
-        if null_together(database, table, &nullable)? {
+        if null_together(truths, table, &nullable)? {
             return Ok(true);
         }
     }
@@ -55,11 +57,12 @@ fn is_optional_reference<DB: DatabaseLike>(
 /// than optional references, none when its columns span one of the table's
 /// `keys` and so already tell its rows apart.
 fn nullable_columns<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     external: &[Reference<'_, DB>],
     keys: &[Key<'_, DB>],
     index: &I,
 ) -> Result<Vec<String>, LookupError> {
+    let database = truths.database();
     if !index.nulls_distinct() {
         return Ok(Vec::new());
     }
@@ -73,8 +76,8 @@ fn nullable_columns<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
     let predicate = index.predicate();
     let mut nullable = Vec::new();
     for column in columns {
-        if may_hold_null_where(database, column, predicate.as_slice())?
-            && !is_optional_reference(database, external, column)?
+        if may_hold_null_where(truths, column, predicate.as_slice())?
+            && !is_optional_reference(truths, external, column)?
         {
             nullable.push(format!("'{}'", column.column_name()));
         }
@@ -143,21 +146,22 @@ impl<DB: DatabaseLike> SchemaRule for NullableUniqueColumn<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let deployment = reporter.deployment();
         for table in database.tables() {
             let external = external_references(database, deployment, table)?;
-            let keys = unique_keys(database, table)?;
+            let keys = unique_keys(truths, table)?;
             let mut found: Vec<(Option<&str>, Vec<String>)> = Vec::new();
             for index in table.unique_indices(database)? {
                 found.push((
                     index.name(),
-                    nullable_columns(database, &external, &keys, index)?,
+                    nullable_columns(truths, &external, &keys, index)?,
                 ));
             }
             for index in table.indices(database)?.filter(|index| index.is_unique()) {
                 found.push((
                     index.name(),
-                    nullable_columns(database, &external, &keys, index)?,
+                    nullable_columns(truths, &external, &keys, index)?,
                 ));
             }
             let name = table.table_name();

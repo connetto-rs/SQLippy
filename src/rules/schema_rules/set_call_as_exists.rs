@@ -1,5 +1,6 @@
 //! Submodule providing the `SetCallAsExists` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::syntax::unnest;
 use std::{collections::HashSet, ops::ControlFlow, ptr};
@@ -212,9 +213,10 @@ struct Finder;
 impl ExpressionFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
+        let database = truths.database();
         let mut checks = Checks {
             database,
             negated: HashSet::new(),
@@ -250,10 +252,10 @@ impl<DB: DatabaseLike> QueryRule for SetCallAsExists<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&Finder, database, statement, reporter)
+        check_statement(&Finder, statement, reporter)
     }
 }

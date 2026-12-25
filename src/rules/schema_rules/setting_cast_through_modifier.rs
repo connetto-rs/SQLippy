@@ -1,5 +1,6 @@
 //! Submodule providing the `SettingCastThroughModifier` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{convert::Infallible, ops::ControlFlow};
 
@@ -159,7 +160,7 @@ struct Finder;
 impl ExpressionFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
         let mut casts = ModifiedCasts::default();
@@ -193,10 +194,10 @@ impl<DB: DatabaseLike> QueryRule for SettingCastThroughModifier<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&Finder, database, statement, reporter)
+        check_statement(&Finder, statement, reporter)
     }
 }

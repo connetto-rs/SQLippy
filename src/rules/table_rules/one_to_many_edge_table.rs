@@ -1,5 +1,6 @@
 //! Submodule providing the `OneToManyEdgeTable` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, TableLike},
@@ -85,7 +86,8 @@ impl<DB: DatabaseLike> TableRule for OneToManyEdgeTable<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        let keys = identifying_keys(database, table)?;
+        let truths = reporter.truths();
+        let keys = identifying_keys(truths, table)?;
         let foreign_keys: Vec<&DB::ForeignKey> = table.foreign_keys(database)?.collect();
         let references = foreign_keys
             .iter()
@@ -97,11 +99,11 @@ impl<DB: DatabaseLike> TableRule for OneToManyEdgeTable<DB> {
                 || !keys
                     .iter()
                     .any(|key| key.iter().all(|column| child_columns.contains(column)))
-                || pins_a_constant(database, &child_columns)?
+                || pins_a_constant(truths, &child_columns)?
             {
                 continue;
             }
-            let determined = determined_by(database, &references, &child_columns)?;
+            let determined = determined_by(truths, &references, &child_columns)?;
             let mut parents = Vec::new();
             for &other in &foreign_keys {
                 if other
@@ -153,12 +155,12 @@ impl<DB: DatabaseLike> TableRule for OneToManyEdgeTable<DB> {
 /// Whether a check or a generated constant holds one of `columns` to a single
 /// value, the discriminator of a subtype.
 fn pins_a_constant<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     columns: &[&DB::Column],
 ) -> Result<bool, LookupError> {
     for &column in columns {
         if column.generated_constant().is_some()
-            || checked_values(database, column)?.is_some_and(|values| values.len() == 1)
+            || checked_values(truths, column)?.is_some_and(|values| values.len() == 1)
         {
             return Ok(true);
         }

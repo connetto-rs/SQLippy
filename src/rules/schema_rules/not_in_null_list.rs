@@ -105,10 +105,10 @@ impl<DB: DatabaseLike> QueryRule for NotInNullList<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&CHECK, database, statement, reporter)
+        check_statement(&CHECK, statement, reporter)
     }
 }

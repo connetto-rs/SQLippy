@@ -1,5 +1,6 @@
 //! Nullable column operands of scalar concatenation.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
@@ -140,6 +141,7 @@ impl Finding {
 /// Collects one finding per scalar concatenation chain.
 struct Concatenations<'c, 'query, 'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     context: &'c ExpressionContext<'query, 'db, DB>,
     parents: Vec<bool>,
     query_depth: usize,
@@ -183,7 +185,7 @@ impl<DB: DatabaseLike> Visitor for Concatenations<'_, '_, '_, DB> {
                     _,
                 )) = self.context.reference(operand)?
                 && column.data_type(database).base_type(database).is_none()
-                && may_hold_null(database, column)?
+                && may_hold_null(self.truths, column)?
                 && !column.is_primary_key(database)?
             {
                 nullable = Some(format!("{}.{}", table.table_name(), column.column_name()));
@@ -210,13 +212,15 @@ impl<DB: DatabaseLike> Visitor for Concatenations<'_, '_, '_, DB> {
 
 /// Finds chains in a node whose names and types `context` resolves.
 fn found<DB: DatabaseLike, V: Walk + ?Sized>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     context: &ExpressionContext<'_, '_, DB>,
     node: &V,
     projections: bool,
 ) -> Result<Vec<Finding>, LookupError> {
+    let database = truths.database();
     let mut visitor = Concatenations {
         database,
+        truths,
         context,
         parents: Vec::new(),
         query_depth: 0,
@@ -229,7 +233,7 @@ fn found<DB: DatabaseLike, V: Walk + ?Sized>(
 
 /// Finds chains in the projections of every query in a view.
 struct Projections<'c, 'query, 'db, DB: DatabaseLike> {
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     context: &'c ExpressionContext<'query, 'db, DB>,
     found: Vec<Finding>,
 }
@@ -239,7 +243,7 @@ impl<DB: DatabaseLike> Visitor for Projections<'_, '_, '_, DB> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         for select in selects(&query.body) {
-            match found(self.database, self.context, &select.projection, true) {
+            match found(self.truths, self.context, &select.projection, true) {
                 Ok(findings) => self.found.extend(findings),
                 Err(error) => return ControlFlow::Break(error),
             }
@@ -250,12 +254,12 @@ impl<DB: DatabaseLike> Visitor for Projections<'_, '_, '_, DB> {
 
 /// Finds the concatenations of a view's projections.
 fn view_findings<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     query: &Query,
 ) -> Result<Vec<Finding>, LookupError> {
-    let context = ExpressionContext::new(query, database, IdentifierCase::Folded)?;
+    let context = ExpressionContext::new(query, truths.database(), IdentifierCase::Folded)?;
     let mut visitor = Projections {
-        database,
+        truths,
         context: &context,
         found: Vec::new(),
     };
@@ -267,13 +271,14 @@ fn view_findings<DB: DatabaseLike>(
 
 /// Finds concatenations in a statement under its enclosing expression scope.
 fn statement_findings<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     statement: &Statement,
     scope: &ExpressionScope<'_, '_, DB>,
 ) -> Result<Vec<Finding>, LookupError> {
+    let database = truths.database();
     let context =
         ExpressionContext::for_statement(statement, scope, database, IdentifierCase::Folded)?;
-    found(database, &context, statement, false)
+    found(truths, &context, statement, false)
 }
 
 impl<DB: DatabaseLike> SchemaRule for NullableConcatenation<DB> {
@@ -284,13 +289,14 @@ impl<DB: DatabaseLike> SchemaRule for NullableConcatenation<DB> {
         database: &DB,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for view in database.views() {
-            for finding in view_findings(database, view.definition())? {
+            for finding in view_findings(truths, view.definition())? {
                 reporter.view(view, finding.message(), RESOLUTION.to_owned())?;
             }
         }
         for view in database.materialized_views() {
-            for finding in view_findings(database, view.definition())? {
+            for finding in view_findings(truths, view.definition())? {
                 reporter.materialized_view(view, finding.message(), RESOLUTION.to_owned())?;
             }
         }
@@ -303,7 +309,7 @@ impl<DB: DatabaseLike> SchemaRule for NullableConcatenation<DB> {
                         database,
                         IdentifierCase::Folded,
                     )?;
-                    for finding in found(database, &context, expression, false)? {
+                    for finding in found(truths, &context, expression, false)? {
                         reporter.column(column, finding.message(), RESOLUTION.to_owned())?;
                     }
                 }
@@ -318,7 +324,7 @@ impl<DB: DatabaseLike> SchemaRule for NullableConcatenation<DB> {
             function_body(database, function, |node| -> Result<(), LookupError> {
                 match node {
                     BodyNode::Statement(statement) => {
-                        findings.extend(statement_findings(database, statement, &scope)?);
+                        findings.extend(statement_findings(truths, statement, &scope)?);
                     }
                     BodyNode::Expression(expression) => {
                         let context = ExpressionContext::for_expression(
@@ -327,7 +333,7 @@ impl<DB: DatabaseLike> SchemaRule for NullableConcatenation<DB> {
                             database,
                             IdentifierCase::Folded,
                         )?;
-                        findings.extend(found(database, &context, expression, false)?);
+                        findings.extend(found(truths, &context, expression, false)?);
                     }
                 }
                 Ok(())
@@ -353,11 +359,12 @@ impl<DB: DatabaseLike> QueryRule for NullableConcatenation<DB> {
 
     fn check_statement(
         &self,
-        database: &DB,
+        _database: &DB,
         statement: &Statement,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
-        for finding in statement_findings(database, statement, &ExpressionScope::Empty)? {
+        let truths = reporter.truths();
+        for finding in statement_findings(truths, statement, &ExpressionScope::Empty)? {
             let message = finding.message();
             reporter.statement(
                 statement,

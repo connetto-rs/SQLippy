@@ -1,5 +1,6 @@
 //! Submodule providing the `CteShadowsRelation` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{borrow::Cow, ops::ControlFlow};
 
@@ -76,18 +77,20 @@ fn shadowing<DB: DatabaseLike, V: Walk + ?Sized>(
 impl ExpressionFinder for ShadowingItems {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
+        let database = truths.database();
         shadowing(database, node, None)
     }
 
     fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         function: &DB::Function,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
+        let database = truths.database();
         shadowing(database, node, function.search_path(database)?.as_deref())
     }
 
@@ -185,10 +188,10 @@ impl<DB: DatabaseLike> QueryRule for CteShadowsRelation<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&ShadowingItems, database, statement, reporter)
+        check_statement(&ShadowingItems, statement, reporter)
     }
 }

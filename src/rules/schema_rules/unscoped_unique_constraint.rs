@@ -1,6 +1,7 @@
 //! Submodule providing the `UnscopedUniqueConstraintOnRowLevelSecurityTable`
 //! rule.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
 
@@ -107,11 +108,12 @@ fn fresh_columns<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 /// policy of the role admits, so that the colliding row holds the pinned
 /// value too.
 fn writes_unconfined<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &'db Deployment,
     table: &'db DB::Table,
     index: &'db I,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let mut roles = deployment
         .app_roles()
         .chain(deployment.anonymous_roles())
@@ -165,7 +167,7 @@ fn writes_unconfined<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
         .map(|column| column.stored_column_name())
         .collect();
     let confinement = Confinement::new(
-        database,
+        truths,
         deployment,
         table,
         names.clone(),
@@ -173,8 +175,8 @@ fn writes_unconfined<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
         names,
         index.nulls_distinct(),
     )?
-    .with_consumptions(consumptions(database, deployment, table)?)
-    .with_principal_columns(principal_columns(database, deployment, table, &columns)?);
+    .with_consumptions(consumptions(truths, deployment, table)?)
+    .with_principal_columns(principal_columns(truths, deployment, table, &columns)?);
     for (role, statement, written) in writes {
         let held = table.privileges(acting(Some(role)), database)?;
         let readable = if columns.iter().all(|column| held.select.on_column(column)) {
@@ -321,6 +323,7 @@ impl<DB: DatabaseLike> SchemaRule for UnscopedUniqueConstraintOnRowLevelSecurity
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let deployment = reporter.deployment();
         let subjects = read_authority_columns(database, deployment)?.subjects;
         for table in database.tables() {
@@ -346,7 +349,7 @@ impl<DB: DatabaseLike> SchemaRule for UnscopedUniqueConstraintOnRowLevelSecurity
             for index in table.unique_indices(database)? {
                 if !index.is_primary_key(database)?
                     && !scoped(database, index, &own)?
-                    && writes_unconfined(database, deployment, table, index)?
+                    && writes_unconfined(truths, deployment, table, index)?
                 {
                     let label = label(database, index)?;
                     reporter.unique_index(index, message(&label), resolution(&label))?;
@@ -356,7 +359,7 @@ impl<DB: DatabaseLike> SchemaRule for UnscopedUniqueConstraintOnRowLevelSecurity
                 if index.is_unique()
                     && index.name().is_some()
                     && !scoped(database, index, &own)?
-                    && writes_unconfined(database, deployment, table, index)?
+                    && writes_unconfined(truths, deployment, table, index)?
                 {
                     let label = label(database, index)?;
                     reporter.index(index, message(&label), resolution(&label))?;

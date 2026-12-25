@@ -1,5 +1,6 @@
 //! Submodule providing the `RecursiveStepOverUnion` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sql_traits::{errors::LookupError, traits::DatabaseLike};
 use sqlparser::ast::{SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins};
@@ -60,7 +61,7 @@ struct UnionSteps(Engine);
 impl ExpressionFinder for UnionSteps {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
         let mut found = Vec::new();
@@ -165,11 +166,6 @@ impl<DB: DatabaseLike> QueryRule for RecursiveStepOverUnion<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
-        check_statement(
-            &UnionSteps(Engine::of(database)),
-            database,
-            statement,
-            reporter,
-        )
+        check_statement(&UnionSteps(Engine::of(database)), statement, reporter)
     }
 }

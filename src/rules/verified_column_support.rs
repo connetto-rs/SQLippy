@@ -7,6 +7,7 @@
 //! `BEFORE` row trigger raising unless the written row matches the row its
 //! key columns reference fixes them before the unique check.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     structs::ColumnPrivilege,
@@ -57,12 +58,13 @@ pub(crate) enum Writing<'p, 'db, DB: DatabaseLike> {
 /// grouping or aggregates, so that a row it yields is one row of the table
 /// holding those values.
 pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &Deployment,
     table: &'db DB::Table,
     key: &[&'db DB::Column],
     writing: &Writing<'_, 'db, DB>,
 ) -> Result<Vec<&'db DB::Column>, LookupError> {
+    let database = truths.database();
     let mut verified = Vec::new();
     for foreign_key in table.foreign_keys(database)? {
         let parent = foreign_key.referenced_table(database)?;
@@ -77,7 +79,7 @@ pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
         }
         let mut nullable = false;
         for host in &hosts {
-            nullable |= may_hold_null(database, *host)?;
+            nullable |= may_hold_null(truths, *host)?;
         }
         if nullable {
             continue;
@@ -109,7 +111,7 @@ pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
                 }
             },
         };
-        let unique_keys = identifying_keys(database, parent)?;
+        let unique_keys = identifying_keys(truths, parent)?;
         for matched in &matched {
             for &(column, target) in &pairs {
                 if key.contains(&column) || verified.contains(&column) || !matched.contains(&column)

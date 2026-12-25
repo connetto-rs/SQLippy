@@ -3,6 +3,7 @@
 //! PostgreSQL gives its expressions, and reported by the rules that judge an
 //! expression by what its operands are.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::fmt::Display;
 
@@ -87,7 +88,7 @@ pub(crate) trait TypedFinder {
     /// Returns the lookup error resolving a name of `node` raised.
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         clause: bool,
@@ -105,10 +106,11 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
     database: &DB,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
+    let truths = reporter.truths();
     let problem = finder.problem();
     for view in database.views() {
         let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
-        for finding in finder.find(database, &context, view.definition(), false)? {
+        for finding in finder.find(truths, &context, view.definition(), false)? {
             reporter.view(
                 view,
                 format!(
@@ -122,7 +124,7 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
     }
     for view in database.materialized_views() {
         let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
-        for finding in finder.find(database, &context, view.definition(), false)? {
+        for finding in finder.find(truths, &context, view.definition(), false)? {
             reporter.materialized_view(
                 view,
                 format!(
@@ -147,7 +149,7 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
                     database,
                     IdentifierCase::Folded,
                 )?;
-                for finding in finder.find(database, &context, expression, true)? {
+                for finding in finder.find(truths, &context, expression, true)? {
                     let message = format!(
                         "Policy '{}' on '{}' uses {} in its {clause} clause, {problem}.",
                         policy.name(),
@@ -178,7 +180,7 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
                 database,
                 IdentifierCase::Folded,
             )?;
-            for finding in finder.find(database, &context, expression, false)? {
+            for finding in finder.find(truths, &context, expression, false)? {
                 reporter.table(
                     table,
                     format!(
@@ -200,6 +202,7 @@ fn check_function_bodies<DB: DatabaseLike>(
     database: &DB,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
+    let truths = reporter.truths();
     let problem = finder.problem();
     let functions = database
         .functions()
@@ -214,7 +217,7 @@ fn check_function_bodies<DB: DatabaseLike>(
                 database,
                 IdentifierCase::Folded,
             )?;
-            findings.extend(finder.find(database, &context, statement, false)?);
+            findings.extend(finder.find(truths, &context, statement, false)?);
         }
         if let Some(statements) = function.atomic_statements(database)? {
             for statement in statements.iter() {
@@ -224,13 +227,13 @@ fn check_function_bodies<DB: DatabaseLike>(
                     database,
                     IdentifierCase::Folded,
                 )?;
-                findings.extend(finder.find(database, &context, statement, false)?);
+                findings.extend(finder.find(truths, &context, statement, false)?);
             }
         }
         if let Some(body) = function.body_expression(database)? {
             let context =
                 ExpressionContext::for_expression(&body, &scope, database, IdentifierCase::Folded)?;
-            findings.extend(finder.find(database, &context, body.as_ref(), false)?);
+            findings.extend(finder.find(truths, &context, body.as_ref(), false)?);
         }
         for finding in findings {
             reporter.function(

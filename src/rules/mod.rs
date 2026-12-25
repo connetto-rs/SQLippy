@@ -155,6 +155,7 @@ mod script_support;
 mod set_call_support;
 mod statement_support;
 mod trigger_support;
+pub(crate) mod truth_support;
 mod type_support;
 mod typed_site_support;
 mod verified_column_support;

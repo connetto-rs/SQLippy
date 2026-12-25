@@ -1,5 +1,6 @@
 //! Submodule providing the `CatalogNameAsText` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
@@ -256,11 +257,12 @@ impl TypedFinder for Finder {
 
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
+        let database = truths.database();
         let mut comparisons = Comparisons {
             database,
             context,
