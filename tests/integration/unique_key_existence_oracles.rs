@@ -3603,25 +3603,45 @@ fn a_row_two_disjunctions_behind_others_leave_unreadable_is_reported() {
 #[test]
 fn a_row_a_disjunction_over_a_joined_row_settles_behind_many_others_is_readable() {
     for guards in [0, 6] {
-        let sql = edited(
-            &refs_notes(
-                guards,
-                "= 2",
-                "((a1 = 1 AND mark = 1) OR (a1 = 1 AND c1 IN (SELECT one())))",
-            ),
-            &[
-                (
-                    "CREATE TABLE notes",
-                    "CREATE TABLE marks (mark INT); CREATE TABLE notes",
-                ),
-                (
-                    "SELECT id FROM refs WHERE",
-                    "SELECT id FROM refs, marks WHERE",
-                ),
-            ],
-        );
         assert!(
-            !objects(&sql).contains(&"notes.notes_pkey".to_owned()),
+            !objects(&marked_notes(guards)).contains(&"notes.notes_pkey".to_owned()),
+            "{guards}"
+        );
+    }
+}
+
+/// [`refs_notes`] behind `guards` disjunctions of values, the last
+/// disjunction reading a joined row of `marks` in one arm.
+fn marked_notes(guards: usize) -> String {
+    edited(
+        &refs_notes(
+            guards,
+            "= 2",
+            "((a1 = 1 AND mark = 1) OR (a1 = 1 AND c1 IN (SELECT one())))",
+        ),
+        &[
+            (
+                "CREATE TABLE notes",
+                "CREATE TABLE marks (mark INT); CREATE TABLE notes",
+            ),
+            (
+                "SELECT id FROM refs WHERE",
+                "SELECT id FROM refs, marks WHERE",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_row_settled_only_past_the_case_limit_is_reported() {
+    for (guards, reported) in [(4, false), (12, true)] {
+        let sql = edited(
+            &marked_notes(guards),
+            &[("(a0 = 1 AND c0 IN (SELECT one()))", "(a0 = 1 AND c0 = 2)")],
+        );
+        assert_eq!(
+            objects(&sql).contains(&"notes.notes_pkey".to_owned()),
+            reported,
             "{guards}"
         );
     }
