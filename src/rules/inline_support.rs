@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ExpressionScope, FunctionKind, IdentifierCase},
+    structs::{ExpressionContext, ExpressionScope, FunctionKind, IdentifierCase, OperandType},
     traits::{DatabaseLike, FunctionLike},
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk,
@@ -14,7 +14,7 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, FunctionBehavior, FunctionCalledOnNull, FunctionSecurity, Query,
-        SelectItem, SetExpr, Statement, Visitor,
+        SelectItem, SetExpr, Statement, Value, ValueWithSpan, Visitor,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -268,4 +268,47 @@ pub(crate) fn inlined_in_from<F: FunctionLike>(
     Ok(plain_sql(function)
         && function.volatility() != FunctionBehavior::Volatile
         && sql_set_body(database, function)?.is_some())
+}
+
+/// Whether `value`, resolved in `scope`, takes the type `call`, resolved in
+/// `call_scope`, returns. An untyped `NULL` takes any type, and an untyped
+/// string literal `text`.
+pub(crate) fn returns_type_of<DB: DatabaseLike>(
+    database: &DB,
+    value: &Expr,
+    scope: &ExpressionScope<'_, '_, DB>,
+    call: &Expr,
+    call_scope: &ExpressionScope<'_, '_, DB>,
+) -> bool {
+    let typed = || {
+        let value_context =
+            ExpressionContext::for_expression(value, scope, database, IdentifierCase::Folded)?;
+        let call_context =
+            ExpressionContext::for_expression(call, call_scope, database, IdentifierCase::Folded)?;
+        let (value_type, returned) = (value_context.type_of(value)?, call_context.type_of(call)?);
+        let returns = |name: &str| matches!(&returned, OperandType::Known { type_name, .. } if type_name.name() == name);
+        Ok::<_, LookupError>(
+            matches!(
+                (&value_type, &returned),
+                (
+                    OperandType::Known { type_name, .. },
+                    OperandType::Known { type_name: declared, .. },
+                ) if type_name == declared
+            ) || matches!(value_type, OperandType::UntypedLiteral)
+                && match value {
+                    Expr::Value(ValueWithSpan {
+                        value: Value::SingleQuotedString(_),
+                        ..
+                    }) => returns("text"),
+                    _ => matches!(
+                        value,
+                        Expr::Value(ValueWithSpan {
+                            value: Value::Null,
+                            ..
+                        })
+                    ),
+                },
+        )
+    };
+    typed().is_ok_and(|alike| alike)
 }

@@ -99,7 +99,13 @@ use crate::{
 /// returns those two columns. A condition declared with
 /// [`Deployment::with_readable_rows`](crate::deployment::Deployment::with_readable_rows)
 /// counts as one more permissive `SELECT` policy of its table for a role
-/// meeting one.
+/// meeting one. The check and those policies are also compared with each
+/// call of a scalar `LANGUAGE sql` helper written as the one expression its
+/// body selects, with the call's arguments in place of its parameters, when
+/// the helper is not `VOLATILE` and sets no parameter besides its search
+/// path, and the expression reads no subquery, takes the type the call
+/// returns and yields to the caller what it yields in the body, as
+/// `scope_allows()` selecting `allowed()` meets a policy testing `allowed()`.
 /// A check may draw the key from the rows of a set-returning `LANGUAGE sql`
 /// helper, as `IN (SELECT helper())`, `= ANY (ARRAY(SELECT helper()))` or
 /// `IN (SELECT ... FROM helper())`, or find a row of one it passes key
@@ -173,6 +179,12 @@ use crate::{
 /// which PostgreSQL checks. The condition may test the key against a
 /// subquery reading the referenced table, as `NEW.key IN (SELECT id FROM
 /// parent)`, when every name in the subquery binds as it would in a check.
+/// The conditions the triggers hold a row to count together, so that
+/// `NEW.namespace_id = 1 AND NEW.id = 2` meets a policy admitting
+/// `(namespace_id = 1 AND id = 2) OR is_admin()`. A trigger holding the row
+/// to a condition no row meets once its scalar helpers are written as above,
+/// as `caller_kind() = 'bot_installation'` where `caller_kind()` selects
+/// `'authenticated'`, lets no key be checked.
 /// An `UPDATE` keeps a key column the role may not
 /// update, unless another foreign key of the table cascades or sets a
 /// default into it when a client role updates or deletes the row it

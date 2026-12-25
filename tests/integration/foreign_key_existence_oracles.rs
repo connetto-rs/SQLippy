@@ -4508,3 +4508,245 @@ fn a_restrictive_read_a_helper_joining_its_row_to_keys_meeting_at_a_parent_leave
         );
     }
 }
+
+/// A key into `resources` whose insert check calls `called`, defined among
+/// `helpers`, beside a restrictive read policy testing `scoped`.
+fn scoped_resources(helpers: &str, scoped: &str, called: &str) -> String {
+    format!(
+        "CREATE FUNCTION caller_id() RETURNS INT LANGUAGE sql STABLE AS $$ SELECT 1 $$;
+         CREATE FUNCTION allowed() RETURNS BOOLEAN LANGUAGE sql STABLE
+           AS $$ SELECT current_setting('app.allow', true)::boolean $$;
+         CREATE FUNCTION allowed_for(verb TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+           AS $$ SELECT current_setting('app.allow_' || verb, true)::boolean $$;
+         {helpers}
+         CREATE TABLE resources (id INT PRIMARY KEY);
+         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON resources TO app;
+         CREATE POLICY read_resources ON resources FOR SELECT TO app USING (id = caller_id());
+         CREATE POLICY scoped_resources ON resources AS RESTRICTIVE FOR SELECT TO app
+           USING ({scoped});
+         CREATE TABLE refs (resource_id INT CONSTRAINT refs_resource REFERENCES resources (id));
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         GRANT INSERT ON refs TO app;
+         CREATE POLICY insert_refs ON refs FOR INSERT TO app
+           WITH CHECK (resource_id = caller_id() AND {called});"
+    )
+}
+
+#[test]
+fn a_check_calling_a_scalar_helper_reads_as_the_helper_body() {
+    const SCOPED: &str = "CREATE FUNCTION scope_allows() RETURNS BOOLEAN LANGUAGE sql STABLE";
+    const VERBED: &str =
+        "CREATE FUNCTION scope_allows(verb TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE";
+    for (helper, scoped, called, expected) in [
+        (
+            format!("{SCOPED} AS $$ SELECT allowed() $$;"),
+            "allowed()",
+            "scope_allows()",
+            vec![],
+        ),
+        (
+            format!("{SCOPED} AS $$ SELECT (SELECT allowed()) $$;"),
+            "allowed()",
+            "scope_allows()",
+            vec![],
+        ),
+        (
+            format!("{SCOPED} SECURITY DEFINER AS $$ SELECT allowed() $$;"),
+            "allowed()",
+            "scope_allows()",
+            vec![],
+        ),
+        (
+            format!("{VERBED} AS $$ SELECT allowed_for(verb) $$;"),
+            "allowed_for('insert')",
+            "scope_allows('insert')",
+            vec![],
+        ),
+        (
+            format!("{VERBED} AS $$ SELECT allowed_for(verb) $$;"),
+            "allowed_for('insert')",
+            "scope_allows('update')",
+            vec!["refs.refs_resource"],
+        ),
+        (
+            format!("{VERBED} AS $$ SELECT allowed_for($2) $$;"),
+            "allowed_for('insert')",
+            "scope_allows('insert')",
+            vec!["refs.refs_resource"],
+        ),
+        (
+            format!("{VERBED} AS $$ SELECT allowed_for(missing) $$;"),
+            "allowed_for('insert')",
+            "scope_allows('insert')",
+            vec!["refs.refs_resource"],
+        ),
+        (
+            format!("{SCOPED} SET search_path = public AS $$ SELECT allowed() $$;"),
+            "allowed()",
+            "scope_allows()",
+            vec![],
+        ),
+        (
+            format!(
+                "CREATE SCHEMA other;
+                 CREATE FUNCTION other.allowed() RETURNS BOOLEAN LANGUAGE sql STABLE
+                   AS $$ SELECT true $$;
+                 {SCOPED} SET search_path = other AS $$ SELECT allowed() $$;"
+            ),
+            "allowed()",
+            "scope_allows()",
+            vec!["refs.refs_resource"],
+        ),
+        (
+            format!("{SCOPED} AS $$ SELECT true $$;"),
+            "allowed()",
+            "scope_allows()",
+            vec!["refs.refs_resource"],
+        ),
+        (
+            "CREATE FUNCTION scope_allows() RETURNS BOOLEAN LANGUAGE sql VOLATILE
+               AS $$ SELECT allowed() $$;"
+                .to_owned(),
+            "allowed()",
+            "scope_allows()",
+            vec!["refs.refs_resource"],
+        ),
+        (
+            format!("{SCOPED} AS $$ SELECT has_table_privilege('resources', 'SELECT') $$;"),
+            "has_table_privilege('resources', 'SELECT')",
+            "scope_allows()",
+            vec![],
+        ),
+        (
+            format!(
+                "{SCOPED} SECURITY DEFINER
+                   AS $$ SELECT has_table_privilege('resources', 'SELECT') $$;"
+            ),
+            "has_table_privilege('resources', 'SELECT')",
+            "scope_allows()",
+            vec!["refs.refs_resource"],
+        ),
+    ] {
+        assert_eq!(
+            objects(&scoped_resources(&helper, scoped, called)),
+            expected,
+            "{helper}"
+        );
+    }
+}
+
+#[test]
+fn a_check_matching_a_read_policy_through_a_scalar_identity_helper_is_clean() {
+    for (returned, body, expected) in [
+        (
+            "INT",
+            "nullif(current_setting('app.installation', true), '')::int",
+            vec![],
+        ),
+        (
+            "INT",
+            "nullif(current_setting('app.other', true), '')::int",
+            vec!["refs.refs_installation"],
+        ),
+        (
+            "BIGINT",
+            "nullif(current_setting('app.installation', true), '')::int",
+            vec!["refs.refs_installation"],
+        ),
+    ] {
+        assert_eq!(
+            objects(&format!(
+                "CREATE FUNCTION installation_id() RETURNS {returned} LANGUAGE sql STABLE
+                   AS $$ SELECT {body} $$;
+                 CREATE TABLE installations (id INT PRIMARY KEY);
+                 ALTER TABLE installations ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON installations TO app;
+                 CREATE POLICY read_installations ON installations FOR SELECT TO app
+                   USING (id = nullif(current_setting('app.installation', true), '')::int);
+                 CREATE TABLE refs (installation INT
+                   CONSTRAINT refs_installation REFERENCES installations (id));
+                 ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+                 GRANT INSERT ON refs TO app;
+                 CREATE POLICY insert_refs ON refs FOR INSERT TO app
+                   WITH CHECK (installation = installation_id());"
+            )),
+            expected,
+            "{returned} {body}"
+        );
+    }
+}
+
+#[test]
+fn a_guard_admitting_a_key_under_a_caller_kind_the_helper_never_returns_is_clean() {
+    for (kind, expected) in [
+        ("authenticated", vec![]),
+        ("bot_installation", vec!["refs.refs_installation"]),
+    ] {
+        assert_eq!(
+            objects(&format!(
+                "CREATE FUNCTION caller_kind() RETURNS TEXT LANGUAGE sql STABLE
+                   AS $$ SELECT '{kind}'::text $$;
+                 CREATE TABLE installations (id INT PRIMARY KEY);
+                 ALTER TABLE installations ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON installations TO app;
+                 CREATE POLICY read_installations ON installations FOR SELECT TO app
+                   USING (false);
+                 CREATE TABLE refs (installation INT
+                   CONSTRAINT refs_installation REFERENCES installations (id));
+                 GRANT UPDATE ON refs TO app;
+                 CREATE FUNCTION guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
+                     IF NOT coalesce(NEW.installation IS NULL
+                         OR (caller_kind() = 'bot_installation' AND NEW.installation = 1),
+                         false) THEN
+                         RAISE EXCEPTION 'forbidden';
+                     END IF;
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER guarded BEFORE UPDATE ON refs
+                   FOR EACH ROW EXECUTE FUNCTION guard();"
+            )),
+            expected,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn guard_facts_together_meet_one_branch_of_a_read_policy() {
+    for (confined, expected) in [
+        (
+            "NEW.installation_namespace_id = 1 AND NEW.installation_id = 2",
+            vec![],
+        ),
+        ("NEW.installation_id = 2", vec!["refs.refs_installation"]),
+    ] {
+        assert_eq!(
+            objects(&format!(
+                "CREATE FUNCTION is_admin() RETURNS BOOLEAN LANGUAGE sql STABLE
+                   AS $$ SELECT current_setting('app.admin', true)::boolean $$;
+                 CREATE TABLE installations (namespace_id INT, id INT,
+                   PRIMARY KEY (namespace_id, id));
+                 ALTER TABLE installations ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON installations TO app;
+                 CREATE POLICY read_installations ON installations FOR SELECT TO app
+                   USING ((namespace_id = 1 AND id = 2) OR is_admin());
+                 CREATE TABLE refs (installation_namespace_id INT, installation_id INT,
+                   CONSTRAINT refs_installation
+                     FOREIGN KEY (installation_namespace_id, installation_id)
+                     REFERENCES installations (namespace_id, id));
+                 GRANT UPDATE ON refs TO app;
+                 CREATE FUNCTION guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
+                     IF NOT coalesce(NEW.installation_id IS NULL OR ({confined}), false) THEN
+                         RAISE EXCEPTION 'forbidden';
+                     END IF;
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER guarded BEFORE UPDATE ON refs
+                   FOR EACH ROW EXECUTE FUNCTION guard();"
+            )),
+            expected,
+            "{confined}"
+        );
+    }
+}

@@ -1,6 +1,7 @@
 //! Whether every value one set expression yields is one another yields, read
 //! from the declarations, the ladders of the schema and the bodies of the
-//! set-returning `LANGUAGE sql` helpers the sets call.
+//! set-returning `LANGUAGE sql` helpers the sets call, and expressions with
+//! each scalar `LANGUAGE sql` helper they call written as its value.
 
 use sqlparser_expr_eval::predicate::{
     aliased_columns, column_of, filters_nothing, limits_nothing, parameter_ordinal, projected_row,
@@ -12,21 +13,22 @@ use sql_traits::{
     errors::LookupError,
     structs::{ColumnDefinition, ExpressionContext, ExpressionScope, IdentifierCase, WrittenCall},
     traits::{DatabaseLike, FunctionLike},
-    utils::walk::{walk, walk_expressions, walk_expressions_mut},
+    utils::walk::{walk, walk_expressions, walk_expressions_mut, walk_mut},
     utils::{identifier_resolution::normalize_identifier, scalar_family::scalar_family},
 };
 use sqlparser::ast::{
-    AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    AccessExpr, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior,
     FunctionCalledOnNull, FunctionSecurity, Ident, ObjectName, Query, Select, SelectItem, SetExpr,
     SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, TableFunctionArgs, Value,
-    Visitor, WildcardAdditionalOptions,
+    Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::{
     deployment::{Deployment, fully_unfolded},
     rules::{
-        existence_oracle_support::{identifier, resolves_alike},
-        function_reach_support::is_builtin,
+        existence_oracle_support::{identifier, normalized, resolves_alike},
+        function_reach_support::{is_builtin, is_keyword_function},
+        inline_support::{returns_type_of, selected_expression},
         ladder_support::{Ladders, called, defaulted_arguments, listed_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_query_body, sql_set_body},
@@ -48,6 +50,11 @@ pub(crate) struct HelperSets<'a, DB: DatabaseLike> {
     parts: RefCell<HashMap<Expr, Rc<[Expr]>>>,
     /// What [`Self::is_role_independent`] told of each invoker, by address.
     role_independent: RefCell<HashMap<*const DB::Function, bool>>,
+    /// What [`Self::scalars_unfolded`] wrote of each expression.
+    scalars: RefCell<HashMap<Expr, Option<Rc<Expr>>>>,
+    /// The scalar helpers whose values are being unfolded, which a call
+    /// reaching one again leaves as written.
+    unfolding: RefCell<Vec<*const DB::Function>>,
 }
 
 impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
@@ -58,6 +65,8 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
             unfoldings: RefCell::default(),
             parts: RefCell::default(),
             role_independent: RefCell::default(),
+            scalars: RefCell::default(),
+            unfolding: RefCell::default(),
         }
     }
 
@@ -252,6 +261,129 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
             bound_body(self.database, function, body.into_owned(), &arguments)
                 .map(|body| (function, Cow::Owned(body))),
         )
+    }
+
+    /// `expression` with each call [`Self::scalar_value`] reads written as
+    /// that value, itself unfolded in turn, or `None` when it makes no such
+    /// call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error reading a called helper raised.
+    pub(crate) fn scalars_unfolded(
+        &self,
+        expression: &Expr,
+    ) -> Result<Option<Rc<Expr>>, LookupError> {
+        struct Unfolder<'s, 'a, DB: DatabaseLike> {
+            sets: &'s HelperSets<'a, DB>,
+            changed: bool,
+        }
+
+        impl<DB: DatabaseLike> VisitorMut for Unfolder<'_, '_, DB> {
+            type Break = LookupError;
+
+            fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<LookupError> {
+                if let Expr::Function(call) = expression
+                    && let Some(value) = self
+                        .sets
+                        .scalar_value(call)
+                        .map_or_else(ControlFlow::Break, ControlFlow::Continue)?
+                {
+                    *expression = value;
+                    self.changed = true;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+
+        if let Some(cached) = self.scalars.borrow().get(expression) {
+            return Ok(cached.clone());
+        }
+        let mut unfolded = expression.clone();
+        let mut visitor = Unfolder {
+            sets: self,
+            changed: false,
+        };
+        walk_mut(&mut unfolded, &mut visitor)
+            .break_value()
+            .map_or(Ok(()), Err)?;
+        let found = visitor.changed.then(|| Rc::new(unfolded));
+        self.scalars
+            .borrow_mut()
+            .insert(expression.clone(), found.clone());
+        Ok(found)
+    }
+
+    /// The value `call` returns, as the one expression its helper's body
+    /// selects with each argument [`Self::binds`] admits in place of its
+    /// parameter, in parentheses. The helper is a `LANGUAGE sql` function
+    /// returning no set, not `VOLATILE`, setting no parameter besides the
+    /// search path, on which its body's names reach what they reach on the
+    /// schema's own. The expression reads no subquery, takes the type the
+    /// call returns and yields to the caller what it yields in the body, as
+    /// [`Self::admissible`] reads it.
+    fn scalar_value(&self, call: &Function) -> Result<Option<Expr>, LookupError> {
+        let Some(function) = called(self.database, call)? else {
+            return Ok(None);
+        };
+        let address = ptr::from_ref(function);
+        if function.returns_set()
+            || function.volatility() == FunctionBehavior::Volatile
+            || !sets_only_search_path(function)
+            || self.unfolding.borrow().contains(&address)
+        {
+            return Ok(None);
+        }
+        let Some(arguments) = defaulted_arguments(call, function) else {
+            return Ok(None);
+        };
+        for argument in &arguments {
+            if !self.binds(function, argument)? {
+                return Ok(None);
+            }
+        }
+        let Some(body) = sql_query_body(self.database, function)? else {
+            return Ok(None);
+        };
+        if let Some(path) = function.search_path(self.database)?
+            && !resolves_alike(self.database, body.as_ref(), &path)?
+        {
+            return Ok(None);
+        }
+        let body = if arguments.is_empty() {
+            body
+        } else {
+            match bound_body(self.database, function, body.into_owned(), &arguments) {
+                Some(bound) => Cow::Owned(bound),
+                None => return Ok(None),
+            }
+        };
+        let Some(value) = selected_expression(&body).map(normalized) else {
+            return Ok(None);
+        };
+        if holds_subquery(&value)
+            || !returns_type_of(
+                self.database,
+                &value,
+                &ExpressionScope::FunctionBody(function),
+                &Expr::Function(call.clone()),
+                &ExpressionScope::Empty,
+            )
+            || !self.admissible(
+                &value,
+                function.security_mode() == FunctionSecurity::Definer,
+            )?
+        {
+            return Ok(None);
+        }
+        self.unfolding.borrow_mut().push(address);
+        let unfolded = self.scalars_unfolded(&value);
+        self.unfolding.borrow_mut().pop();
+        let value = match unfolded? {
+            Some(unfolded) => unfolded.as_ref().clone(),
+            None => value,
+        };
+        Ok(Some(Expr::Nested(Box::new(value))))
     }
 
     /// The expression yielding the rows of `query`, when it declares no
@@ -495,6 +627,9 @@ impl<DB: DatabaseLike> Visitor for Inadmissible<'_, '_, DB> {
         let Expr::Function(function) = expression else {
             return ControlFlow::Continue(());
         };
+        if is_keyword_function(function) {
+            return ControlFlow::Continue(());
+        }
         let arguments = match &function.args {
             FunctionArguments::List(list) => Some(list.args.as_slice()),
             // `ARRAY(SELECT ...)` constructs an array, calling nothing beyond
