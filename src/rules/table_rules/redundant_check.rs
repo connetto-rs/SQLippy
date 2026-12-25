@@ -83,6 +83,7 @@ impl<DB: DatabaseLike> TableRule for RedundantCheck<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let checks = table.check_constraints(database)?.collect::<Vec<_>>();
         let mut kept = Vec::with_capacity(checks.len());
         for (position, check) in checks.iter().enumerate() {
@@ -118,7 +119,7 @@ impl<DB: DatabaseLike> TableRule for RedundantCheck<DB> {
             if assumptions.is_empty() {
                 continue;
             }
-            let truth = check.truth_under(database, &assumptions)?;
+            let truth = truths.check_truth_under(check, &assumptions)?;
             if truth.outcomes == Outcomes::NONE && truth.raising == Raising::Never {
                 break;
             }

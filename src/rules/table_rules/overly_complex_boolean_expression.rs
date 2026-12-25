@@ -96,11 +96,12 @@ impl<DB: DatabaseLike> TableRule for OverlyComplexBooleanExpression<DB> {
 
     fn check_table(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        report_table(database, table, Shape::DropsTerms, reporter)
+        let truths = reporter.truths();
+        report_table(truths, table, Shape::DropsTerms, reporter)
     }
 }
 

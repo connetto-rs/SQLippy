@@ -85,11 +85,12 @@ impl<DB: DatabaseLike> TableRule for EmptyPartialIndex<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for index in table.indices(database)? {
             let Some(predicate) = index.predicate() else {
                 continue;
             };
-            let truth = table.expression_truth(database, predicate, IdentifierCase::AsWritten)?;
+            let truth = truths.expression_truth(table, predicate, IdentifierCase::AsWritten)?;
             // No outcome without an error means the table's checks admit no
             // row, and an error on every row is a failing write, which no
             // index makes empty.

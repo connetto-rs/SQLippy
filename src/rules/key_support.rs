@@ -1,6 +1,7 @@
 //! Unique keys, foreign keys and the equalities of a `SELECT`, shared by the
 //! rules that ask whether an equality pins rows down.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{iter, ops::ControlFlow};
 
@@ -163,20 +164,21 @@ struct PlainKey<'db, DB: DatabaseLike> {
 
 /// The unconditional unique keys of a table over plain columns.
 fn plain_unique_keys<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
 ) -> Result<Vec<PlainKey<'db, DB>>, LookupError> {
     fn usable<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
-        database: &'db DB,
+        truths: Truths<'db, DB>,
         index: &'db I,
     ) -> Result<Option<PlainKey<'db, DB>>, LookupError> {
+        let database = truths.database();
         if index.predicate().is_some() || !index.is_simple(database)? {
             return Ok(None);
         }
         let columns: Vec<&DB::Column> = index.columns(database)?.collect();
         let mut nullable = false;
         for column in &columns {
-            nullable |= may_hold_null(database, *column)?;
+            nullable |= may_hold_null(truths, *column)?;
         }
         Ok(Some(PlainKey {
             columns,
@@ -184,12 +186,13 @@ fn plain_unique_keys<'db, DB: DatabaseLike>(
             deferrable: index.deferral(database).is_deferrable(),
         }))
     }
+    let database = truths.database();
     let mut keys = Vec::new();
     for index in table.unique_indices(database)? {
-        keys.extend(usable(database, index)?);
+        keys.extend(usable(truths, index)?);
     }
     for index in table.indices(database)?.filter(|index| index.is_unique()) {
-        keys.extend(usable(database, index)?);
+        keys.extend(usable(truths, index)?);
     }
     Ok(keys)
 }
@@ -199,10 +202,10 @@ fn plain_unique_keys<'db, DB: DatabaseLike>(
 /// not deferrable, since a deferrable key may hold duplicates until its
 /// check runs.
 pub(crate) fn unique_keys<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
 ) -> Result<Vec<Key<'db, DB>>, LookupError> {
-    Ok(plain_unique_keys(database, table)?
+    Ok(plain_unique_keys(truths, table)?
         .into_iter()
         .filter_map(|key| (!key.distinct_nulls && !key.deferrable).then_some(key.columns))
         .collect())
@@ -214,10 +217,10 @@ pub(crate) fn unique_keys<'db, DB: DatabaseLike>(
 /// deferrable, since a deferrable key may hold duplicates until its check
 /// runs.
 pub(crate) fn equality_keys<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
 ) -> Result<Vec<Key<'db, DB>>, LookupError> {
-    Ok(plain_unique_keys(database, table)?
+    Ok(plain_unique_keys(truths, table)?
         .into_iter()
         .filter_map(|key| (!key.deferrable).then_some(key.columns))
         .collect())
@@ -227,10 +230,10 @@ pub(crate) fn equality_keys<'db, DB: DatabaseLike>(
 /// an equality on every key column reads, deferrable ones included, since
 /// a deferrable key keeps its index.
 pub(crate) fn indexed_keys<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
 ) -> Result<Vec<Key<'db, DB>>, LookupError> {
-    Ok(plain_unique_keys(database, table)?
+    Ok(plain_unique_keys(truths, table)?
         .into_iter()
         .map(|key| key.columns)
         .collect())
@@ -240,12 +243,13 @@ pub(crate) fn indexed_keys<'db, DB: DatabaseLike>(
 /// most one, `MATCH SIMPLE` checks the whole key or the row references
 /// nothing.
 pub(crate) fn nullable_host_columns<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     foreign_key: &'db DB::ForeignKey,
 ) -> Result<Vec<&'db DB::Column>, LookupError> {
+    let database = truths.database();
     let mut nullable = Vec::new();
     for column in foreign_key.host_columns(database)? {
-        if may_hold_null(database, column)? {
+        if may_hold_null(truths, column)? {
             nullable.push(column);
         }
     }
@@ -429,11 +433,12 @@ fn projected<DB: DatabaseLike>(
 /// the same in the result, so those relations need no pin. `None` when a
 /// `FROM` item is not a plain catalog table.
 pub(crate) fn determined<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
     select: &Select,
     order: &[&Expr],
 ) -> Result<Option<bool>, LookupError> {
+    let database = truths.database();
     let Some(instances) = instances(database, select) else {
         return Ok(None);
     };
@@ -477,7 +482,7 @@ pub(crate) fn determined<DB: DatabaseLike>(
             if pinned[index] {
                 continue;
             }
-            let covered = unique_keys(database, instance.table)?.iter().any(|key| {
+            let covered = unique_keys(truths, instance.table)?.iter().any(|key| {
                 key.iter().all(|column| {
                     known.contains(&(
                         instance.name.clone(),
@@ -556,7 +561,7 @@ impl<'db, DB: DatabaseLike> Reference<'db, DB> {
 /// columns of every reference whose fixed columns land on a unique key of
 /// the table it references, followed until no reference fixes more.
 pub(crate) fn determined_by<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     references: &[Reference<'db, DB>],
     columns: &[&'db DB::Column],
 ) -> Result<Vec<&'db DB::Column>, LookupError> {
@@ -572,7 +577,7 @@ pub(crate) fn determined_by<'db, DB: DatabaseLike>(
                 .filter(|(host, _)| determined.contains(host))
                 .map(|&(_, referenced)| referenced)
                 .collect();
-            if identifying_keys(database, reference.referenced)?
+            if identifying_keys(truths, reference.referenced)?
                 .iter()
                 .any(|key| key.iter().all(|column| reached.contains(column)))
             {
@@ -595,10 +600,11 @@ pub(crate) fn determined_by<'db, DB: DatabaseLike>(
 /// The unique keys of `table` through which an equality matches at most one
 /// row, its primary key included.
 pub(crate) fn identifying_keys<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
 ) -> Result<Vec<Key<'db, DB>>, LookupError> {
-    let mut keys = equality_keys(database, table)?;
+    let database = truths.database();
+    let mut keys = equality_keys(truths, table)?;
     keys.push(table.primary_key_columns(database)?.collect());
     keys.retain(|key| !key.is_empty());
     Ok(keys)
@@ -610,10 +616,11 @@ pub(crate) fn identifying_keys<'db, DB: DatabaseLike>(
 /// a value, since `MATCH SIMPLE` skips a row with a `NULL` in its key. A
 /// `NOT ENFORCED` key checks no row.
 pub(crate) fn checked_whenever_set<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     foreign_key: &DB::ForeignKey,
     columns: &[&DB::Column],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     if !foreign_key.is_enforced(database) {
         return Ok(false);
     }
@@ -621,7 +628,7 @@ pub(crate) fn checked_whenever_set<DB: DatabaseLike>(
         return Ok(true);
     }
     for host in foreign_key.host_columns(database)? {
-        if !columns.contains(&host) && may_hold_null_beside(database, host, columns)? {
+        if !columns.contains(&host) && may_hold_null_beside(truths, host, columns)? {
             return Ok(false);
         }
     }
@@ -631,12 +638,13 @@ pub(crate) fn checked_whenever_set<DB: DatabaseLike>(
 /// Whether every row of the table holding `foreign_key` with a value in
 /// `column` references a row at the end of every statement.
 pub(crate) fn binds<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     foreign_key: &DB::ForeignKey,
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     Ok(checked_each_statement(database, foreign_key)?
-        && checked_whenever_set(database, foreign_key, &[column])?)
+        && checked_whenever_set(truths, foreign_key, &[column])?)
 }
 
 /// Whether every row of the table holding `foreign_key` that the key checks
@@ -666,10 +674,11 @@ pub(crate) fn no_inheritors<DB: DatabaseLike>(
 /// must equal, followed along chains of foreign keys that
 /// [`checked_whenever_set`] forces that equality through.
 pub(crate) fn holds_through_references<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     column: &'db DB::Column,
     holds: impl Fn(&DB::Column) -> Result<bool, LookupError>,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let mut pending = vec![column];
     let mut visited = Vec::new();
     while let Some(current) = pending.pop() {
@@ -681,7 +690,7 @@ pub(crate) fn holds_through_references<'db, DB: DatabaseLike>(
             return Ok(true);
         }
         for foreign_key in current.foreign_keys(database)? {
-            if !checked_whenever_set(database, foreign_key, &[current])? {
+            if !checked_whenever_set(truths, foreign_key, &[current])? {
                 continue;
             }
             pending.extend(
@@ -700,10 +709,11 @@ pub(crate) fn holds_through_references<'db, DB: DatabaseLike>(
 /// of `narrower` holds a value, since `MATCH SIMPLE` lets a row with a
 /// `NULL` extra column escape it.
 pub(crate) fn checks_every_row_of<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     wider: &DB::ForeignKey,
     narrower: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     if !wider.is_enforced(database) {
         return Ok(false);
     }
@@ -722,7 +732,7 @@ pub(crate) fn checks_every_row_of<DB: DatabaseLike>(
         }
         let mut set_beside = false;
         for narrower_host in &narrower_hosts {
-            if !may_hold_null_beside(database, host_column, &[*narrower_host])? {
+            if !may_hold_null_beside(truths, host_column, &[*narrower_host])? {
                 set_beside = true;
                 break;
             }

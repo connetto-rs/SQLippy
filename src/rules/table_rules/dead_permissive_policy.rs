@@ -112,6 +112,7 @@ impl<DB: DatabaseLike> TableRule for DeadPermissivePolicy<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let permissive: Vec<&DB::Policy> = table
             .policies(database)?
             .filter(|policy| policy.policy_type() == CreatePolicyType::Permissive)
@@ -130,7 +131,7 @@ impl<DB: DatabaseLike> TableRule for DeadPermissivePolicy<DB> {
                     continue;
                 }
                 for position in applied(database, *policy, command)? {
-                    narrower |= !is_tautology(database, table, position.expression)?;
+                    narrower |= !is_tautology(truths, table, position.expression)?;
                     let mut decided = false;
                     for (other, other_policy) in permissive.iter().enumerate() {
                         if other == index
@@ -141,7 +142,7 @@ impl<DB: DatabaseLike> TableRule for DeadPermissivePolicy<DB> {
                         }
                         for deciding in applied(database, *other_policy, command)? {
                             if deciding.stage == position.stage
-                                && is_tautology(database, table, deciding.expression)?
+                                && is_tautology(truths, table, deciding.expression)?
                             {
                                 decided = true;
                                 if !deciding_sites.iter().any(|site| {

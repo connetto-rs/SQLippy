@@ -38,6 +38,7 @@ use crate::{
         plpgsql_flow_support::{FlowVisitor, Untracked, plpgsql_block, rows_query, walk_block},
         policy_support::{may_aggregate, sql_query_body, sql_set_body},
         row_equality_support::{RowEqualities, TableFacts},
+        truth_support::Truths,
         type_support::parse_type,
     },
 };
@@ -264,6 +265,7 @@ struct Reading<'a, F> {
 /// Judges the expressions of one policy against the declared credentials.
 pub(crate) struct CredentialJudge<'a, DB: DatabaseLike> {
     database: &'a DB,
+    truths: Truths<'a, DB>,
     policy: &'a DB::Policy,
     deployment: &'a Deployment,
     /// Function bodies and view definitions being read, so a recursive
@@ -280,12 +282,13 @@ pub(crate) struct CredentialJudge<'a, DB: DatabaseLike> {
 
 impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
     pub(crate) fn new(
-        database: &'a DB,
+        truths: Truths<'a, DB>,
         policy: &'a DB::Policy,
         deployment: &'a Deployment,
     ) -> Self {
         Self {
-            database,
+            database: truths.database(),
+            truths,
             policy,
             deployment,
             reading: RefCell::default(),
@@ -1830,7 +1833,7 @@ impl<'a, DB: DatabaseLike> CredentialJudge<'a, DB> {
                 _ => return Ok(None),
             }
         }
-        let facts = TableFacts::new(self.database, self.deployment);
+        let facts = TableFacts::new(self.truths, self.deployment);
         let mut rows = RowEqualities::new(&facts);
         let tested = rows.add(member.table);
         let read = rows.add(table);

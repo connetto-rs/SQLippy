@@ -1,6 +1,7 @@
 //! Whether a key a client role writes tells it if a row it cannot read
 //! exists, shared by the foreign key and unique key existence oracles.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference, unwrapped};
 use sqlparser_expr_eval::{
@@ -83,11 +84,12 @@ pub(crate) fn row_security<'db, DB: DatabaseLike>(
 /// meets, leave some row out. Policies the role may not evaluate leave out
 /// every row.
 pub(crate) fn hides_rows<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     role: Option<&DB::Role>,
     security: &RowSecurity<'_, DB::Policy>,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let Some(gates) = security.gates() else {
         // An exempt role reads every row, and a refused read reads none.
         return Ok(security.infinite_recursion().is_some());
@@ -98,13 +100,13 @@ pub(crate) fn hides_rows<DB: DatabaseLike>(
     for gate in gates {
         let mut admitted = false;
         for term in gate.permissive() {
-            if is_tautology(database, table, term.expression().expression())? {
+            if is_tautology(truths, table, term.expression().expression())? {
                 admitted = true;
                 break;
             }
         }
         for term in gate.restrictive() {
-            if !is_tautology(database, table, term.expression().expression())? {
+            if !is_tautology(truths, table, term.expression().expression())? {
                 admitted = false;
             }
         }
@@ -647,7 +649,7 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
 
     /// Whether every written row meeting `clause` holds a key column `NULL`
     /// under the checks, which a clause the checks leave no row for does.
-    fn forces(&self, database: &DB, clause: &Expr) -> Result<bool, LookupError> {
+    fn forces(&self, truths: Truths<'_, DB>, clause: &Expr) -> Result<bool, LookupError> {
         let reads_linked = walk_expressions(clause, |expression| {
             if stored_name(expression).is_some_and(|name| self.linked.contains(&name)) {
                 ControlFlow::Break(())
@@ -667,10 +669,9 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
             expression: clause,
             outcomes: Outcomes::TRUE,
         });
-        let forced = !self
-            .written
+        let forced = !truths
             .truth_under(
-                database,
+                self.written,
                 &self.test,
                 IdentifierCase::AsWritten,
                 &assumptions,
@@ -687,6 +688,7 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
 /// positions in the key, which PostgreSQL caps at 32.
 pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     database: &'a DB,
+    truths: Truths<'a, DB>,
     deployment: &'a Deployment,
     parent: &'a DB::Table,
     key_columns: Vec<Cow<'a, str>>,
@@ -806,7 +808,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// `referenced_columns` of `parent`, by position, under a check that a
     /// `NULL` key column skips when `null_skips` is set.
     pub(crate) fn new(
-        database: &'a DB,
+        truths: Truths<'a, DB>,
         deployment: &'a Deployment,
         written: &'a DB::Table,
         key_columns: Vec<Cow<'a, str>>,
@@ -814,7 +816,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         referenced_columns: Vec<Cow<'a, str>>,
         null_skips: bool,
     ) -> Result<Self, LookupError> {
-        let row_keys = equality_keys(database, parent)?
+        let database = truths.database();
+        let row_keys = equality_keys(truths, parent)?
             .into_iter()
             .filter_map(|key| {
                 key.iter().try_fold(0, |mask, column| {
@@ -839,6 +842,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             .collect();
         Ok(Self {
             database,
+            truths,
             deployment,
             parent,
             key_columns,
@@ -854,7 +858,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             sets: HelperSets::new(database),
             consumptions: Vec::new(),
             reading: RefCell::new(Vec::new()),
-            facts: TableFacts::new(database, deployment),
+            facts: TableFacts::new(truths, deployment),
             walks: RefCell::new(HashMap::new()),
             invariants: RefCell::new(HashMap::new()),
             drawn_invariants: RefCell::new(HashMap::new()),
@@ -993,7 +997,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             return Ok(true);
         }
         match &self.null_forcing {
-            Some(forcing) => forcing.forces(self.database, clause),
+            Some(forcing) => forcing.forces(self.truths, clause),
             None => Ok(false),
         }
     }
@@ -1530,7 +1534,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             gates,
             &reading,
             &self.readable,
-            |condition| is_tautology(self.database, self.parent, condition),
+            |condition| is_tautology(self.truths, self.parent, condition),
             |condition| {
                 let listed = self.listed(condition.original)?;
                 let listed_condition;
@@ -2027,7 +2031,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
             // A default bound in a helper's body may leave a filter every
             // row passes, as `NULL IS NULL OR id = NULL`.
-            if is_tautology(self.database, instance.table, &stated)? {
+            if is_tautology(self.truths, instance.table, &stated)? {
                 continue;
             }
             filters.push(normalized(&stated));
@@ -2059,7 +2063,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         for gate in gates {
             for term in gate.restrictive() {
                 let condition = term.expression().expression();
-                if !is_tautology(self.database, table, condition)?
+                if !is_tautology(self.truths, table, condition)?
                     && !self.entails(arm, index, facts, condition)?
                 {
                     return Ok(false);
@@ -2068,7 +2072,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             let mut admitted = false;
             for term in gate.permissive() {
                 let condition = term.expression().expression();
-                if is_tautology(self.database, table, condition)?
+                if is_tautology(self.truths, table, condition)?
                     || self.entails(arm, index, facts, condition)?
                 {
                     admitted = true;
@@ -5109,7 +5113,7 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
             return Ok(false);
         }
         if let Some(unfolded) = confinement.sets.scalars_unfolded(guard)?
-            && is_contradiction(confinement.database, child, &unfolded)?
+            && is_contradiction(confinement.truths, child, &unfolded)?
         {
             return Ok(false);
         }
@@ -5122,7 +5126,7 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
         return Ok(security.exemption().is_some() && !reads_matched_rows(&[], &[])?);
     };
     for gate in gates {
-        if admits_nothing(confinement.database, child, gate)? {
+        if admits_nothing(confinement.truths, child, gate)? {
             return Ok(false);
         }
     }
@@ -5175,11 +5179,12 @@ fn clauses<'t, P>(terms: &'t [GateTerm<'_, P>]) -> Vec<&'t Expr> {
 /// only with the value a declared principal accessor yields for it, so that
 /// only rows of one principal hold each value.
 pub(crate) fn principal_columns<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &Deployment,
     table: &'db DB::Table,
     columns: &[&'db DB::Column],
 ) -> Result<Vec<Cow<'db, str>>, LookupError> {
+    let database = truths.database();
     let mut pinned = Vec::new();
     if deployment.principal_accessors().is_empty() {
         return Ok(pinned);
@@ -5205,7 +5210,7 @@ pub(crate) fn principal_columns<'db, DB: DatabaseLike>(
             ] {
                 if privilege.on_column(column)
                     && !writes_only_pinned(
-                        database, deployment, table, statement, written, *role, &name,
+                        truths, deployment, table, statement, written, *role, &name,
                     )?
                 {
                     continue 'columns;
@@ -5221,7 +5226,7 @@ pub(crate) fn principal_columns<'db, DB: DatabaseLike>(
 /// `column` the value a declared principal accessor yields for it, or the
 /// statement writes nothing.
 fn writes_only_pinned<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    truths: Truths<'a, DB>,
     deployment: &Deployment,
     table: &'a DB::Table,
     statement: RowStatement,
@@ -5229,6 +5234,7 @@ fn writes_only_pinned<'a, DB: DatabaseLike>(
     role: Option<&'a DB::Role>,
     column: &str,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let Some(security) = row_security(database, table, statement, role)? else {
         return Ok(false);
     };
@@ -5237,7 +5243,7 @@ fn writes_only_pinned<'a, DB: DatabaseLike>(
         return Ok(security.infinite_recursion().is_some());
     };
     for gate in gates {
-        if admits_nothing(database, table, gate)? {
+        if admits_nothing(truths, table, gate)? {
             return Ok(true);
         }
     }
@@ -5307,17 +5313,17 @@ fn reads_any_column(expression: &Expr) -> bool {
 /// restrictive one PostgreSQL proves false, or only permissive ones it
 /// proves false.
 fn admits_nothing<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     gate: &RowGate<'_, DB::Policy>,
 ) -> Result<bool, LookupError> {
     for term in gate.restrictive() {
-        if is_contradiction(database, table, term.expression().expression())? {
+        if is_contradiction(truths, table, term.expression().expression())? {
             return Ok(true);
         }
     }
     for term in gate.permissive() {
-        if !is_contradiction(database, table, term.expression().expression())? {
+        if !is_contradiction(truths, table, term.expression().expression())? {
             return Ok(false);
         }
     }
@@ -5331,16 +5337,17 @@ fn admits_nothing<DB: DatabaseLike>(
 /// set, so that the stored value completes the key. A generated column
 /// follows the others.
 pub(crate) fn writes_whole_key<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     columns: impl IntoIterator<Item = &'db DB::Column>,
     privilege: &ColumnPrivilege<&'db DB::Column>,
     kept: bool,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let mut sets_one = false;
     for column in columns {
         if privilege.on_column(column) {
             sets_one = true;
-        } else if !column.is_generated(database) && (!kept || may_hold_null(database, column)?) {
+        } else if !column.is_generated(database) && (!kept || may_hold_null(truths, column)?) {
             return Ok(false);
         }
     }

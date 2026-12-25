@@ -134,6 +134,7 @@ impl<DB: DatabaseLike> TableRule for CredentialFreeWrite<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !table.has_row_level_security(database)? {
             return Ok(());
         }
@@ -158,7 +159,7 @@ impl<DB: DatabaseLike> TableRule for CredentialFreeWrite<DB> {
                     {
                         continue;
                     }
-                    let judge = CredentialJudge::new(database, policy, deployment);
+                    let judge = CredentialJudge::new(truths, policy, deployment);
                     for clause in applied(database, policy, command)? {
                         if clause.stage == stage && judge.requires(clause.expression)? {
                             requires = true;
@@ -174,7 +175,7 @@ impl<DB: DatabaseLike> TableRule for CredentialFreeWrite<DB> {
             if policy.policy_type() == CreatePolicyType::Restrictive {
                 continue;
             }
-            let judge = CredentialJudge::new(database, policy, deployment);
+            let judge = CredentialJudge::new(truths, policy, deployment);
             let mut commands = Vec::new();
             let mut sites: Vec<PolicySite<DB>> = Vec::new();
             for (command, keyword, stage) in WRITES {

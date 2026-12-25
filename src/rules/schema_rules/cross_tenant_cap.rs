@@ -1,5 +1,6 @@
 //! Submodule providing the `CrossTenantCap` rule.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::predicate::{conjuncts, unwrapped};
 use std::{borrow::Cow, ops::ControlFlow};
 
@@ -72,6 +73,7 @@ fn column<'database, DB: DatabaseLike>(
 /// Searches function selects for missing tenant-key equality.
 struct TenantJoins<'database, 'parameter, DB: DatabaseLike> {
     database: &'database DB,
+    truths: Truths<'database, DB>,
     deployment: &'database Deployment,
     function: &'database DB::Function,
     path: Option<&'parameter [(Cow<'database, str>, bool)]>,
@@ -227,7 +229,7 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
                     }
                 }
                 if joined.is_empty()
-                    || !equality_keys(self.database, referenced.table)?
+                    || !equality_keys(self.truths, referenced.table)?
                         .iter()
                         .any(|key| {
                             key.iter().all(|column| {
@@ -240,7 +242,7 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
                     continue;
                 }
                 let hosts: Vec<&DB::Column> = joined.iter().map(|&(host, _)| host).collect();
-                if checked_whenever_set(self.database, foreign_key, &hosts)? {
+                if checked_whenever_set(self.truths, foreign_key, &hosts)? {
                     bound.extend(
                         key_pairs
                             .into_iter()
@@ -440,6 +442,7 @@ impl<DB: DatabaseLike> SchemaRule for CrossTenantCap<DB> {
         database: &DB,
         reporter: &mut Reporter<'_, DB>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for function in database
             .functions()
             .filter(|function| !is_builtin(database, function))
@@ -447,6 +450,7 @@ impl<DB: DatabaseLike> SchemaRule for CrossTenantCap<DB> {
             let path = function.search_path(database)?;
             let mut visitor = TenantJoins {
                 database,
+                truths,
                 deployment: reporter.deployment(),
                 function,
                 path: path.as_deref(),

@@ -94,10 +94,11 @@ impl<DB: DatabaseLike> TableRule for AlwaysRaisingExpression<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let table_name = table.table_name();
         let resolution = "Rewrite or remove the expression.";
         for check in table.check_constraints(database)? {
-            if check.truth_under(database, &[])?.raising == Raising::Always {
+            if truths.check_truth_under(check, &[])?.raising == Raising::Always {
                 let expression = check.expression(database);
                 reporter.table(
                     table,
@@ -112,8 +113,8 @@ impl<DB: DatabaseLike> TableRule for AlwaysRaisingExpression<DB> {
                 ("generation", column.generation_expression()),
             ] {
                 if let Some(expression) = expression
-                    && table
-                        .expression_truth(database, expression, IdentifierCase::AsWritten)?
+                    && truths
+                        .expression_truth(table, expression, IdentifierCase::AsWritten)?
                         .raising
                         == Raising::Always
                 {
@@ -135,8 +136,8 @@ impl<DB: DatabaseLike> TableRule for AlwaysRaisingExpression<DB> {
                 let inner = unnest(expression);
                 if (kind == "key"
                     && matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
-                    || table
-                        .expression_truth(database, expression, IdentifierCase::AsWritten)?
+                    || truths
+                        .expression_truth(table, expression, IdentifierCase::AsWritten)?
                         .raising
                         != Raising::Always
                 {
@@ -164,8 +165,8 @@ impl<DB: DatabaseLike> TableRule for AlwaysRaisingExpression<DB> {
                 ),
             ] {
                 if let Some(expression) = expression
-                    && table
-                        .expression_truth(database, expression, IdentifierCase::AsWritten)?
+                    && truths
+                        .expression_truth(table, expression, IdentifierCase::AsWritten)?
                         .raising
                         == Raising::Always
                 {

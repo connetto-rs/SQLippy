@@ -1,6 +1,7 @@
 //! Columns a check constraint restricts to literals, shared by the rules that
 //! read such a column as a closed set or as pinned to one value.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::predicate::{conjuncts, unwrapped};
 use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
@@ -240,23 +241,24 @@ pub(crate) fn same_identity<DB: DatabaseLike>(
 /// The values every row of its table holds `column` to, the expression it is
 /// generated as or the values [`checked_values`] reads.
 pub(crate) fn held_values<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    truths: Truths<'a, DB>,
     column: &'a DB::Column,
 ) -> Result<Option<Vec<&'a Expr>>, LookupError> {
     if let Some(expression) = column.generation_expression() {
         return Ok(Some(vec![expression]));
     }
-    checked_values(database, column)
+    checked_values(truths, column)
 }
 
 /// The values a column no row may hold `NULL` in is held to by a top-level
 /// conjunct of a validated check, `=` one value or `IN` a list of values,
 /// those of the first such check.
 pub(crate) fn checked_values<'a, DB: DatabaseLike>(
-    database: &'a DB,
+    truths: Truths<'a, DB>,
     column: &'a DB::Column,
 ) -> Result<Option<Vec<&'a Expr>>, LookupError> {
-    if may_hold_null(database, column)? {
+    let database = truths.database();
+    if may_hold_null(truths, column)? {
         return Ok(None);
     }
     let stored = column.stored_column_name();

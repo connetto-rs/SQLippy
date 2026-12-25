@@ -1,6 +1,7 @@
 //! Submodule providing the rules that report comparisons of PostgreSQL
 //! geometric values.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
@@ -338,11 +339,12 @@ impl TypedFinder for Judged {
 
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
+        let database = truths.database();
         Ok(comparisons(database, context, node, *self)?
             .into_iter()
             .map(|(_, finding)| finding)

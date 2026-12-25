@@ -4,6 +4,7 @@
 //! each output reaches when PostgreSQL pulls the relation up into the query
 //! reading it.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::syntax::unnest;
 use std::{
     borrow::Cow,
@@ -245,6 +246,7 @@ impl<'p, 'q> Place<'p, 'q> {
 /// Reads the rows relations yield against a database.
 pub(crate) struct Reader<'q, DB: DatabaseLike> {
     database: &'q DB,
+    truths: Truths<'q, DB>,
     /// How each outermost query read so far reads its `WITH` items, by the
     /// query's address.
     uses: RefCell<HashMap<*const Query, HashMap<*const Query, ItemUse>>>,
@@ -259,9 +261,11 @@ pub(crate) struct Reader<'q, DB: DatabaseLike> {
 type Source<'q, DB> = (Option<&'q Ident>, Option<Rows<'q, DB>>);
 
 impl<'q, DB: DatabaseLike> Reader<'q, DB> {
-    pub(crate) fn new(database: &'q DB) -> Self {
+    pub(crate) fn new(truths: Truths<'q, DB>) -> Self {
+        let database = truths.database();
         Self {
             database,
+            truths,
             uses: RefCell::new(HashMap::new()),
             contexts: RefCell::new(HashMap::new()),
         }
@@ -325,7 +329,7 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
     /// The rows of the stored `table`, keyed by its equality keys.
     fn table(&self, table: &'q DB::Table) -> Result<Rows<'q, DB>, LookupError> {
         let columns: Vec<&DB::Column> = table.columns(self.database)?.collect();
-        let keys = equality_keys(self.database, table)?
+        let keys = equality_keys(self.truths, table)?
             .into_iter()
             .filter_map(|key| {
                 key.iter()

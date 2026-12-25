@@ -1,5 +1,6 @@
 //! Submodule providing the `SelfGrantingWrite` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     structs::{ExpressionContext, ExpressionScope, IdentifierCase},
@@ -53,14 +54,15 @@ impl<'db, DB: DatabaseLike> CheckedRow<'db, DB> {
     /// The checked row of `table`, whose scope columns sit at
     /// `scope_positions`.
     fn new(
-        database: &'db DB,
+        truths: Truths<'db, DB>,
         table: &'db DB::Table,
         scope_positions: &[usize],
     ) -> Result<Self, LookupError> {
+        let database = truths.database();
         let columns: Vec<&DB::Column> = table.columns(database)?.collect();
         let mut never_null = Vec::with_capacity(columns.len());
         for column in &columns {
-            never_null.push(!may_hold_null(database, *column)?);
+            never_null.push(!may_hold_null(truths, *column)?);
         }
         let mut relevant = vec![false; columns.len()];
         for &position in scope_positions {
@@ -396,6 +398,7 @@ impl<DB: DatabaseLike> SchemaRule for SelfGrantingWrite<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let deployment = reporter.deployment();
         let scopes = authority_columns(database, deployment)?.scopes;
         let tables = database
@@ -412,12 +415,12 @@ impl<DB: DatabaseLike> SchemaRule for SelfGrantingWrite<DB> {
             if scope_positions.is_empty() {
                 continue;
             }
-            let row = CheckedRow::new(database, table, &scope_positions)?;
+            let row = CheckedRow::new(truths, table, &scope_positions)?;
             let (restrictive, permissive): (Vec<&DB::Policy>, Vec<&DB::Policy>) = table
                 .policies(database)?
                 .partition(|policy| policy.policy_type() == CreatePolicyType::Restrictive);
             for policy in permissive {
-                let judge = CredentialJudge::new(database, policy, deployment);
+                let judge = CredentialJudge::new(truths, policy, deployment);
                 let roles = policy_roles(database, policy);
                 let mut sites: Vec<PolicySite<DB>> = Vec::new();
                 let mut free: Vec<&str> = Vec::new();
@@ -444,7 +447,7 @@ impl<DB: DatabaseLike> SchemaRule for SelfGrantingWrite<DB> {
                             {
                                 continue;
                             }
-                            let guard_judge = CredentialJudge::new(database, guard, deployment);
+                            let guard_judge = CredentialJudge::new(truths, guard, deployment);
                             for check in applied(database, guard, command)? {
                                 if check.stage == Stage::Check {
                                     bound = row.conjoin(

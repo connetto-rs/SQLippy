@@ -390,9 +390,10 @@ impl<DB: DatabaseLike> ColumnRule for NonFiniteNumberAllowed<DB> {
         column: &<Self::Database as DatabaseLike>::Column,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let mut values = Vec::new();
         for value in admitted(database, column)? {
-            let refused_through_references = holds_through_references(database, column, |held| {
+            let refused_through_references = holds_through_references(truths, column, |held| {
                 Ok(!admitted(database, held)?.contains(&value))
             })?;
             if !refused_through_references {

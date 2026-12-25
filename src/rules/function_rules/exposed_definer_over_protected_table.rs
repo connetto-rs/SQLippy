@@ -1,5 +1,6 @@
 //! Submodule providing the `ExposedDefinerOverProtectedTable` rule.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::predicate::{conjuncts, disjuncts, is_column_reference, unwrapped};
 use sqlparser_expr_eval::{
     CallCoercions, CallResolution as ResolvedCall, Coercion, CoercionStep, Context, Evaluation,
@@ -29,7 +30,7 @@ use sql_traits::{
         Assumption, CallResolution, CastHandle, CatalogType, ColumnBinding, ColumnDefinition,
         ExpressionContext, ExpressionScope, ExpressionTruth, FunctionHandle, FunctionResultType,
         IdentifierCase, OperandType, Outcomes, Raising, RowStatement, RowVersion, TargetName,
-        TriggerEnablement, TruthMemo, TypeCategory, WrittenCall,
+        TriggerEnablement, TypeCategory, WrittenCall,
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
@@ -507,6 +508,7 @@ impl<DB: DatabaseLike> FunctionRule for ExposedDefinerOverProtectedTable<DB> {
         function: &<Self::Database as DatabaseLike>::Function,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if function.security_mode() != FunctionSecurity::Definer {
             return Ok(());
         }
@@ -539,7 +541,7 @@ impl<DB: DatabaseLike> FunctionRule for ExposedDefinerOverProtectedTable<DB> {
                     }
                 }
                 if (protected.is_empty() && unreadable.is_none())
-                    || Confinement::new(database, reporter.deployment(), function)?
+                    || Confinement::new(truths, reporter.deployment(), function)?
                         .confines(function)?
                 {
                     return Ok(());
@@ -632,6 +634,7 @@ fn protected_reach<'db, DB: DatabaseLike>(
 /// row-level security that their own `SELECT` policies show them.
 struct Confinement<'a, DB: DatabaseLike> {
     database: &'a DB,
+    truths: Truths<'a, DB>,
     deployment: &'a Deployment,
     /// The roles the function runs for, `None` standing for `PUBLIC`.
     callers: Vec<Option<&'a DB::Role>>,
@@ -657,8 +660,6 @@ struct Confinement<'a, DB: DatabaseLike> {
     /// What a test [`Body::entails`] reads evaluates to, by the table and
     /// the test.
     tests: RefCell<HashMap<(*const DB::Table, Expr), ExpressionTruth>>,
-    /// The guarantees the reads of [`Body::entails`] seeded.
-    truth_memo: TruthMemo<'a>,
     /// Whether one set lies within another, by the two sets.
     within: RefCell<HashMap<(Expr, Expr), bool>>,
     /// Whether a policy term admits every row, by the table and the term.
@@ -686,10 +687,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// and `PUBLIC` while it is [opened to it](opened_to_public), else the
     /// declared roles granted `EXECUTE`.
     fn new(
-        database: &'a DB,
+        truths: Truths<'a, DB>,
         deployment: &'a Deployment,
         function: &'a DB::Function,
     ) -> Result<Self, LookupError> {
+        let database = truths.database();
         let callers = if opened_to_public(database, function)? {
             client_roles(database, deployment)
                 .into_iter()
@@ -703,6 +705,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         Ok(Self {
             database,
+            truths,
             deployment,
             callers,
             proving: Vec::new(),
@@ -713,7 +716,6 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             exposed: function,
             released: Cell::new(None),
             tests: RefCell::default(),
-            truth_memo: TruthMemo::new(),
             within: RefCell::default(),
             tautologies: RefCell::default(),
             nullable: RefCell::default(),
@@ -730,7 +732,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if let Some(&nullable) = self.nullable.borrow().get(&key) {
             return Ok(nullable);
         }
-        let nullable = may_hold_null(self.database, column)?;
+        let nullable = may_hold_null(self.truths, column)?;
         self.nullable.borrow_mut().insert(key, nullable);
         Ok(nullable)
     }
@@ -745,7 +747,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if let Some(&bound) = self.bound.borrow().get(&key) {
             return Ok(bound);
         }
-        let bound = binds(self.database, foreign_key, column)?;
+        let bound = binds(self.truths, foreign_key, column)?;
         self.bound.borrow_mut().insert(key, bound);
         Ok(bound)
     }
@@ -757,7 +759,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if let Some(pinned) = self.pinned.borrow().get(&key) {
             return Ok(pinned.clone());
         }
-        let pinned = match held_values(self.database, column)? {
+        let pinned = match held_values(self.truths, column)? {
             Some(values) => pin(self.database, column, &values)?,
             None => None,
         };
@@ -927,11 +929,11 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
         }
         for column in &keyed.columns {
-            if may_hold_null(database, column)? {
+            if may_hold_null(self.truths, column)? {
                 return Ok(None);
             }
         }
-        if !unique_within(database, keyed.table, &keyed.columns)? {
+        if !unique_within(self.truths, keyed.table, &keyed.columns)? {
             return Ok(None);
         }
         let callees = match function.referenced_functions(database) {
@@ -1930,7 +1932,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             let Some(column) = column_named(database, table, name)? else {
                 return Ok(false);
             };
-            refused.push(!may_hold_null(database, column)?);
+            refused.push(!may_hold_null(self.confinement.truths, column)?);
         }
         let existing_row = RowOf {
             body: self,
@@ -1957,7 +1959,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             for reading in self.confinement.readings(*caller, table, filter, assigned) {
                 let writes_no_row =
                     reading.read
-                        && (is_contradiction(database, table, &reading.filter)?
+                        && (is_contradiction(self.confinement.truths, table, &reading.filter)?
                             || reading.assigned.iter().zip(&refused).any(
                                 |((_, value), refused)| {
                                     *refused && matches!(literal(value), Some(Value::Null))
@@ -2033,7 +2035,7 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         if let Some(&tautology) = self.confinement.tautologies.borrow().get(&key) {
             return Ok(tautology);
         }
-        let tautology = is_tautology(self.confinement.database, table, condition)?;
+        let tautology = is_tautology(self.confinement.truths, table, condition)?;
         self.confinement
             .tautologies
             .borrow_mut()
@@ -2221,7 +2223,6 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         case: &[Expr],
         base: &[Assumption<'_, DB>],
     ) -> Result<bool, LookupError> {
-        let database = self.confinement.database;
         let mut tests = Vec::new();
         opaque_tests(goal, &mut tests);
         let in_goal = tests.len();
@@ -2246,13 +2247,14 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
             values.push(taken);
         }
         let unknown: Vec<(&Expr, Option<bool>)> = tests.iter().map(|test| (test, None)).collect();
-        if table
-            .truth_under_memoized(
-                database,
+        if self
+            .confinement
+            .truths
+            .truth_under(
+                table,
                 &settled(goal, &unknown),
                 IdentifierCase::AsWritten,
                 base,
-                &self.confinement.truth_memo,
             )?
             .raising
             != Raising::Never
@@ -2294,12 +2296,11 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
                     expression,
                     outcomes: Outcomes::TRUE,
                 }));
-                let truth = table.truth_under_memoized(
-                    database,
+                let truth = self.confinement.truths.truth_under(
+                    table,
                     &remaining,
                     IdentifierCase::AsWritten,
                     &assumptions,
-                    &self.confinement.truth_memo,
                 )?;
                 if unsettled > ENTAILED_CASES
                     || truth.raising != Raising::Never
@@ -2334,13 +2335,10 @@ impl<DB: DatabaseLike> Body<'_, '_, DB> {
         if let Some(&truth) = self.confinement.tests.borrow().get(&key) {
             return Ok(truth);
         }
-        let truth = table.truth_under_memoized(
-            self.confinement.database,
-            test,
-            IdentifierCase::AsWritten,
-            base,
-            &self.confinement.truth_memo,
-        )?;
+        let truth =
+            self.confinement
+                .truths
+                .truth_under(table, test, IdentifierCase::AsWritten, base)?;
         self.confinement.tests.borrow_mut().insert(key, truth);
         Ok(truth)
     }
@@ -3829,7 +3827,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
             |condition| self.found_select(condition, &filters.owners, true),
         )?;
         equalities.follow_keys(
-            self.body.confinement.database,
+            self.body.confinement.truths,
             &self.stored_relations(filters)?,
         )?;
         let mut conditions = Vec::new();
@@ -6345,9 +6343,10 @@ impl<'r> Equalities<'r> {
     /// every row of its stored table under its own column names.
     fn follow_keys<DB: DatabaseLike>(
         &mut self,
-        database: &'r DB,
+        truths: Truths<'r, DB>,
         relations: &[(&TableFactor, &'r DB::Table)],
     ) -> Result<(), LookupError> {
+        let database = truths.database();
         let mut changed = true;
         while changed {
             changed = false;
@@ -6358,7 +6357,7 @@ impl<'r> Equalities<'r> {
                         continue;
                     }
                     let pairs = key_pairs(database, foreign_key)?;
-                    let keys = equality_keys(database, referenced_table)?;
+                    let keys = equality_keys(truths, referenced_table)?;
                     for &(referenced, _) in relations
                         .iter()
                         .filter(|(_, table)| ptr::eq(*table, referenced_table))
@@ -6388,7 +6387,7 @@ impl<'r> Equalities<'r> {
                                 })
                         };
                         if !keys.iter().any(|key| key.iter().all(covered))
-                            || !binds(database, foreign_key, bound)?
+                            || !binds(truths, foreign_key, bound)?
                         {
                             continue;
                         }
@@ -7421,7 +7420,7 @@ fn walked_key<'a, DB: DatabaseLike>(
     tested: &'a DB::Column,
 ) -> Result<Option<KeptRow<'a, DB>>, LookupError> {
     let database = confinement.database;
-    if unique_within(database, table, slice::from_ref(&tested))?
+    if unique_within(confinement.truths, table, slice::from_ref(&tested))?
         && let Some(kept) = kept_columns(confinement, walk, table, tested)?
     {
         return Ok(Some(KeptRow {
@@ -7446,7 +7445,7 @@ fn walked_key<'a, DB: DatabaseLike>(
             continue;
         };
         if !confinement.binds(foreign_key, tested)?
-            || !unique_within(database, referenced, slice::from_ref(&key))?
+            || !unique_within(confinement.truths, referenced, slice::from_ref(&key))?
         {
             continue;
         }
@@ -7701,12 +7700,13 @@ fn walked_test(condition: &Expr) -> Option<Walked<'_>> {
 /// Whether `columns` hold a unique key of `table`, so that at most one row
 /// holds the values they take.
 fn unique_within<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     columns: &[&DB::Column],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     Ok(no_inheritors(database, table)?
-        && equality_keys(database, table)?
+        && equality_keys(truths, table)?
             .iter()
             .any(|key| key.iter().all(|column| columns.contains(column))))
 }
@@ -7730,7 +7730,7 @@ fn carried_conditions<'a, DB: DatabaseLike>(
 ) -> Result<Vec<Expr>, LookupError> {
     let database = confinement.database;
     let sources = drawn.columns.as_slice();
-    let unique = unique_within(database, table, columns)?;
+    let unique = unique_within(confinement.truths, table, columns)?;
     if unique && sources == columns {
         return Ok(conditions.to_vec());
     }
@@ -7831,7 +7831,7 @@ fn discriminators<'a, DB: DatabaseLike>(
         for held in table.columns(database)? {
             fixed.extend(confinement.pinned(held)?);
         }
-        if unique_within(database, table, slice::from_ref(&column))? {
+        if unique_within(confinement.truths, table, slice::from_ref(&column))? {
             pinned.extend(fixed.iter().map(|(fixed_column, values)| Pinned {
                 table,
                 keyed: column.column_name().to_owned(),

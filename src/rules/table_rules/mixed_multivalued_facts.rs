@@ -1,5 +1,6 @@
 //! Submodule providing the `MixedMultivaluedFacts` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, TableLike},
@@ -112,11 +113,12 @@ impl<DB: DatabaseLike> Participant<'_, DB> {
 /// Whether one unique key of `table` holds all of its `width` columns and no
 /// narrower unique key exists, so no column is a fact about part of the key.
 fn is_all_key<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     width: usize,
 ) -> Result<bool, LookupError> {
-    let mut keys = indexed_keys(database, table)?;
+    let database = truths.database();
+    let mut keys = indexed_keys(truths, table)?;
     keys.push(table.primary_key_columns(database)?.collect());
     let mut whole = false;
     for mut key in keys.into_iter().filter(|key| !key.is_empty()) {
@@ -141,7 +143,7 @@ fn enumerate(items: &[String]) -> String {
 /// on a unique key of the table it references. Of columns fixing each other,
 /// the first stays.
 fn uncopied<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     references: &[Reference<'db, DB>],
     columns: Vec<&'db DB::Column>,
     tenant: &[&'db DB::Column],
@@ -159,7 +161,7 @@ fn uncopied<'db, DB: DatabaseLike>(
             .copied()
             .filter(|other| *other != column)
             .collect();
-        if determined_by(database, references, &others)?.contains(&column) {
+        if determined_by(truths, references, &others)?.contains(&column) {
             kept.remove(position);
         } else {
             position += 1;
@@ -178,13 +180,13 @@ impl<DB: DatabaseLike> TableRule for MixedMultivaluedFacts<DB> {
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
         let columns: Vec<&DB::Column> = table.columns(database)?.collect();
-        if columns.len() < 3 || !is_all_key(database, table, columns.len())? {
+        if columns.len() < 3 || !is_all_key(reporter.truths(), table, columns.len())? {
             return Ok(());
         }
         let deployment = reporter.deployment();
         let tenant = tenant_columns(database, deployment, table)?.unwrap_or_default();
         let references = table_references(database, deployment, table)?;
-        let kept = uncopied(database, &references, columns, &tenant)?;
+        let kept = uncopied(reporter.truths(), &references, columns, &tenant)?;
         let mut foreign_keys: Vec<Vec<&DB::Column>> = Vec::new();
         for reference in &references {
             let mut held: Vec<&DB::Column> = reference

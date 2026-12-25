@@ -1,5 +1,6 @@
 //! Submodule providing the `ImplicitPrecedence` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{convert::Infallible, fmt, ops::ControlFlow};
 
@@ -446,7 +447,7 @@ struct Finder;
 impl ExpressionFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
         let mut groupings = Groupings::default();
@@ -480,10 +481,10 @@ impl<DB: DatabaseLike> QueryRule for ImplicitPrecedence<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&Finder, database, statement, reporter)
+        check_statement(&Finder, statement, reporter)
     }
 }

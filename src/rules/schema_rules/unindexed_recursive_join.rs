@@ -1,5 +1,6 @@
 //! Submodule providing the `UnindexedRecursiveJoin` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::borrow::Cow;
 
@@ -81,16 +82,17 @@ fn judge_leaves<'q, DB: DatabaseLike>(
 /// The unindexed recursive joins of `node`, resolving walked relations on
 /// `path`, or on the database's search path when `None`.
 fn unindexed<DB: DatabaseLike, V: Walk + ?Sized>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<Vec<(String, String)>, LookupError> {
+    let database = truths.database();
     let mut found = Vec::new();
     scoped_recursive_items(node, |item, recursive, items, root| {
         let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let rows = Reader::new(database).factor(factor, Place::new(items, path, root))?;
+        let rows = Reader::new(truths).factor(factor, Place::new(items, path, root))?;
         let Some(rows) = rows else {
             return Ok(());
         };
@@ -149,19 +151,20 @@ fn unindexed<DB: DatabaseLike, V: Walk + ?Sized>(
 impl ExpressionFinder for UnindexedJoins {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        unindexed(database, node, None)
+        unindexed(truths, node, None)
     }
 
     fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         function: &DB::Function,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        unindexed(database, node, function.search_path(database)?.as_deref())
+        let database = truths.database();
+        unindexed(truths, node, function.search_path(database)?.as_deref())
     }
 
     fn problem(&self) -> &'static str {
@@ -269,10 +272,10 @@ impl<DB: DatabaseLike> QueryRule for UnindexedRecursiveJoin<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&UnindexedJoins, database, statement, reporter)
+        check_statement(&UnindexedJoins, statement, reporter)
     }
 }

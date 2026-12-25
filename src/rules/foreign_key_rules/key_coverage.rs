@@ -101,13 +101,14 @@ impl<DB: DatabaseLike> ForeignKeyRule for NullableCompositeForeignKey<DB> {
         foreign_key: &<Self::Database as DatabaseLike>::ForeignKey,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !foreign_key.is_enforced(database)
             || Engine::of(database) == Engine::PostgreSql && foreign_key.match_full(database)
         {
             return Ok(());
         }
-        let nullable = nullable_host_columns(database, foreign_key)?;
-        if null_together(database, foreign_key.host_table(database), &nullable)? {
+        let nullable = nullable_host_columns(truths, foreign_key)?;
+        if null_together(truths, foreign_key.host_table(database), &nullable)? {
             return Ok(());
         }
         let host = foreign_key.host_table(database).table_name();
@@ -223,6 +224,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for UnindexedForeignKey<DB> {
         foreign_key: &<Self::Database as DatabaseLike>::ForeignKey,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !foreign_key.is_enforced(database) {
             return Ok(());
         }
@@ -232,7 +234,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for UnindexedForeignKey<DB> {
             .zip(foreign_key.referenced_columns(database)?)
             .collect();
         let columns: Vec<&DB::Column> = pairs.iter().map(|(column, _)| *column).collect();
-        let referenced_keys = indexed_keys(database, foreign_key.referenced_table(database)?)?;
+        let referenced_keys = indexed_keys(truths, foreign_key.referenced_table(database)?)?;
         let serves = |run: &[&DB::Column]| {
             columns.iter().all(|column| run.contains(column))
                 || referenced_keys.iter().any(|key| {
@@ -253,7 +255,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for UnindexedForeignKey<DB> {
                 return Ok(());
             }
         }
-        for key in indexed_keys(database, host)? {
+        for key in indexed_keys(truths, host)? {
             if key.iter().all(|column| columns.contains(column)) {
                 return Ok(());
             }

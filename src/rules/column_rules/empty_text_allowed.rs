@@ -123,9 +123,10 @@ impl<DB: DatabaseLike> ColumnRule for EmptyTextAllowed<DB> {
         column: &<Self::Database as DatabaseLike>::Column,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let regex_function = reporter.deployment().regex_function();
         if !column.data_type(database).is_textual(database)
-            || holds_through_references(database, column, |source| {
+            || holds_through_references(truths, column, |source| {
                 Ok(rejects_empty(database, source, regex_function)?
                     || holds_json_document(database, source)?)
             })?

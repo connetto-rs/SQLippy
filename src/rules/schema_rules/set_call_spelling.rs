@@ -1,5 +1,6 @@
 //! Submodule providing the `SetCallSpelling` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::syntax::unnest;
 use std::ops::ControlFlow;
@@ -213,9 +214,10 @@ struct Finder;
 impl ExpressionFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
+        let database = truths.database();
         let mut spellings = Spellings {
             database,
             found: Vec::new(),
@@ -252,10 +254,10 @@ impl<DB: DatabaseLike> QueryRule for SetCallSpelling<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&Finder, database, statement, reporter)
+        check_statement(&Finder, statement, reporter)
     }
 }

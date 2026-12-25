@@ -1,5 +1,6 @@
 //! Submodule providing the `UnusedCte` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::ops::ControlFlow;
 
@@ -84,7 +85,7 @@ impl Visitor for Unread {
 impl ExpressionFinder for UnusedItems {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
         let mut unread = Unread {
@@ -198,11 +199,6 @@ impl<DB: DatabaseLike> QueryRule for UnusedCte<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(
-            &UnusedItems(Engine::of(database)),
-            database,
-            statement,
-            reporter,
-        )
+        check_statement(&UnusedItems(Engine::of(database)), statement, reporter)
     }
 }

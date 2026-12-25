@@ -1,5 +1,6 @@
 //! Submodule providing the `MixedIntervalUnitComparison` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::{fmt::Display, iter::successors, ops::ControlFlow};
 
@@ -806,11 +807,12 @@ impl TypedFinder for Finder {
 
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         context: &ExpressionContext<'_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
+        let database = truths.database();
         Ok(mixes(database, context, node, |_| ())?
             .into_iter()
             .map(|mix| mix.finding)

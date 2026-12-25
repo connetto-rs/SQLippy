@@ -1,5 +1,6 @@
 //! Submodule providing the `UndeletableReference` rule.
 
+use crate::rules::truth_support::Truths;
 use std::{borrow::Cow, collections::HashSet, ops::ControlFlow};
 
 use sql_traits::{
@@ -258,20 +259,24 @@ fn column_reference<DB: DatabaseLike>(column: &DB::Column) -> Box<Expr> {
 
 /// Whether `expression` may be true on a row of the table of `column`.
 fn may_be_true<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     column: &DB::Column,
     expression: &Expr,
 ) -> Result<bool, LookupError> {
-    Ok(column
-        .table(database)
-        .expression_truth(database, expression, IdentifierCase::AsWritten)?
+    let database = truths.database();
+    Ok(truths
+        .expression_truth(
+            column.table(database),
+            expression,
+            IdentifierCase::AsWritten,
+        )?
         .outcomes
         .truth)
 }
 
 /// Whether a row of the table of `column` may hold `value` there.
 fn may_equal<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     column: &DB::Column,
     value: &Expr,
 ) -> Result<bool, LookupError> {
@@ -280,13 +285,13 @@ fn may_equal<DB: DatabaseLike>(
         op: BinaryOperator::Eq,
         right: Box::new(value.clone()),
     };
-    may_be_true(database, column, &comparison)
+    may_be_true(truths, column, &comparison)
 }
 
 /// Whether every value of `column` that is not `NULL` equals one of
 /// `values`.
 fn confined<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     column: &DB::Column,
     values: &[Expr],
 ) -> Result<bool, LookupError> {
@@ -296,7 +301,7 @@ fn confined<DB: DatabaseLike>(
         negated: true,
         global: false,
     };
-    Ok(!may_be_true(database, column, &outside)?)
+    Ok(!may_be_true(truths, column, &outside)?)
 }
 
 /// Whether no row `cascading` references is a row `foreign_key` may
@@ -304,10 +309,11 @@ fn confined<DB: DatabaseLike>(
 /// keys map, one of the two host columns holds candidate values only, and no
 /// candidate is a value both may hold.
 fn references_disjoint_rows<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     cascading: &DB::ForeignKey,
     foreign_key: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let held = key_pairs(database, foreign_key)?;
     for (cascading_host, referenced) in key_pairs(database, cascading)? {
         let Some(&(held_host, _)) = held.iter().find(|(_, other)| *other == referenced) else {
@@ -315,15 +321,14 @@ fn references_disjoint_rows<DB: DatabaseLike>(
         };
         let values = candidate_values(database, referenced, [cascading_host, held_host])?;
         if values.is_empty()
-            || !(confined(database, cascading_host, &values)?
-                || confined(database, held_host, &values)?)
+            || !(confined(truths, cascading_host, &values)?
+                || confined(truths, held_host, &values)?)
         {
             continue;
         }
         let mut shared = false;
         for value in &values {
-            if may_equal(database, cascading_host, value)? && may_equal(database, held_host, value)?
-            {
+            if may_equal(truths, cascading_host, value)? && may_equal(truths, held_host, value)? {
                 shared = true;
                 break;
             }
@@ -340,15 +345,16 @@ fn references_disjoint_rows<DB: DatabaseLike>(
 /// in must be one of `held`, unless `cascading` is `MATCH FULL` and shares
 /// one, which keeps the rest from being `NULL` too.
 fn holds_every_row<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     cascading: &DB::ForeignKey,
     held: &[&DB::Column],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let (mut shares, mut uncovered) = (false, false);
     for column in cascading.host_columns(database)? {
         if held.contains(&column) {
             shares = true;
-        } else if may_hold_null(database, column)? {
+        } else if may_hold_null(truths, column)? {
             uncovered = true;
         }
     }
@@ -364,12 +370,13 @@ fn holds_every_row<DB: DatabaseLike>(
 /// `child` cascades from directly, no row `foreign_key` may reference, and
 /// its deletion cascades into no other row of `parent`.
 fn may_delete_ancestor<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     role: Option<&DB::Role>,
     parent: &DB::Table,
     child: &DB::Table,
     foreign_key: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let (excluded, cyclic) = if foreign_key.deferral(database).is_deferrable() {
         (Vec::new(), false)
     } else {
@@ -392,7 +399,7 @@ fn may_delete_ancestor<DB: DatabaseLike>(
         for cascading in table.foreign_keys(database)? {
             if !cascading.is_enforced(database)
                 || cascading.on_delete(database) != ReferentialAction::Cascade
-                || !holds_every_row(database, cascading, held)?
+                || !holds_every_row(truths, cascading, held)?
             {
                 continue;
             }
@@ -402,7 +409,7 @@ fn may_delete_ancestor<DB: DatabaseLike>(
                     && !(table == child
                         && ancestor == parent
                         && !cyclic
-                        && references_disjoint_rows(database, cascading, foreign_key)?)
+                        && references_disjoint_rows(truths, cascading, foreign_key)?)
             {
                 continue;
             }
@@ -578,22 +585,23 @@ fn clears<DB: DatabaseLike>(
 /// `foreign_key` holds before deleting from `parent`, as far as the source
 /// can tell.
 fn may_clear<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     role: Option<&DB::Role>,
     parent: &DB::Table,
     child: &DB::Table,
     foreign_key: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let possible = child.possible_privileges(acting(role), database)?;
     if possible.delete {
         return Ok(true);
     }
     for column in foreign_key.host_columns(database)? {
-        if may_hold_null(database, column)? && possible.update.on_column(column) {
+        if may_hold_null(truths, column)? && possible.update.on_column(column) {
             return Ok(true);
         }
     }
-    if may_delete_ancestor(database, role, parent, child, foreign_key)? {
+    if may_delete_ancestor(truths, role, parent, child, foreign_key)? {
         return Ok(true);
     }
     let functions = database
@@ -632,6 +640,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for UndeletableReference<DB> {
         foreign_key: &<Self::Database as DatabaseLike>::ForeignKey,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !foreign_key.is_enforced(database)
             || foreign_key.on_delete(database) != ReferentialAction::NoAction
         {
@@ -650,7 +659,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for UndeletableReference<DB> {
         }
         let mut blocked = Vec::new();
         for (name, role) in deleting {
-            if !may_clear(database, role, parent, child, foreign_key)? {
+            if !may_clear(truths, role, parent, child, foreign_key)? {
                 blocked.push(name);
             }
         }

@@ -123,15 +123,14 @@ impl<DB: DatabaseLike> TableRule for RedundantTerm<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let checks = guaranteed_checks(database, table)?;
         let assumed = |own: Option<usize>| assumed(&checks, own);
         let table_name = table.table_name();
         for (position, &(check, _)) in checks.iter().enumerate() {
             let case = database.identifier_case();
             let site = Site::new(
-                |expression, assumptions| {
-                    table.truth_under(database, expression, case, assumptions)
-                },
+                |expression, assumptions| truths.truth_under(table, expression, case, assumptions),
                 assumed(Some(position)),
             );
             let expression = check.expression(database);
@@ -148,7 +147,7 @@ impl<DB: DatabaseLike> TableRule for RedundantTerm<DB> {
         }
         let site = Site::new(
             |expression, assumptions| {
-                table.truth_under(database, expression, IdentifierCase::AsWritten, assumptions)
+                truths.truth_under(table, expression, IdentifierCase::AsWritten, assumptions)
             },
             assumed(None),
         );

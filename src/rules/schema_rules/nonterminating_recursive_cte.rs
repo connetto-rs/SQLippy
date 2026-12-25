@@ -1,5 +1,6 @@
 //! Submodule providing the `NonterminatingRecursiveCte` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::conjuncts;
 use sqlparser_expr_eval::syntax::unnest;
@@ -364,7 +365,7 @@ fn forward(expression: &Expr) -> bool {
 impl ExpressionFinder for UnendingItems {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
         let mut unending = Unending::default();
@@ -476,10 +477,10 @@ impl<DB: DatabaseLike> QueryRule for NonterminatingRecursiveCte<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&UnendingItems, database, statement, reporter)
+        check_statement(&UnendingItems, statement, reporter)
     }
 }

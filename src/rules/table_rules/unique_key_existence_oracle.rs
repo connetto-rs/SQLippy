@@ -1,5 +1,6 @@
 //! Submodule providing the `UniqueKeyExistenceOracle` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     structs::{ConstraintDeferral, RowStatement, RowVersion},
@@ -164,16 +165,15 @@ impl<DB: DatabaseLike> TableRule for UniqueKeyExistenceOracle<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let kept = kept_keys(database, table)?;
         for key in table.unique_indices(database)? {
-            if let Some(message) = key_message(database, reporter.deployment(), table, key, &kept)?
-            {
+            if let Some(message) = key_message(truths, reporter.deployment(), table, key, &kept)? {
                 reporter.unique_index(key, message, resolution(table.table_name()))?;
             }
         }
         for key in table.indices(database)?.filter(|index| index.is_unique()) {
-            if let Some(message) = key_message(database, reporter.deployment(), table, key, &kept)?
-            {
+            if let Some(message) = key_message(truths, reporter.deployment(), table, key, &kept)? {
                 reporter.index(key, message, resolution(table.table_name()))?;
             }
         }
@@ -192,18 +192,19 @@ fn resolution(name: &str) -> String {
 /// of `table`, over rows they cannot read, or `None` when no role does or
 /// the key is not over plain columns.
 fn key_message<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &'db Deployment,
     table: &'db DB::Table,
     key: &'db I,
     kept: &[Vec<&'db DB::Column>],
 ) -> Result<Option<String>, LookupError> {
+    let database = truths.database();
     if !key.is_simple(database)? {
         return Ok(None);
     }
     let columns: Vec<&DB::Column> = key.columns(database)?.collect();
     let probes = probes(
-        database,
+        truths,
         deployment,
         table,
         &columns,
@@ -286,13 +287,14 @@ pub(super) struct Probe {
 /// that [`verified_columns`] finds every colliding row to share with the
 /// written row is confined with the key.
 pub(super) fn probes<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &'db Deployment,
     table: &'db DB::Table,
     columns: &[&'db DB::Column],
     nulls_distinct: bool,
     kept: &[Vec<&'db DB::Column>],
 ) -> Result<Vec<Probe>, LookupError> {
+    let database = truths.database();
     let contained: Vec<&[&DB::Column]> = kept
         .iter()
         .map(Vec::as_slice)
@@ -309,7 +311,7 @@ pub(super) fn probes<'db, DB: DatabaseLike>(
             .collect();
         Ok::<_, LookupError>(
             Confinement::new(
-                database,
+                truths,
                 deployment,
                 table,
                 names.clone(),
@@ -317,11 +319,11 @@ pub(super) fn probes<'db, DB: DatabaseLike>(
                 names,
                 nulls_distinct,
             )?
-            .with_consumptions(consumptions(database, deployment, table)?)
-            .with_principal_columns(principal_columns(database, deployment, table, &confined)?),
+            .with_consumptions(consumptions(truths, deployment, table)?)
+            .with_principal_columns(principal_columns(truths, deployment, table, &confined)?),
         )
     };
-    let inserted = verified_columns(database, deployment, table, columns, &Writing::Insert)?;
+    let inserted = verified_columns(truths, deployment, table, columns, &Writing::Insert)?;
     let insert_confinement = confinement(&inserted)?;
     let mut probes = Vec::new();
     for (role_name, role) in client_roles(database, deployment) {
@@ -330,7 +332,7 @@ pub(super) fn probes<'db, DB: DatabaseLike>(
             let Some(read) = row_security(database, table, RowStatement::Select, role)? else {
                 continue;
             };
-            if !hides_rows(database, table, role, &read)? {
+            if !hides_rows(truths, table, role, &read)? {
                 continue;
             }
             Some(read)
@@ -338,7 +340,7 @@ pub(super) fn probes<'db, DB: DatabaseLike>(
             None
         };
         let mut commands = Vec::new();
-        if writes_whole_key(database, columns.iter().copied(), &held.insert, false)?
+        if writes_whole_key(truths, columns.iter().copied(), &held.insert, false)?
             && writes_free_key(
                 &insert_confinement,
                 table,
@@ -355,10 +357,10 @@ pub(super) fn probes<'db, DB: DatabaseLike>(
         if !contained
             .iter()
             .any(|kept| kept.iter().all(|column| !held.update.on_column(column)))
-            && writes_whole_key(database, columns.iter().copied(), &held.update, true)?
+            && writes_whole_key(truths, columns.iter().copied(), &held.update, true)?
         {
             let updated = verified_columns(
-                database,
+                truths,
                 deployment,
                 table,
                 columns,

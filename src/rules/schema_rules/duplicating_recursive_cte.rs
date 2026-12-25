@@ -1,5 +1,6 @@
 //! Submodule providing the `DuplicatingRecursiveCte` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use std::borrow::Cow;
 
@@ -93,7 +94,7 @@ fn projection<'q, DB: DatabaseLike>(
 /// The duplicating walks of `node`, resolving walked relations on `path`, or
 /// on the database's search path when `None`.
 fn duplicating<DB: DatabaseLike, V: Walk + ?Sized>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<Vec<(String, String)>, LookupError> {
@@ -105,8 +106,7 @@ fn duplicating<DB: DatabaseLike, V: Walk + ?Sized>(
         let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let Some(rows) = Reader::new(database).factor(factor, Place::new(items, path, root))?
-        else {
+        let Some(rows) = Reader::new(truths).factor(factor, Place::new(items, path, root))? else {
             return Ok(());
         };
         let mut equated = Vec::new();
@@ -175,19 +175,20 @@ fn quoted_names<T: TableLike>(tables: &[&T]) -> String {
 impl ExpressionFinder for DuplicatingItems {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        duplicating(database, node, None)
+        duplicating(truths, node, None)
     }
 
     fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         function: &DB::Function,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
-        duplicating(database, node, function.search_path(database)?.as_deref())
+        let database = truths.database();
+        duplicating(truths, node, function.search_path(database)?.as_deref())
     }
 
     fn problem(&self) -> &'static str {
@@ -309,10 +310,10 @@ impl<DB: DatabaseLike> QueryRule for DuplicatingRecursiveCte<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&DuplicatingItems, database, statement, reporter)
+        check_statement(&DuplicatingItems, statement, reporter)
     }
 }

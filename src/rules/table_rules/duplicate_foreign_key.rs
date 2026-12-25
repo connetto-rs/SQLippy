@@ -2,6 +2,7 @@
 //! foreign key repeating another one, or implied by a wider one, of the same
 //! table.
 
+use crate::rules::truth_support::Truths;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use sql_traits::{
@@ -137,10 +138,11 @@ fn definition<DB: DatabaseLike>(
 fn implies<DB: DatabaseLike>(
     wider: &DB::ForeignKey,
     narrower: &DB::ForeignKey,
-    database: &DB,
+    truths: Truths<'_, DB>,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     if wider.number_of_host_columns(database)? <= narrower.number_of_host_columns(database)?
-        || !checks_every_row_of(database, wider, narrower)?
+        || !checks_every_row_of(truths, wider, narrower)?
     {
         return Ok(false);
     }
@@ -148,7 +150,7 @@ fn implies<DB: DatabaseLike>(
     // `MATCH SIMPLE` key.
     if narrower.match_full(database)
         && !wider.match_full(database)
-        && !nullable_host_columns(database, narrower)?.is_empty()
+        && !nullable_host_columns(truths, narrower)?.is_empty()
     {
         return Ok(false);
     }
@@ -184,6 +186,7 @@ impl<DB: DatabaseLike> TableRule for DuplicateForeignKey<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let table_name = table.table_name();
         let constraints = table.foreign_keys(database)?.collect::<Vec<_>>();
         let mut signatures_with_fks = constraints
@@ -223,7 +226,7 @@ impl<DB: DatabaseLike> TableRule for DuplicateForeignKey<DB> {
 
         for narrower in &constraints {
             for wider in &constraints {
-                if implies(*wider, *narrower, database)? {
+                if implies(*wider, *narrower, truths)? {
                     let narrower_definition = definition(*narrower, database)?;
                     let wider_definition = definition(*wider, database)?;
                     reporter.foreign_key(

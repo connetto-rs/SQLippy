@@ -1,5 +1,6 @@
 //! Keys an `AFTER` row trigger takes out of the set a check admits them from.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference, unwrapped};
 use std::{borrow::Cow, ops::ControlFlow};
 
@@ -42,7 +43,7 @@ use crate::{
 /// A row trigger of the written table that writes the row of another table
 /// each stored key names, for every row a client stores.
 pub(crate) struct Consumption<'db, DB: DatabaseLike> {
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     /// The written table.
     written: &'db DB::Table,
     /// The table whose row the key names.
@@ -96,7 +97,7 @@ impl<DB: DatabaseLike> Consumption<'_, DB> {
         let Some(substituted) = substituted(fact, assignments) else {
             return Ok(false);
         };
-        if !is_contradiction(self.database, self.written, &substituted)? {
+        if !is_contradiction(self.truths, self.written, &substituted)? {
             return Ok(false);
         }
         for guard in guards {
@@ -107,7 +108,7 @@ impl<DB: DatabaseLike> Consumption<'_, DB> {
                     guard.clone(),
                 ))))),
             };
-            if !is_contradiction(self.database, self.table, &skipped)? {
+            if !is_contradiction(self.truths, self.table, &skipped)? {
                 return Ok(false);
             }
         }
@@ -127,10 +128,11 @@ impl<DB: DatabaseLike> Consumption<'_, DB> {
 /// The consumptions of `table`'s triggers whose written rows no client role
 /// can bring back.
 pub(crate) fn consumptions<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &Deployment,
     table: &'db DB::Table,
 ) -> Result<Vec<Consumption<'db, DB>>, LookupError> {
+    let database = truths.database();
     let mut found = Vec::new();
     for trigger in table.triggers(database)? {
         if trigger.timing() != Some(TriggerPeriod::After)
@@ -164,7 +166,7 @@ pub(crate) fn consumptions<'db, DB: DatabaseLike>(
             continue;
         }
         let mut candidates = body.statements.iter().filter_map(|statement| {
-            consumption_of(database, table, function, statement, new_rows.as_deref())
+            consumption_of(truths, table, function, statement, new_rows.as_deref())
                 .map(|(found, runner)| (statement, found, runner))
         });
         let (Some((statement, consumption, runner)), None) = (candidates.next(), candidates.next())
@@ -192,7 +194,7 @@ pub(crate) fn consumptions<'db, DB: DatabaseLike>(
                 .is_none_or(|condition| skips_null_key(condition, false))
             || !always_runs_unless(&block, "new", |run| run == statement, skips_null_key)
             || !reads_every_row(database, runner, consumption.table)?
-            || !stays_written(database, deployment, trigger, &consumption, || {
+            || !stays_written(truths, deployment, trigger, &consumption, || {
                 !body.asserts && new_rows.is_none() && raises_unless_found(&block, statement)
             })?
         {
@@ -223,13 +225,14 @@ fn leaves_key_null(condition: &Expr, holds: bool, keys: &[(String, String)]) -> 
 /// consuming statement, and a statement trigger names the rows by the
 /// stored keys its new transition table `new_rows` holds.
 fn consumption_of<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
     function: &'db DB::Function,
     statement: &Statement,
     new_rows: Option<&str>,
 ) -> Option<(Consumption<'db, DB>, &'db DB::Function)> {
-    if let Some(found) = consuming_statement(database, table, statement, None, new_rows) {
+    let database = truths.database();
+    if let Some(found) = consuming_statement(truths, table, statement, None, new_rows) {
         return Some((found, function));
     }
     if new_rows.is_some() {
@@ -239,7 +242,7 @@ fn consumption_of<'db, DB: DatabaseLike>(
     let [body]: [Statement; 1] = parsed_body_statements(called)?.try_into().ok()?;
     let path = called.search_path(database).ok()?;
     let rewritten = with_arguments(database, called, body, &arguments, path.as_deref())?;
-    let found = consuming_statement(database, table, &rewritten, path.as_deref(), None)?;
+    let found = consuming_statement(truths, table, &rewritten, path.as_deref(), None)?;
     // A strict function skips its body when an argument is `NULL`, which
     // only a `NULL` key may do.
     if called.null_input_behavior() != FunctionCalledOnNull::CalledOnNullInput
@@ -392,12 +395,13 @@ fn with_arguments<DB: DatabaseLike>(
 /// transition table is `new_rows`, each key condition is `column IN (SELECT
 /// key FROM new_rows)` and the values are built from literals.
 fn consuming_statement<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     table: &'db DB::Table,
     statement: &Statement,
     path: Option<&[(Cow<'_, str>, bool)]>,
     new_rows: Option<&str>,
 ) -> Option<Consumption<'db, DB>> {
+    let database = truths.database();
     let (name, selection, assignments) = match statement {
         Statement::Update(Update {
             table:
@@ -454,7 +458,7 @@ fn consuming_statement<'db, DB: DatabaseLike>(
         None => return None,
     };
     Some(Consumption {
-        database,
+        truths,
         written: table,
         table: named,
         keys,
@@ -722,12 +726,13 @@ fn substituted(fact: &Expr, assignments: &[(String, Expr)]) -> Option<Expr> {
 /// trigger raises when its consuming statement changes no row. A function a
 /// client calls that writes the named table is not followed.
 fn stays_written<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     deployment: &Deployment,
     trigger: &DB::Trigger,
     consumption: &Consumption<'_, DB>,
     refuses_missed: impl FnOnce() -> bool,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let named = consumption.table;
     let deletes = matches!(consumption.effect, Effect::Delete);
     for other in named.triggers(database)? {
@@ -798,7 +803,7 @@ fn stays_written<DB: DatabaseLike>(
         return Ok(true);
     }
     // A second row naming the key would stay unconsumed beside the first.
-    let unique = equality_keys(database, named)?.iter().any(|columns| {
+    let unique = equality_keys(truths, named)?.iter().any(|columns| {
         columns
             .iter()
             .all(|column| keys.iter().any(|(_, referenced)| referenced == column))
@@ -806,8 +811,7 @@ fn stays_written<DB: DatabaseLike>(
     if !unique {
         return Ok(false);
     }
-    if !deletes && (!removes || held_while_referenced(database, consumption.written, named, &keys)?)
-    {
+    if !deletes && (!removes || held_while_referenced(truths, consumption.written, named, &keys)?) {
         return Ok(true);
     }
     // A consumption skipping a row deleted under it stores the key beside its reissued row.
@@ -955,11 +959,12 @@ fn shows_found(condition: &Expr, holds: bool) -> bool {
 /// `keys` keeps each row of `named` a stored row references from being
 /// removed while that row stays stored.
 fn held_while_referenced<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     written: &DB::Table,
     named: &DB::Table,
     keys: &[(&DB::Column, &DB::Column)],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let hosts: Vec<&DB::Column> = keys.iter().map(|&(host, _)| host).collect();
     for foreign_key in written.foreign_keys(database)? {
         if foreign_key.referenced_table(database)? != named
@@ -974,7 +979,7 @@ fn held_while_referenced<DB: DatabaseLike>(
         }
         let pairs = key_pairs(database, foreign_key)?;
         if keys.iter().all(|pair| pairs.contains(pair))
-            && checked_whenever_set(database, foreign_key, &hosts)?
+            && checked_whenever_set(truths, foreign_key, &hosts)?
         {
             return Ok(true);
         }

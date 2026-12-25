@@ -173,6 +173,7 @@ impl<DB: DatabaseLike> SchemaRule for BeforeTriggerWritesOtherTable<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for (function, trigger) in triggers_with_functions(database) {
             if !row_trigger(trigger, TriggerPeriod::Before) || !fires_on_insert(trigger) {
                 continue;
@@ -187,7 +188,7 @@ impl<DB: DatabaseLike> SchemaRule for BeforeTriggerWritesOtherTable<DB> {
             };
             let mut parents = Vec::new();
             for foreign_key in table.foreign_keys(database)? {
-                let parent = Parent::new(database, table, foreign_key)?;
+                let parent = Parent::new(truths, table, foreign_key)?;
                 if parent.settled()?
                     && (parent.skip_leaves_reference()? || parent.guarded(false)?)
                 {

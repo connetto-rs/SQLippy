@@ -1,10 +1,11 @@
 //! Submodule providing the `NullableAttributeGroup` rule.
 
+use crate::rules::truth_support::Truths;
 use std::{convert::Infallible, iter, ops::ControlFlow};
 
 use sql_traits::{
     errors::LookupError,
-    structs::{Assumption, IdentifierCase, Outcomes, TruthMemo},
+    structs::{Assumption, IdentifierCase, Outcomes},
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, TableLike},
     utils::walk::walk_expressions,
 };
@@ -112,7 +113,7 @@ struct Rows<'a, DB: DatabaseLike> {
     database: &'a DB,
     table: &'a DB::Table,
     checks: Vec<&'a DB::CheckConstraint>,
-    memo: TruthMemo<'a>,
+    truths: Truths<'a, DB>,
 }
 
 impl<DB: DatabaseLike> Rows<'_, DB> {
@@ -137,13 +138,12 @@ impl<DB: DatabaseLike> Rows<'_, DB> {
             )
             .collect();
         Ok(self
-            .table
-            .truth_under_memoized(
-                self.database,
+            .truths
+            .truth_under(
+                self.table,
                 expression,
                 IdentifierCase::AsWritten,
                 &assumptions,
-                &self.memo,
             )?
             .outcomes)
     }
@@ -268,9 +268,10 @@ fn is_reference<DB: DatabaseLike>(references: &[Reference<'_, DB>], group: &[&DB
 /// schema, each column compatible with the key column it names, so the
 /// group is one identifier of a row that no foreign key checks.
 fn is_identifier<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     group: &[&DB::Column],
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let names: Vec<_> = group
         .iter()
         .map(|column| column.stored_column_name())
@@ -294,7 +295,7 @@ fn is_identifier<DB: DatabaseLike>(
         }
     }
     for table in database.tables() {
-        if indexed_keys(database, table)?.iter().any(|key| {
+        if indexed_keys(truths, table)?.iter().any(|key| {
             key.len() == group.len()
                 && stripped.iter().any(|rest| {
                     group.iter().zip(rest).all(|(column, name)| {
@@ -425,6 +426,7 @@ impl<DB: DatabaseLike> TableRule for NullableAttributeGroup<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let checks = checked_constraints(database, table)?;
         if checks.is_empty() {
             return Ok(());
@@ -435,7 +437,7 @@ impl<DB: DatabaseLike> TableRule for NullableAttributeGroup<DB> {
             database,
             table,
             checks,
-            memo: TruthMemo::new(),
+            truths,
         };
         let mut optional = Vec::new();
         for (&column, linked) in columns.iter().zip(linked) {
@@ -471,7 +473,7 @@ impl<DB: DatabaseLike> TableRule for NullableAttributeGroup<DB> {
                 .filter(|other| other.linked == first.linked && !members.contains(&other.column))
                 .collect();
             if is_reference(&references, &members)
-                || is_identifier(database, &members)?
+                || is_identifier(truths, &members)?
                 || is_arm(&rows, first, &others)?
             {
                 continue;

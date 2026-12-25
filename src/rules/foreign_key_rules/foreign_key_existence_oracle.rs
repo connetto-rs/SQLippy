@@ -1,5 +1,6 @@
 //! Submodule providing the `ForeignKeyExistenceOracle` rule.
 
+use crate::rules::truth_support::Truths;
 use std::borrow::Cow;
 
 use sql_traits::{
@@ -633,6 +634,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
         foreign_key: &<Self::Database as DatabaseLike>::ForeignKey,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         if !foreign_key.is_enforced(database) {
             return Ok(());
         }
@@ -643,7 +645,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
         let child = foreign_key.host_table(database);
         let key_columns: Vec<&DB::Column> = foreign_key.host_columns(database)?.collect();
         let confinement = confinement(
-            database,
+            truths,
             reporter.deployment(),
             foreign_key,
             parent,
@@ -665,7 +667,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
             let Some(read) = row_security(database, parent, RowStatement::Select, role)? else {
                 continue;
             };
-            if !hides_rows(database, parent, role, &read)? {
+            if !hides_rows(truths, parent, role, &read)? {
                 continue;
             }
             let held = child.privileges(acting(role), database)?;
@@ -678,7 +680,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
             if !insert_settled
                 && !covered
                 && let KeyCheck::Meeting(guards) = &insert_check
-                && writes_whole_key(database, key_columns.iter().copied(), &held.insert, false)?
+                && writes_whole_key(truths, key_columns.iter().copied(), &held.insert, false)?
                 && writes_free_key(
                     &confinement,
                     child,
@@ -692,7 +694,7 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
                 commands.push("INSERT");
             }
             if !update_settled
-                && writes_whole_key(database, key_columns.iter().copied(), &held.update, true)?
+                && writes_whole_key(truths, key_columns.iter().copied(), &held.update, true)?
                 && let KeyCheck::Meeting(guards) = key_check(
                     database,
                     foreign_key,
@@ -737,14 +739,15 @@ impl<DB: DatabaseLike> ForeignKeyRule for ForeignKeyExistenceOracle<DB> {
 /// rows of one principal, as [`principal_columns`] decides, and a key into
 /// its own table held to the written row's values.
 fn confinement<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     deployment: &'db Deployment,
     foreign_key: &'db DB::ForeignKey,
     parent: &'db DB::Table,
     key_columns: &[&'db DB::Column],
 ) -> Result<Confinement<'db, DB>, LookupError> {
+    let database = truths.database();
     let referenced_columns: Vec<&DB::Column> = foreign_key.referenced_columns(database)?.collect();
-    let pinned = principal_columns(database, deployment, parent, &referenced_columns)?;
+    let pinned = principal_columns(truths, deployment, parent, &referenced_columns)?;
     let mut principal = Vec::new();
     for (&column, &referenced) in key_columns.iter().zip(&referenced_columns) {
         if pinned.contains(&referenced.stored_column_name())
@@ -755,7 +758,7 @@ fn confinement<'db, DB: DatabaseLike>(
     }
     let child = foreign_key.host_table(database);
     let confinement = Confinement::new(
-        database,
+        truths,
         deployment,
         child,
         key_columns

@@ -102,11 +102,12 @@ impl<DB: DatabaseLike> TableRule for NonminimalBooleanExpression<DB> {
 
     fn check_table(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        report_table(database, table, Shape::KeepsTerms, reporter)
+        let truths = reporter.truths();
+        report_table(truths, table, Shape::KeepsTerms, reporter)
     }
 }
 

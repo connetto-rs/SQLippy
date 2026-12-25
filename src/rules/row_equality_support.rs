@@ -1,6 +1,7 @@
 //! The columns that foreign keys and unique keys force rows known to exist
 //! to hold one value in.
 
+use crate::rules::truth_support::Truths;
 use std::{cell::RefCell, collections::HashMap, ptr, rc::Rc};
 
 use sql_traits::{
@@ -58,6 +59,7 @@ type WrittenReferences<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, bo
 /// and shared by every [`RowEqualities`] reading it.
 pub(crate) struct TableFacts<'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     /// The deployment naming the client roles whose privileges may change a
     /// row before a deferred key checks it.
     deployment: &'db Deployment,
@@ -71,9 +73,11 @@ pub(crate) struct TableFacts<'db, DB: DatabaseLike> {
 
 impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
     /// No answers yet over `database`, deployed as `deployment`.
-    pub(crate) fn new(database: &'db DB, deployment: &'db Deployment) -> Self {
+    pub(crate) fn new(truths: Truths<'db, DB>, deployment: &'db Deployment) -> Self {
+        let database = truths.database();
         Self {
             database,
+            truths,
             deployment,
             forcing: RefCell::new(HashMap::new()),
             keys: RefCell::new(HashMap::new()),
@@ -144,8 +148,9 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             expr: Box::new(quoted(&column.stored_column_name())),
             syntax: IsNullSyntax::IsNull,
         };
-        Ok(!table
-            .truth_under(database, &null, IdentifierCase::AsWritten, &assumptions)?
+        Ok(!self
+            .truths
+            .truth_under(table, &null, IdentifierCase::AsWritten, &assumptions)?
             .outcomes
             .truth)
     }
@@ -181,7 +186,7 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             return Ok(Rc::clone(keys));
         }
         let keys: Rc<[Key<'db, DB>]> = if no_inheritors(self.database, table)? {
-            equality_keys(self.database, table)?.into()
+            equality_keys(self.truths, table)?.into()
         } else {
             Rc::from([])
         };
@@ -304,7 +309,7 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             return Ok(*written);
         }
         let parent = Parent::new(
-            self.database,
+            self.truths,
             foreign_key.host_table(self.database),
             foreign_key,
         )?;

@@ -1,5 +1,6 @@
 //! Submodule providing the `InnerJoinNullableForeignKey` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::{conjuncts, is_column_reference};
 use sqlparser_expr_eval::{
@@ -144,11 +145,11 @@ impl<DB: DatabaseLike> QueryRule for InnerJoinNullableForeignKey<DB> {
 
     fn check_statement(
         &self,
-        database: &Self::Database,
+        _database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&InnerJoins, database, statement, reporter)
+        check_statement(&InnerJoins, statement, reporter)
     }
 }
 
@@ -158,11 +159,13 @@ struct InnerJoins;
 impl ExpressionFinder for InnerJoins {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
+        let database = truths.database();
         let mut roots = Roots {
             database,
+            truths,
             views: Vec::new(),
             found: Vec::new(),
             depth: 0,
@@ -251,10 +254,11 @@ struct Facts<'db, DB: DatabaseLike> {
 impl<'db, DB: DatabaseLike> Facts<'db, DB> {
     /// The facts of `root`, whose nodes `types` resolves.
     fn of(
-        database: &'db DB,
+        truths: Truths<'db, DB>,
         types: &ExpressionContext<'_, 'db, DB>,
         root: &Query,
     ) -> Result<Self, LookupError> {
+        let database = truths.database();
         let scope = ColumnScope::from_query(root, database, IdentifierCase::Folded)?;
         let mut collect = Collect {
             database,
@@ -630,6 +634,7 @@ const FOLLOWED_RELATIONS: usize = 16;
 /// of each.
 struct Roots<'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     /// The facts of each view definition followed so far.
     views: Vec<(*const Query, Rc<Facts<'db, DB>>)>,
     found: Vec<(String, String)>,
@@ -643,7 +648,7 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
     /// an `UPDATE` or `DELETE` when `target` holds.
     fn inspect(&mut self, root: &Query, target: bool) -> Result<(), LookupError> {
         let types = ExpressionContext::new(root, self.database, IdentifierCase::Folded)?;
-        let facts = Facts::of(self.database, &types, root)?;
+        let facts = Facts::of(self.truths, &types, root)?;
         let target = match root.body.as_ref() {
             SetExpr::Select(select) if target => select.from.first().map(ptr::from_ref),
             _ => None,
@@ -667,7 +672,7 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
             return Ok(Rc::clone(facts));
         }
         let types = ExpressionContext::new(definition, self.database, IdentifierCase::Folded)?;
-        let facts = Rc::new(Facts::of(self.database, &types, definition)?);
+        let facts = Rc::new(Facts::of(self.truths, &types, definition)?);
         self.views
             .push((ptr::from_ref(definition), Rc::clone(&facts)));
         Ok(facts)
@@ -716,7 +721,7 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
                         _ => None,
                     })
                     .collect();
-                return Ok(if may_hold_null_where(self.database, column, &filters)? {
+                return Ok(if may_hold_null_where(self.truths, column, &filters)? {
                     Judgment::Stored
                 } else {
                     Judgment::NotNull
@@ -1216,7 +1221,7 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
                     .judge(facts, host.entry, skip, site, FOLLOWED_RELATIONS)?;
                 if match judged {
                     Judgment::Nullable => true,
-                    Judgment::Stored => !forced(database, foreign_key)?,
+                    Judgment::Stored => !forced(self.roots.truths, foreign_key)?,
                     Judgment::NotNull | Judgment::Unknown => false,
                 } {
                     nullable.push(format!("`{}`", host.text));
@@ -1263,15 +1268,16 @@ impl<DB: DatabaseLike> Visitor for Joins<'_, '_, '_, '_, DB> {
 /// Whether `foreign_key` holds every referencing column non-null, which a
 /// validated `MATCH FULL` key with a column that cannot hold `NULL` does.
 fn forced<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     foreign_key: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     if foreign_key.match_full(database)
         && foreign_key.is_enforced(database)
         && foreign_key.is_validated(database)?
     {
         for host in foreign_key.host_columns(database)? {
-            if !may_hold_null(database, host)? {
+            if !may_hold_null(truths, host)? {
                 return Ok(true);
             }
         }

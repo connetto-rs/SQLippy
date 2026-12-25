@@ -1,5 +1,6 @@
 //! Submodule providing the `NilUuidSentinel` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::conjuncts;
 use std::{convert::Infallible, ops::ControlFlow};
@@ -344,7 +345,7 @@ struct Finder(Engine);
 impl ExpressionFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         node: &V,
     ) -> Result<Vec<(String, String)>, LookupError> {
         Ok(sentinel_tests(node, self.0, Vec::new()))
@@ -354,7 +355,7 @@ impl ExpressionFinder for Finder {
     /// the sentinel out of the stored rows.
     fn find_in_check<DB: DatabaseLike>(
         &self,
-        _database: &DB,
+        _truths: Truths<'_, DB>,
         expression: &Expr,
     ) -> Result<Vec<(String, String)>, LookupError> {
         let exempt = conjuncts(expression)
@@ -399,6 +400,6 @@ impl<DB: DatabaseLike> QueryRule for NilUuidSentinel<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&Finder(Engine::of(database)), database, statement, reporter)
+        check_statement(&Finder(Engine::of(database)), statement, reporter)
     }
 }

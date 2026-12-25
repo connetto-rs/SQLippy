@@ -98,6 +98,7 @@ impl<DB: DatabaseLike> ColumnRule for BooleanStateWithoutTime<DB> {
         column: &<Self::Database as DatabaseLike>::Column,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let vocabularies = reporter.deployment().vocabularies();
         let Some(event) = lifecycle_event(vocabularies, column.column_name()) else {
             return Ok(());
@@ -107,7 +108,7 @@ impl<DB: DatabaseLike> ColumnRule for BooleanStateWithoutTime<DB> {
         {
             return Ok(());
         }
-        if holds_through_references(database, column, |source| {
+        if holds_through_references(truths, column, |source| {
             Ok(!names_untimed_event(database, vocabularies, source)?)
         })? {
             return Ok(());

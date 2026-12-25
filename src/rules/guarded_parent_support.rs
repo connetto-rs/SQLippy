@@ -4,6 +4,7 @@
 //! refuses at commit while no subtype row holds its key, or which a subtype
 //! row holds the key of whenever an `ON CONFLICT` clause skips the insert.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::predicate::conjuncts;
 use std::borrow::Cow;
@@ -53,6 +54,7 @@ struct Pinned<'db, DB: DatabaseLike> {
 /// A subtype table's foreign key and the parent table it references.
 pub(crate) struct Parent<'db, DB: DatabaseLike> {
     database: &'db DB,
+    truths: Truths<'db, DB>,
     /// The subtype table holding the foreign key.
     table: &'db DB::Table,
     /// The table the foreign key references.
@@ -74,10 +76,11 @@ pub(crate) struct Parent<'db, DB: DatabaseLike> {
 impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// Reads `foreign_key` of `table`.
     pub(crate) fn new(
-        database: &'db DB,
+        truths: Truths<'db, DB>,
         table: &'db DB::Table,
         foreign_key: &'db DB::ForeignKey,
     ) -> Result<Self, LookupError> {
+        let database = truths.database();
         let referenced = foreign_key.referenced_table(database)?;
         let pairs = key_pairs(database, foreign_key)?;
         let mut pinned = Vec::new();
@@ -91,7 +94,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
             if host.generation_expression().is_some() || identity(host, database)? != kind {
                 continue;
             }
-            if let Some(values) = checked_values(database, host)?
+            if let Some(values) = checked_values(truths, host)?
                 && let [value] = values.as_slice()
                 && let Some(text) = kept_literal(value, enumeration)
             {
@@ -104,6 +107,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
         }
         Ok(Self {
             database,
+            truths,
             table,
             referenced,
             order: referenced.columns(database)?.collect(),
@@ -339,7 +343,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
         }
         let mut unpinned = Vec::new();
         for &(host, referenced) in &self.pairs {
-            if may_hold_null(self.database, host)? {
+            if may_hold_null(self.truths, host)? {
                 return Ok(false);
             }
             if !self.pinned.iter().any(|pin| pin.column == referenced) {
@@ -367,7 +371,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
     /// every `UPDATE` changing a host column no check pins.
     pub(crate) fn kept(&self) -> Result<bool, LookupError> {
         let within = |column: &&DB::Column| self.pairs.iter().any(|(host, _)| host == column);
-        if !equality_keys(self.database, self.table)?
+        if !equality_keys(self.truths, self.table)?
             .iter()
             .any(|key| key.iter().all(within))
         {
@@ -640,7 +644,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                 }
             }
         }
-        let keyed = equality_keys(self.database, self.referenced).is_ok_and(|keys| {
+        let keyed = equality_keys(self.truths, self.referenced).is_ok_and(|keys| {
             keys.iter().any(|key| {
                 key.iter()
                     .all(|column| matched.iter().any(|(_, referenced)| referenced == column))
@@ -649,7 +653,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
         keyed
             && self.pairs.iter().all(|(host, _)| {
                 matched.iter().any(|(matched, _)| matched == host)
-                    || may_hold_null(self.database, host).is_ok_and(|nullable| !nullable)
+                    || may_hold_null(self.truths, host).is_ok_and(|nullable| !nullable)
             })
     }
 
@@ -672,7 +676,7 @@ impl<'db, DB: DatabaseLike> Parent<'db, DB> {
                             qualified(self.database, column, &name, self.referenced).is_some_and(
                                 |column| {
                                     self.referenced_field(value) == Some(column)
-                                        && may_hold_null(self.database, column)
+                                        && may_hold_null(self.truths, column)
                                             .is_ok_and(|nullable| !nullable)
                                 },
                             )

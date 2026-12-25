@@ -2,6 +2,7 @@
 //! domains, views, function bodies and statements write, for the rules
 //! reporting a form that reads fewer terms.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sql_traits::{
     errors::LookupError,
@@ -336,22 +337,19 @@ fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
 /// Returns the lookup errors reading a check, and the interruption the
 /// reporter raises.
 fn report_checks<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     checks: &[(&DB::CheckConstraint, bool)],
     shape: Shape,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
+    let database = truths.database();
     let subject = format!("Table '{}'", table.table_name());
     let case = database.identifier_case();
     for (position, &(check, _)) in checks.iter().enumerate() {
         let base = assumed(checks, Some(position));
         let expression = check.expression(database);
-        let read = |expression: &Expr| {
-            table
-                .truth_under(database, expression, case, &base)
-                .map(Some)
-        };
+        let read = |expression: &Expr| truths.truth_under(table, expression, case, &base).map(Some);
         let volatile = |expression: &Expr| {
             runs_volatile_in(database, &ExpressionScope::Table(table), case, expression)
         };
@@ -362,7 +360,7 @@ fn report_checks<DB: DatabaseLike>(
             continue;
         };
         let site = TermSite::new(
-            |expression, assumptions| table.truth_under(database, expression, case, assumptions),
+            |expression, assumptions| truths.truth_under(table, expression, case, assumptions),
             base.clone(),
         );
         if site
@@ -387,18 +385,19 @@ fn report_checks<DB: DatabaseLike>(
 /// Returns the lookup errors reading an expression, and the interruption
 /// the reporter raises.
 pub(crate) fn report_table<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     shape: Shape,
     reporter: &mut Reporter<'_, DB>,
 ) -> Result<(), Interruption> {
+    let database = truths.database();
     let checks = guaranteed_checks(database, table)?;
-    report_checks(database, table, &checks, shape, reporter)?;
+    report_checks(truths, table, &checks, shape, reporter)?;
     let table_name = table.table_name();
     let base = assumed(&checks, None);
     let read = |expression: &Expr| {
-        table
-            .truth_under(database, expression, IdentifierCase::AsWritten, &base)
+        truths
+            .truth_under(table, expression, IdentifierCase::AsWritten, &base)
             .map(Some)
     };
     let volatile = |expression: &Expr| {
@@ -412,7 +411,7 @@ pub(crate) fn report_table<DB: DatabaseLike>(
     let judged = |expression: &Expr| {
         let site = TermSite::new(
             |expression, assumptions| {
-                table.truth_under(database, expression, IdentifierCase::AsWritten, assumptions)
+                truths.truth_under(table, expression, IdentifierCase::AsWritten, assumptions)
             },
             base.clone(),
         );

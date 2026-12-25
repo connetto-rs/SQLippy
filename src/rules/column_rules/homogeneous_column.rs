@@ -1,5 +1,6 @@
 //! Submodule providing the `HomogeneousColumn` rule.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::predicate::conjuncts;
 use std::ops::ControlFlow;
 
@@ -205,10 +206,11 @@ fn mentions(expression: &Expr, column: &str) -> bool {
 /// declared fixes it. `visiting` holds the columns whose foreign keys the
 /// walk is already following, so a cycle of keys ends.
 fn homogeneous<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     column: &'db DB::Column,
     visiting: &mut Vec<&'db DB::Column>,
 ) -> Result<Option<Homogeneous<'db, DB::Column>>, LookupError> {
+    let database = truths.database();
     if let Some(value) = column.generated_constant() {
         return Ok(Some(Homogeneous {
             evidence: Evidence::Generated,
@@ -216,7 +218,7 @@ fn homogeneous<'db, DB: DatabaseLike>(
             nullable: false,
         }));
     }
-    let nullable = may_hold_null(database, column)?;
+    let nullable = may_hold_null(truths, column)?;
     if let Some(default) = column.default_expression()
         && let Some(fixed) = literal(default).filter(|value| !matches!(value, Value::Null))
         && held(database, column, fixed)?
@@ -228,7 +230,7 @@ fn homogeneous<'db, DB: DatabaseLike>(
         }));
     }
     visiting.push(column);
-    let found = referenced(database, column, nullable, visiting);
+    let found = referenced(truths, column, nullable, visiting);
     visiting.pop();
     found
 }
@@ -236,25 +238,29 @@ fn homogeneous<'db, DB: DatabaseLike>(
 /// Whether `foreign_key` is validated and checks every row where `column`
 /// holds a value, as [`checked_whenever_set`] reads the key.
 fn checks_every_row<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     foreign_key: &DB::ForeignKey,
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
-    Ok(foreign_key.is_validated(database)?
-        && checked_whenever_set(database, foreign_key, &[column])?)
+    let database = truths.database();
+    Ok(
+        foreign_key.is_validated(database)?
+            && checked_whenever_set(truths, foreign_key, &[column])?,
+    )
 }
 
 /// How `column` holds one value through an enforced and validated foreign
 /// key checking every row where it holds a value, pairing it with a
 /// homogeneous column.
 fn referenced<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     column: &'db DB::Column,
     nullable: bool,
     visiting: &mut Vec<&'db DB::Column>,
 ) -> Result<Option<Homogeneous<'db, DB::Column>>, LookupError> {
+    let database = truths.database();
     for foreign_key in column.foreign_keys(database)? {
-        if !checks_every_row(database, foreign_key, column)? {
+        if !checks_every_row(truths, foreign_key, column)? {
             continue;
         }
         for (host, target) in foreign_key
@@ -264,7 +270,7 @@ fn referenced<'db, DB: DatabaseLike>(
             if host != column || visiting.contains(&target) {
                 continue;
             }
-            if let Some(found) = homogeneous(database, target, visiting)? {
+            if let Some(found) = homogeneous(truths, target, visiting)? {
                 return Ok(Some(Homogeneous {
                     evidence: Evidence::Referenced(target),
                     value: found.value,
@@ -295,10 +301,11 @@ fn indexes<DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 /// discriminator copy its table keys a reference through, as
 /// [`HomogeneousColumn`] lays the pattern out.
 fn discriminator_copy<'db, DB: DatabaseLike>(
-    database: &'db DB,
+    truths: Truths<'db, DB>,
     column: &'db DB::Column,
     value: &Expr,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let table = column.table(database);
     if table
         .primary_key_columns(database)?
@@ -320,9 +327,9 @@ fn discriminator_copy<'db, DB: DatabaseLike>(
     let &[(foreign_key, discriminator)] = pairings.as_slice() else {
         return Ok(false);
     };
-    if !checks_every_row(database, foreign_key, column)?
+    if !checks_every_row(truths, foreign_key, column)?
         || foreign_key.is_self_referential(database)?
-        || homogeneous(database, discriminator, &mut Vec::new())?.is_some()
+        || homogeneous(truths, discriminator, &mut Vec::new())?.is_some()
     {
         return Ok(false);
     }
@@ -364,14 +371,15 @@ impl<DB: DatabaseLike> ColumnRule for HomogeneousColumn<DB> {
         column: &<Self::Database as DatabaseLike>::Column,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let table = column.table(database);
         if is_subscribed(database, reporter.deployment(), table) {
             return Ok(());
         }
-        let Some(found) = homogeneous(database, column, &mut Vec::new())? else {
+        let Some(found) = homogeneous(truths, column, &mut Vec::new())? else {
             return Ok(());
         };
-        if !found.nullable && discriminator_copy(database, column, found.value)? {
+        if !found.nullable && discriminator_copy(truths, column, found.value)? {
             return Ok(());
         }
         let name = format!("{}.{}", table.table_name(), column.column_name());

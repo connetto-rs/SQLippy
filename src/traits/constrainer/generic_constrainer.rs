@@ -16,7 +16,10 @@ use crate::{
         SchemaAllowance, StatementAllowance,
     },
     lint::{Level, LintGroup, RegisteredRule, Rule, RuleKind, RuleMetadata},
-    rules::unresolved_external_foreign_keys,
+    rules::{
+        truth_support::{RunTruths, Truths},
+        unresolved_external_foreign_keys,
+    },
     traits::{
         ColumnRule, Constrainer, ForeignKeyRule, FunctionRule, QueryRule, Reporter, SchemaRule,
         ScriptRule, TableRule,
@@ -92,7 +95,7 @@ impl<DB: DatabaseLike> Default for GenericConstrainer<DB> {
 
 /// Shared state of one traversal, lent to each rule's reporter.
 struct Run<'run, DB: DatabaseLike> {
-    database: &'run DB,
+    truths: Truths<'run, DB>,
     deployment: &'run Deployment,
     allowances: Vec<ResolvedAllowance<'run, DB>>,
     used: Vec<bool>,
@@ -104,12 +107,12 @@ struct Run<'run, DB: DatabaseLike> {
 impl<'run, DB: DatabaseLike> Run<'run, DB> {
     /// A run consulting only the given statement allowances.
     fn for_statements(
-        database: &'run DB,
+        truths: Truths<'run, DB>,
         deployment: &'run Deployment,
         statements: &'run [StatementAllowance],
     ) -> Self {
         Self {
-            database,
+            truths,
             deployment,
             allowances: Vec::new(),
             used: Vec::new(),
@@ -128,7 +131,7 @@ impl<'run, DB: DatabaseLike> Run<'run, DB> {
         check: impl FnOnce(&mut Reporter<'_, DB>) -> Result<(), Interruption>,
     ) -> ControlFlow<()> {
         let outcome = check(&mut Reporter::new(
-            self.database,
+            self.truths,
             self.deployment,
             rule,
             level,
@@ -401,8 +404,10 @@ impl<DB: DatabaseLike> GenericConstrainer<DB> {
     ) -> ControlFlow<()> {
         let deployment = &self.deployment;
         let engine = Engine::of(database);
+        let memo = RunTruths::new(database);
+        let truths = memo.lend();
         let mut run = Run {
-            database,
+            truths,
             deployment,
             allowances: self
                 .allowances
@@ -466,7 +471,7 @@ impl<DB: DatabaseLike> GenericConstrainer<DB> {
         }
         let mut stale = Vec::new();
         for allowance in &self.statement_allowances {
-            if !self.allowance_holds(database, allowance, sink)? {
+            if !self.allowance_holds(truths, allowance, sink)? {
                 stale.push(allowance);
             }
         }
@@ -497,16 +502,17 @@ impl<DB: DatabaseLike> GenericConstrainer<DB> {
     /// rule could not decide.
     fn allowance_holds(
         &self,
-        database: &DB,
+        truths: Truths<'_, DB>,
         allowance: &StatementAllowance,
         sink: &mut dyn FnMut(Error<DB>) -> ControlFlow<()>,
     ) -> ControlFlow<(), bool> {
         let Some(statement) = &allowance.parsed else {
             return ControlFlow::Continue(false);
         };
+        let database = truths.database();
         let deployment = &self.deployment;
         let engine = Engine::of(database);
-        let mut run = Run::for_statements(database, deployment, &[]);
+        let mut run = Run::for_statements(truths, deployment, &[]);
         let mut failed = false;
         for entry in enabled(&self.queries, deployment, engine)
             .filter(|entry| entry.rule.metadata().name == allowance.rule)
@@ -541,7 +547,8 @@ impl<DB: DatabaseLike> GenericConstrainer<DB> {
     ) -> ControlFlow<()> {
         let deployment = &self.deployment;
         let engine = Engine::of(database);
-        let mut run = Run::for_statements(database, deployment, &self.statement_allowances);
+        let memo = RunTruths::new(database);
+        let mut run = Run::for_statements(memo.lend(), deployment, &self.statement_allowances);
         for entry in enabled(&self.queries, deployment, engine) {
             run.check(entry.rule.metadata(), entry.level, sink, |reporter| {
                 entry.rule.check_statement(database, statement, reporter)
@@ -558,7 +565,8 @@ impl<DB: DatabaseLike> GenericConstrainer<DB> {
     ) -> ControlFlow<()> {
         let deployment = &self.deployment;
         let engine = Engine::of(database);
-        let mut run = Run::for_statements(database, deployment, &self.statement_allowances);
+        let memo = RunTruths::new(database);
+        let mut run = Run::for_statements(memo.lend(), deployment, &self.statement_allowances);
         for entry in enabled(&self.scripts, deployment, engine) {
             run.check(entry.rule.metadata(), entry.level, sink, |reporter| {
                 entry.rule.check_script(database, statements, reporter)

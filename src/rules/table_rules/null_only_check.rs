@@ -81,8 +81,9 @@ impl<DB: DatabaseLike> TableRule for NullOnlyCheck<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         for check_constraint in table.check_constraints(database)? {
-            let outcomes = check_constraint.truth_under(database, &[])?.outcomes;
+            let outcomes = truths.check_truth_under(check_constraint, &[])?.outcomes;
             if outcomes.truth || !outcomes.null || !outcomes.falsity {
                 continue;
             }

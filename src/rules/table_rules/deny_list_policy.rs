@@ -1,5 +1,6 @@
 //! Submodule providing the `DenyListPolicy` rule.
 
+use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
     traits::{DatabaseLike, PolicyLike, TableLike},
@@ -44,12 +45,13 @@ fn is_deny_list(expression: &Expr) -> bool {
 /// Whether every permissive policy reaching `role` for `command` is always
 /// true, at least one reaching it.
 fn granted_to_everyone<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     table: &DB::Table,
     permissive: &[&DB::Policy],
     command: Command,
     role: Option<&str>,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let mut reached = false;
     for policy in permissive {
         if !command.covered_by(policy.command()) || !reaches(database, *policy, role) {
@@ -57,7 +59,7 @@ fn granted_to_everyone<DB: DatabaseLike>(
         }
         reached = true;
         for position in applied(database, *policy, command)? {
-            if !is_tautology(database, table, position.expression)? {
+            if !is_tautology(truths, table, position.expression)? {
                 return Ok(false);
             }
         }
@@ -155,6 +157,7 @@ impl<DB: DatabaseLike> TableRule for DenyListPolicy<DB> {
         table: &<Self::Database as DatabaseLike>::Table,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         let (permissive, restrictive): (Vec<&DB::Policy>, Vec<&DB::Policy>) = table
             .policies(database)?
             .partition(|policy| policy.policy_type() == CreatePolicyType::Permissive);
@@ -175,7 +178,7 @@ impl<DB: DatabaseLike> TableRule for DenyListPolicy<DB> {
                 for role in &roles {
                     open |= reaches(database, deny, role.as_deref())
                         && granted_to_everyone(
-                            database,
+                            truths,
                             table,
                             &permissive,
                             command,

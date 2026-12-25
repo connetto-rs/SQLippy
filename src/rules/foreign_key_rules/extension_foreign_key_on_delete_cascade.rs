@@ -2,6 +2,7 @@
 //! which enforces that extension foreign keys must have `ON DELETE CASCADE`
 //! specified.
 
+use crate::rules::truth_support::Truths;
 use sqlparser_expr_eval::syntax::unnest;
 use std::borrow::Cow;
 
@@ -168,10 +169,11 @@ impl<DB: DatabaseLike> ForeignKeyRule for ExtensionForeignKeyOnDeleteCascade<DB>
         foreign_key: &<Self::Database as DatabaseLike>::ForeignKey,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
+        let truths = reporter.truths();
         // Only check extension foreign keys
         if foreign_key.is_extension_foreign_key(database)?
             && foreign_key.on_delete(database) != ReferentialAction::Cascade
-            && !deletes_parent_after_delete(database, foreign_key)?
+            && !deletes_parent_after_delete(truths, foreign_key)?
         {
             let host = foreign_key.host_table(database).table_name();
             let referenced = foreign_key.referenced_table(database)?.table_name();
@@ -205,9 +207,10 @@ impl<DB: DatabaseLike> ForeignKeyRule for ExtensionForeignKeyOnDeleteCascade<DB>
 /// Whether a trigger on the host table of `foreign_key` deletes the row it
 /// references after each row deleted, as the rule's documentation describes.
 fn deletes_parent_after_delete<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     foreign_key: &DB::ForeignKey,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     for trigger in foreign_key.host_table(database).triggers(database)? {
         if !row_trigger(trigger, TriggerPeriod::After)
             || !trigger
@@ -232,7 +235,7 @@ fn deletes_parent_after_delete<DB: DatabaseLike>(
         for node in &block.statements {
             match &node.kind {
                 NodeKind::Statement { statement, .. } => {
-                    if deletes_parent(database, foreign_key, statement, path.as_deref())? {
+                    if deletes_parent(truths, foreign_key, statement, path.as_deref())? {
                         return Ok(true);
                     }
                 }
@@ -249,11 +252,12 @@ fn deletes_parent_after_delete<DB: DatabaseLike>(
 /// referenced columns with the `OLD` fields the key pairs them with and
 /// covering a unique key of the referenced table.
 fn deletes_parent<DB: DatabaseLike>(
-    database: &DB,
+    truths: Truths<'_, DB>,
     foreign_key: &DB::ForeignKey,
     statement: &Statement,
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Result<bool, LookupError> {
+    let database = truths.database();
     let Statement::Delete(delete) = statement else {
         return Ok(false);
     };
@@ -309,7 +313,7 @@ fn deletes_parent<DB: DatabaseLike>(
         };
         pinned.push(referenced);
     }
-    let mut keys = identifying_keys(database, parent)?;
+    let mut keys = identifying_keys(truths, parent)?;
     keys.push(foreign_key.referenced_columns(database)?.collect());
     Ok(keys
         .iter()
