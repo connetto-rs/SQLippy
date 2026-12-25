@@ -2105,8 +2105,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let target = normalized(target);
         // The disjunctions stated of the row are facts of it too, which the
         // facts may settle the target with before any of them is split.
-        let mut with = facts.clone();
-        with.extend(row.either_facts().map(normalized));
+        let either: Vec<Expr> = row.either_facts().map(normalized).collect();
+        let with: Vec<&Expr> = facts.iter().chain(&either).collect();
         if self.entails_normalized(&with, &target, false)? {
             return Ok(true);
         }
@@ -2217,19 +2217,20 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         target: &Expr,
     ) -> Result<bool, LookupError> {
         let equalities = self.equalities(premises)?;
-        let mut facts = premises.rows[0].facts.clone();
+        let mut carried = Vec::new();
         for (index, row) in premises.rows.iter().enumerate().skip(1) {
             let shared = equalities.shared_columns(index, 0)?;
             if shared.is_empty() {
                 continue;
             }
-            facts.extend(
+            carried.extend(
                 row.facts
                     .iter()
                     .filter_map(|fact| restated(fact, &shared))
                     .map(|fact| normalized(&fact)),
             );
         }
+        let facts: Vec<&Expr> = premises.rows[0].facts.iter().chain(&carried).collect();
         self.entails_normalized(&facts, target, true)
     }
 
@@ -2688,12 +2689,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(called)
     }
 
-    /// [`Self::entails`] over normalized facts and target. When `budgeted`,
-    /// each split of a disjunctive fact spends [`Confinement::cases_left`],
-    /// and the target is not met once it runs out.
+    /// [`Self::entails`] over normalized facts and target. Only the first
+    /// disjunctive fact is split, since each of its arms states more than it
+    /// does, so that a proof splitting another first holds under every arm.
+    /// When `budgeted`, each split spends [`Confinement::cases_left`], and
+    /// the target is not met once it runs out.
     fn entails_normalized(
         &self,
-        facts: &[Expr],
+        facts: &[&Expr],
         target: &Expr,
         budgeted: bool,
     ) -> Result<bool, LookupError> {
@@ -2739,37 +2742,32 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 }
             }
         }
-        for (index, fact) in facts.iter().enumerate() {
-            let arms = disjuncts(fact);
-            if arms.len() < 2 {
-                continue;
+        let Some((index, arms)) = facts
+            .iter()
+            .map(|fact| disjuncts(fact))
+            .enumerate()
+            .find(|(_, arms)| arms.len() > 1)
+        else {
+            return Ok(false);
+        };
+        if budgeted {
+            let left = self.cases_left.get();
+            if arms.len() > left {
+                return Ok(false);
             }
-            if budgeted {
-                let left = self.cases_left.get();
-                if arms.len() > left {
-                    return Ok(false);
-                }
-                self.cases_left.set(left - arms.len());
-            }
-            let mut every = true;
-            for arm in arms {
-                let mut assumed: Vec<Expr> = facts
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index)
-                    .map(|(_, other)| other.clone())
-                    .collect();
-                assumed.extend(conjuncts(arm).into_iter().cloned());
-                if !self.entails_normalized(&assumed, target, budgeted)? {
-                    every = false;
-                    break;
-                }
-            }
-            if every {
-                return Ok(true);
+            self.cases_left.set(left - arms.len());
+        }
+        let mut assumed = facts.to_vec();
+        assumed.remove(index);
+        let others = assumed.len();
+        for arm in arms {
+            assumed.truncate(others);
+            assumed.extend(conjuncts(arm));
+            if !self.entails_normalized(&assumed, target, budgeted)? {
+                return Ok(false);
             }
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// Whether every value the set expression `narrower` yields is one
