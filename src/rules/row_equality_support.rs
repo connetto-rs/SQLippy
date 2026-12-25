@@ -2,7 +2,12 @@
 //! to hold one value in.
 
 use crate::rules::truth_support::Truths;
-use std::{cell::RefCell, collections::HashMap, ptr, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    mem, ptr,
+    rc::Rc,
+};
 
 use sql_traits::{
     errors::LookupError,
@@ -16,7 +21,9 @@ use crate::{
     rules::{
         closed_set_support::same_identity,
         guarded_parent_support::Parent,
-        key_support::{Key, checked_each_statement, equality_keys, key_pairs, no_inheritors},
+        key_support::{
+            Key, KeyPairs, checked_each_statement, equality_keys, key_pairs, no_inheritors,
+        },
         null_support::checked_assumptions,
         policy_support::{acting, client_roles},
     },
@@ -46,6 +53,10 @@ type TableKeys<'db, DB> = HashMap<*const <DB as DatabaseLike>::Table, Rc<[Key<'d
 type CheckedColumns<'db, DB> =
     HashMap<*const <DB as DatabaseLike>::Table, Rc<[&'db <DB as DatabaseLike>::Column]>>;
 
+/// The foreign keys each table declares, by the table.
+type DeclaredKeys<'db, DB> =
+    HashMap<*const <DB as DatabaseLike>::Table, Rc<[DeclaredKey<'db, DB>]>>;
+
 /// The answers of [`TableFacts::committed_pairs`], by the foreign key.
 type CommittedPairs<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, Option<Rc<[bool]>>>;
 
@@ -54,6 +65,54 @@ type KeptReferences<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, bool>
 
 /// The answers of [`TableFacts::written_at_insert`], by the foreign key.
 type WrittenReferences<DB> = HashMap<*const <DB as DatabaseLike>::ForeignKey, bool>;
+
+/// A foreign key a table declares, with what the catalog tells of it, each
+/// answer read on first use.
+struct DeclaredKey<'db, DB: DatabaseLike> {
+    foreign_key: &'db DB::ForeignKey,
+    each_statement: OnceCell<bool>,
+    pairs: OnceCell<KeyPairs<'db, DB>>,
+    identical: OnceCell<Vec<bool>>,
+}
+
+impl<'db, DB: DatabaseLike> DeclaredKey<'db, DB> {
+    /// [`checked_each_statement`] of the key.
+    fn checked_each_statement(&self, database: &'db DB) -> Result<bool, LookupError> {
+        read_once(&self.each_statement, || {
+            checked_each_statement(database, self.foreign_key)
+        })
+        .copied()
+    }
+
+    /// [`key_pairs`] of the key.
+    fn pairs(&self, database: &'db DB) -> Result<&KeyPairs<'db, DB>, LookupError> {
+        read_once(&self.pairs, || key_pairs(database, self.foreign_key))
+    }
+
+    /// Whether the columns of each of [`Self::pairs`] have
+    /// [`same_identity`].
+    fn identical(&self, database: &'db DB) -> Result<&[bool], LookupError> {
+        read_once(&self.identical, || {
+            self.pairs(database)?
+                .iter()
+                .map(|(host, target)| same_identity(database, *host, *target))
+                .collect()
+        })
+        .map(Vec::as_slice)
+    }
+}
+
+/// The answer in `cell`, read by `read` when it holds none.
+fn read_once<T>(
+    cell: &OnceCell<T>,
+    read: impl FnOnce() -> Result<T, LookupError>,
+) -> Result<&T, LookupError> {
+    if let Some(answer) = cell.get() {
+        return Ok(answer);
+    }
+    let answer = read()?;
+    Ok(cell.get_or_init(|| answer))
+}
 
 /// What the constraints of tables tell of their rows, each answer read once
 /// and shared by every [`RowEqualities`] reading it.
@@ -66,6 +125,7 @@ pub(crate) struct TableFacts<'db, DB: DatabaseLike> {
     forcing: RefCell<ForcingAnswers<DB>>,
     keys: RefCell<TableKeys<'db, DB>>,
     checked: RefCell<CheckedColumns<'db, DB>>,
+    declared: RefCell<DeclaredKeys<'db, DB>>,
     committed: RefCell<CommittedPairs<DB>>,
     kept: RefCell<KeptReferences<DB>>,
     written: RefCell<WrittenReferences<DB>>,
@@ -82,6 +142,7 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             forcing: RefCell::new(HashMap::new()),
             keys: RefCell::new(HashMap::new()),
             checked: RefCell::new(HashMap::new()),
+            declared: RefCell::new(HashMap::new()),
             committed: RefCell::new(HashMap::new()),
             kept: RefCell::new(HashMap::new()),
             written: RefCell::new(HashMap::new()),
@@ -194,6 +255,29 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
             .borrow_mut()
             .insert(ptr::from_ref(table), Rc::clone(&keys));
         Ok(keys)
+    }
+
+    /// The foreign keys `table` declares, in order.
+    fn declared_keys(
+        &self,
+        table: &'db DB::Table,
+    ) -> Result<Rc<[DeclaredKey<'db, DB>]>, LookupError> {
+        if let Some(declared) = self.declared.borrow().get(&ptr::from_ref(table)) {
+            return Ok(Rc::clone(declared));
+        }
+        let declared: Rc<[DeclaredKey<'db, DB>]> = table
+            .foreign_keys(self.database)?
+            .map(|foreign_key| DeclaredKey {
+                foreign_key,
+                each_statement: OnceCell::new(),
+                pairs: OnceCell::new(),
+                identical: OnceCell::new(),
+            })
+            .collect();
+        self.declared
+            .borrow_mut()
+            .insert(ptr::from_ref(table), Rc::clone(&declared));
+        Ok(declared)
     }
 
     /// Which column pairs of the deferrable `foreign_key`, in the order of
@@ -332,14 +416,14 @@ pub(crate) struct RowEqualities<'f, 'db, DB: DatabaseLike> {
     rows: Vec<Known<'db, DB>>,
     /// The number of rows added as known.
     known: usize,
-    /// The row and column of each cell.
-    cells: Vec<(usize, &'db DB::Column)>,
     /// The cell each cell was joined to, or the cell itself when it stands
     /// for the cells holding its value.
     joined: Vec<usize>,
     /// Whether the cells a standing cell stands for hold a value, never
     /// `NULL`.
     valued: Vec<bool>,
+    /// Whether a cell a standing cell stands for is one of a known row.
+    of_known: Vec<bool>,
     /// The tables of the rows so far.
     met: Vec<&'db DB::Table>,
     /// The number of foreign keys the tables met declare.
@@ -351,6 +435,9 @@ struct Known<'db, DB: DatabaseLike> {
     table: &'db DB::Table,
     /// The number of foreign keys followed to reach the row.
     depth: usize,
+    /// The column of each cell of the row, in the order they were made, none
+    /// once the row turned out to be another.
+    cells: Vec<(&'db DB::Column, usize)>,
     /// The row this one turned out to be, whose cells it shares.
     same_as: Option<usize>,
     /// The positions among the foreign keys of its table of those followed
@@ -371,9 +458,9 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             facts,
             rows: Vec::new(),
             known: 0,
-            cells: Vec::new(),
             joined: Vec::new(),
             valued: Vec::new(),
+            of_known: Vec::new(),
             met: Vec::new(),
             limit: 0,
         }
@@ -404,6 +491,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         self.rows.push(Known {
             table,
             depth,
+            cells: Vec::new(),
             same_as: None,
             followed: Vec::new(),
             stored: false,
@@ -446,7 +534,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
                 let table = self.rows[row].table;
                 if !self.met.iter().any(|met| ptr::eq(*met, table)) {
                     self.met.push(table);
-                    self.limit += table.foreign_keys(self.database)?.count();
+                    self.limit += self.facts.declared_keys(table)?.len();
                 }
             }
             for row in 0..self.rows.len() {
@@ -577,11 +665,12 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             return Ok(false);
         }
         let mut changed = false;
-        for (position, foreign_key) in table.foreign_keys(database)?.enumerate() {
+        for (position, declared) in self.facts.declared_keys(table)?.iter().enumerate() {
             if self.rows[row].followed.contains(&position) {
                 continue;
             }
-            let kept = if checked_each_statement(database, foreign_key)? {
+            let foreign_key = declared.foreign_key;
+            let kept = if declared.checked_each_statement(database)? {
                 None
             } else if (self.rows[row].stored || self.facts.written_at_insert(foreign_key)?)
                 && let Some(kept) = self.facts.committed_pairs(foreign_key)?
@@ -590,7 +679,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             } else {
                 continue;
             };
-            let pairs = key_pairs(database, foreign_key)?;
+            let pairs = declared.pairs(database)?;
             if row >= self.known
                 && !pairs.iter().any(|(host, _)| {
                     self.find_cell(row, host)
@@ -600,26 +689,27 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
                 continue;
             }
             let mut hosts = Vec::with_capacity(pairs.len());
-            for (host, _) in &pairs {
+            for (host, _) in pairs {
                 hosts.push(self.cell_of(row, host)?);
             }
-            if !self.checks_row(row, foreign_key.match_full(database), &pairs, &hosts)? {
+            if !self.checks_row(row, foreign_key.match_full(database), pairs, &hosts)? {
                 continue;
             }
             self.rows[row].followed.push(position);
             let referenced_table = foreign_key.referenced_table(database)?;
             let referenced = self.push(referenced_table, depth + 1);
             self.rows[referenced].stored = self.rows[row].stored
-                && self.names_one_row(referenced_table, &pairs, kept.as_deref())?
+                && self.names_one_row(referenced_table, pairs, kept.as_deref())?
                 && self.facts.keeps_referenced_row(foreign_key)?;
-            for (index, ((host, target), cell)) in pairs.into_iter().zip(hosts).enumerate() {
+            let identical = declared.identical(database)?;
+            for (index, ((_, target), cell)) in pairs.iter().zip(hosts).enumerate() {
                 self.hold_value(cell);
                 if kept.as_ref().is_some_and(|kept| !kept[index]) {
                     continue;
                 }
                 let target_cell = self.cell_of(referenced, target)?;
                 self.hold_value(target_cell);
-                if same_identity(database, host, target)? {
+                if identical[index] {
                     self.join(cell, target_cell);
                 }
             }
@@ -720,16 +810,12 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         if !agree {
             return Ok(false);
         }
-        let made = self.cells.len();
         self.rows[other].same_as = Some(row);
         self.rows[row].depth = self.rows[row].depth.min(self.rows[other].depth);
         self.rows[row].stored |= self.rows[other].stored;
-        for cell in 0..made {
-            let (own, column) = self.cells[cell];
-            if own == other {
-                let kept = self.cell_of(row, column)?;
-                self.join(kept, cell);
-            }
+        for (column, cell) in mem::take(&mut self.rows[other].cells) {
+            let kept = self.cell_of(row, column)?;
+            self.join(kept, cell);
         }
         Ok(true)
     }
@@ -766,10 +852,11 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
     /// The cell of `column` of `row`, or of the row it turned out to be, when
     /// one was made.
     fn find_cell(&self, row: usize, column: &DB::Column) -> Option<usize> {
-        let row = self.canonical(row);
-        self.cells
+        self.rows[self.canonical(row)]
+            .cells
             .iter()
-            .position(|(own, cell)| *own == row && ptr::eq(*cell, column))
+            .find(|(own, _)| ptr::eq(*own, column))
+            .map(|(_, cell)| *cell)
     }
 
     /// The cell of `column` of `row`, or of the row it turned out to be, made
@@ -778,10 +865,13 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         if let Some(cell) = self.find_cell(row, column) {
             return Ok(cell);
         }
-        let cell = self.cells.len();
-        self.cells.push((self.canonical(row), column));
+        let valued = !column.is_nullable(self.database)?;
+        let row = self.canonical(row);
+        let cell = self.joined.len();
+        self.rows[row].cells.push((column, cell));
         self.joined.push(cell);
-        self.valued.push(!column.is_nullable(self.database)?);
+        self.valued.push(valued);
+        self.of_known.push(row < self.known);
         Ok(cell)
     }
 
@@ -800,11 +890,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
 
     /// Whether `cell` holds the value of a column of a known row.
     fn holds_known_value(&self, cell: usize) -> bool {
-        let root = self.root(cell);
-        self.cells
-            .iter()
-            .enumerate()
-            .any(|(other, (row, _))| *row < self.known && self.root(other) == root)
+        self.of_known[self.root(cell)]
     }
 
     /// States that `cell` holds a value.
@@ -819,6 +905,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         if left != right {
             self.joined[right] = left;
             self.valued[left] |= self.valued[right];
+            self.of_known[left] |= self.of_known[right];
         }
     }
 }
