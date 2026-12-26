@@ -33,6 +33,7 @@ use crate::rules::{
         ItemUse, Items, item_uses, output_expression, output_name, same_name, stored_relation,
     },
     key_support::equality_keys,
+    typed_site_support::LazyContext,
     volatility_support::runs_volatile,
 };
 
@@ -244,14 +245,17 @@ impl<'p, 'q> Place<'p, 'q> {
 }
 
 /// Reads the rows relations yield against a database.
-pub(crate) struct Reader<'q, DB: DatabaseLike> {
+pub(crate) struct Reader<'q, 'b, 'n, 'db, DB: DatabaseLike> {
     database: &'q DB,
     truths: Truths<'q, DB>,
+    /// The outermost query the relations are read in, with the context of
+    /// the node holding it.
+    written: (&'q Query, &'q LazyContext<'b, 'n, 'db, DB>),
     /// How each outermost query read so far reads its `WITH` items, by the
     /// query's address.
     uses: RefCell<HashMap<*const Query, HashMap<*const Query, ItemUse>>>,
-    /// The context reading each outermost query read so far, by the query's
-    /// address.
+    /// The context reading the definition of each view read so far, by the
+    /// definition's address.
     contexts: RefCell<HashMap<*const Query, ExpressionContext<'q, 'q, DB>>>,
 }
 
@@ -260,12 +264,20 @@ pub(crate) struct Reader<'q, DB: DatabaseLike> {
 /// be read.
 type Source<'q, DB> = (Option<&'q Ident>, Option<Rows<'q, DB>>);
 
-impl<'q, DB: DatabaseLike> Reader<'q, DB> {
-    pub(crate) fn new(truths: Truths<'q, DB>) -> Self {
+impl<'q, 'b, 'n, 'db, DB: DatabaseLike> Reader<'q, 'b, 'n, 'db, DB> {
+    /// Reads the relations of `root`, an outermost query of the node
+    /// `context` types, so that a name reaching outside `root`, such as a
+    /// parameter of the function running it, has its type.
+    pub(crate) fn new(
+        truths: Truths<'q, DB>,
+        root: &'q Query,
+        context: &'q LazyContext<'b, 'n, 'db, DB>,
+    ) -> Self {
         let database = truths.database();
         Self {
             database,
             truths,
+            written: (root, context),
             uses: RefCell::new(HashMap::new()),
             contexts: RefCell::new(HashMap::new()),
         }
@@ -409,8 +421,9 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
         })
     }
 
-    /// What `read` answers with the context reading `root`, an outermost
-    /// query, made once per query.
+    /// What `read` answers with the context reading `root`, the outermost
+    /// query the reader was made for or the definition of a view, whose
+    /// context is made once.
     ///
     /// # Errors
     ///
@@ -419,8 +432,12 @@ impl<'q, DB: DatabaseLike> Reader<'q, DB> {
     fn with_context<T>(
         &self,
         root: &'q Query,
-        read: impl FnOnce(&ExpressionContext<'q, 'q, DB>) -> Result<T, LookupError>,
+        read: impl FnOnce(&ExpressionContext<'_, '_, DB>) -> Result<T, LookupError>,
     ) -> Result<T, LookupError> {
+        let (written, context) = self.written;
+        if ptr::eq(root, written) {
+            return read(context.get()?);
+        }
         let mut contexts = self.contexts.borrow_mut();
         let context = match contexts.entry(ptr::from_ref(root)) {
             Entry::Occupied(cached) => cached.into_mut(),

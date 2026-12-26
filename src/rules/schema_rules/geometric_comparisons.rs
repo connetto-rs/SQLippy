@@ -17,7 +17,7 @@ use crate::{
     engine::Engine,
     error::Interruption,
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
+    rules::typed_site_support::{LazyContext, TypedFinder, TypedFinding, check_typed_sites},
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
 
@@ -340,11 +340,12 @@ impl TypedFinder for Judged {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
+        let context = context.get()?;
         Ok(comparisons(database, context, node, *self)?
             .into_iter()
             .map(|(_, finding)| finding)

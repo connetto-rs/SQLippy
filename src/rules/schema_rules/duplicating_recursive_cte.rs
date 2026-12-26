@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::TargetName,
+    structs::{ExpressionContext, ExpressionScope, IdentifierCase, TargetName},
     traits::{DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
@@ -18,7 +18,10 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         cte_support::{RecursiveItem, same_name, scoped_recursive_items},
-        expression_site_support::{ExpressionFinder, check_schema, check_statement},
+        typed_site_support::{
+            LazyContext, Located, TypedFinder, TypedFinding, bare, check_typed_sites,
+            report_statement,
+        },
         walked_relation_support::{Place, Reader, Rows, written_name},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -95,9 +98,10 @@ fn projection<'q, DB: DatabaseLike>(
 /// on the database's search path when `None`.
 fn duplicating<DB: DatabaseLike, V: Walk + ?Sized>(
     truths: Truths<'_, DB>,
+    context: &LazyContext<'_, '_, '_, DB>,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
-) -> Result<Vec<(String, String)>, LookupError> {
+) -> Result<Vec<Located<String>>, LookupError> {
     let mut found = Vec::new();
     scoped_recursive_items(node, |item, recursive, items, root| {
         if !recursive.keeps_duplicates {
@@ -106,7 +110,9 @@ fn duplicating<DB: DatabaseLike, V: Walk + ?Sized>(
         let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let Some(rows) = Reader::new(truths).factor(factor, Place::new(items, path, root))? else {
+        let Some(rows) =
+            Reader::new(truths, root, context).factor(factor, Place::new(items, path, root))?
+        else {
             return Ok(());
         };
         let mut equated = Vec::new();
@@ -149,14 +155,18 @@ fn duplicating<DB: DatabaseLike, V: Walk + ?Sized>(
                     quoted_names(&projection.tables)
                 ),
             };
-            found.push((
-                format!(
-                    "the recursive `WITH` item '{}' combined with `UNION ALL` and projecting {} of {relation}, which no key of it keeps apart along the walk",
-                    item.alias.name,
-                    projection.written.join(", "),
-                ),
-                item.to_string(),
-            ));
+            let walk = format!(
+                "the recursive `WITH` item '{}' combined with `UNION ALL` and projecting {} of {relation}, which no key of it keeps apart along the walk",
+                item.alias.name,
+                projection.written.join(", "),
+            );
+            found.push(Located {
+                location: item.to_string(),
+                finding: TypedFinding {
+                    found: walk,
+                    resolution: RESOLUTION.to_owned(),
+                },
+            });
         }
         Ok(())
     })?;
@@ -172,31 +182,37 @@ fn quoted_names<T: TableLike>(tables: &[&T]) -> String {
         .join(", ")
 }
 
-impl ExpressionFinder for DuplicatingItems {
+/// The corrected shape.
+const RESOLUTION: &str = "Combine the terms with `UNION` and project only the walked key columns, so each reached row is produced once.";
+
+impl TypedFinder for DuplicatingItems {
+    fn reads_checks(&self) -> bool {
+        false
+    }
+
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
-    ) -> Result<Vec<(String, String)>, LookupError> {
-        duplicating(truths, node, None)
+        _clause: bool,
+    ) -> Result<Vec<TypedFinding>, LookupError> {
+        Ok(bare(duplicating(truths, context, node, None)?))
     }
 
     fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
         function: &DB::Function,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
-    ) -> Result<Vec<(String, String)>, LookupError> {
-        let database = truths.database();
-        duplicating(truths, node, function.search_path(database)?.as_deref())
+    ) -> Result<Vec<TypedFinding>, LookupError> {
+        let path = function.search_path(truths.database())?;
+        Ok(bare(duplicating(truths, context, node, path.as_deref())?))
     }
 
     fn problem(&self) -> &'static str {
         "so a row reachable by several paths is produced once per path, and the walk grows with the number of paths instead of the number of rows"
-    }
-
-    fn resolution(&self) -> &'static str {
-        "Combine the terms with `UNION` and project only the walked key columns, so each reached row is produced once."
     }
 }
 
@@ -301,7 +317,7 @@ impl<DB: DatabaseLike> SchemaRule for DuplicatingRecursiveCte<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_schema(&DuplicatingItems, database, reporter)
+        check_typed_sites(&DuplicatingItems, database, reporter)
     }
 }
 
@@ -310,10 +326,20 @@ impl<DB: DatabaseLike> QueryRule for DuplicatingRecursiveCte<DB> {
 
     fn check_statement(
         &self,
-        _database: &Self::Database,
+        database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&DuplicatingItems, statement, reporter)
+        let build = || {
+            ExpressionContext::for_statement(
+                statement,
+                &ExpressionScope::Empty,
+                database,
+                IdentifierCase::Folded,
+            )
+        };
+        let context = LazyContext::new(&build);
+        let found = duplicating(reporter.truths(), &context, statement, None)?;
+        report_statement(&DuplicatingItems, statement, found, reporter)
     }
 }

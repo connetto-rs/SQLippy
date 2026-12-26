@@ -28,7 +28,7 @@ use crate::{
         null_support::may_hold_null,
         policy_support::compared_fields,
         type_support::user_type_named,
-        typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
+        typed_site_support::{LazyContext, TypedFinder, TypedFinding, check_typed_sites},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
 };
@@ -744,11 +744,12 @@ impl TypedFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
+        let context = context.get()?;
         let mut disjunctions = Disjunctions {
             database,
             truths,

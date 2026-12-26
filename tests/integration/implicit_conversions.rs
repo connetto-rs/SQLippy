@@ -683,3 +683,17 @@ fn a_lookup_error_is_reported_and_stops_the_statement() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn a_declared_plpgsql_variable_is_compared_by_its_type() {
+    let reported = |declared: &str| {
+        schema_messages(&format!(
+            "CREATE FUNCTION f() RETURNS SETOF INT LANGUAGE plpgsql AS $$
+             DECLARE wanted {declared} := 1;
+             BEGIN RETURN QUERY SELECT id FROM t WHERE id = wanted; END $$;"
+        ))
+        .len()
+    };
+    assert_eq!(reported("NUMERIC"), 1);
+    assert_eq!(reported("INT"), 0);
+}

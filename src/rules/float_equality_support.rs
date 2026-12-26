@@ -30,7 +30,7 @@ use crate::{
         literal_support::{number_literal, text_literal},
         operand_support::right_values,
         trigger_support::last_name,
-        typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
+        typed_site_support::{LazyContext, TypedFinder, TypedFinding, check_typed_sites},
     },
     traits::Reporter,
 };
@@ -977,11 +977,12 @@ impl TypedFinder for Operands {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
+        let context = context.get()?;
         Ok(equalities(context, Engine::of(database), node, |_| ())?
             .into_iter()
             .filter(|equality| equality.operands == *self)

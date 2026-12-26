@@ -5,19 +5,20 @@
 
 use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
-use std::fmt::Display;
+use std::{cell::OnceCell, fmt::Display};
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ExpressionContext, ExpressionScope, IdentifierCase},
+    structs::{EmbeddedSql, ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{CheckConstraintLike, DatabaseLike, FunctionLike, PolicyLike, TableLike, ViewLike},
 };
+use sqlparser::ast::Statement;
 
 use crate::{
     error::{Interruption, PolicySite},
     rules::{
         expression_site_support::body_statements, function_reach_support::is_builtin,
-        policy_support::walked_clauses,
+        plpgsql_site_support::plpgsql_sites, policy_support::walked_clauses,
     },
     traits::{Reporter, reporter::signature},
 };
@@ -35,6 +36,11 @@ pub(crate) struct Located<L> {
     /// Where the finding sits.
     pub(crate) location: L,
     pub(crate) finding: TypedFinding,
+}
+
+/// `located` without its locations.
+pub(crate) fn bare<L>(located: Vec<Located<L>>) -> Vec<TypedFinding> {
+    located.into_iter().map(|found| found.finding).collect()
 }
 
 /// The findings of one walk, each located by `locate`, an equal finding
@@ -73,6 +79,38 @@ impl<L> Findings<L> {
     }
 }
 
+/// The context typing a node, built when a rule first reads it, so that a
+/// rule with nothing to type in the node resolves none of its names.
+pub(crate) struct LazyContext<'b, 'n, 'db, DB: DatabaseLike> {
+    build: &'b dyn Fn() -> Result<ExpressionContext<'n, 'db, DB>, LookupError>,
+    built: OnceCell<ExpressionContext<'n, 'db, DB>>,
+}
+
+impl<'b, 'n, 'db, DB: DatabaseLike> LazyContext<'b, 'n, 'db, DB> {
+    /// The context `build` makes.
+    pub(crate) const fn new(
+        build: &'b dyn Fn() -> Result<ExpressionContext<'n, 'db, DB>, LookupError>,
+    ) -> Self {
+        Self {
+            build,
+            built: OnceCell::new(),
+        }
+    }
+
+    /// The context, built on the first call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors resolving the relations of the node.
+    pub(crate) fn get(&self) -> Result<&ExpressionContext<'n, 'db, DB>, LookupError> {
+        if let Some(context) = self.built.get() {
+            return Ok(context);
+        }
+        let context = (self.build)()?;
+        Ok(self.built.get_or_init(|| context))
+    }
+}
+
 /// What one rule finds in expressions whose operands it reads through their
 /// bindings and types.
 pub(crate) trait TypedFinder {
@@ -89,10 +127,26 @@ pub(crate) trait TypedFinder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError>;
+
+    /// The findings of `node` in the body of `function`, for a finder whose
+    /// answer depends on the settings the function runs under.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup error resolving a name of `node` raised.
+    fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
+        &self,
+        truths: Truths<'_, DB>,
+        _function: &DB::Function,
+        context: &LazyContext<'_, '_, '_, DB>,
+        node: &V,
+    ) -> Result<Vec<TypedFinding>, LookupError> {
+        self.find(truths, context, node, false)
+    }
 
     /// Why a finding is a problem, continuing its sentence.
     fn problem(&self) -> &'static str;
@@ -109,7 +163,8 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
     let truths = reporter.truths();
     let problem = finder.problem();
     for view in database.views() {
-        let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
+        let build = || ExpressionContext::new(view.definition(), database, IdentifierCase::Folded);
+        let context = LazyContext::new(&build);
         for finding in finder.find(truths, &context, view.definition(), false)? {
             reporter.view(
                 view,
@@ -123,7 +178,8 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
         }
     }
     for view in database.materialized_views() {
-        let context = ExpressionContext::new(view.definition(), database, IdentifierCase::Folded)?;
+        let build = || ExpressionContext::new(view.definition(), database, IdentifierCase::Folded);
+        let context = LazyContext::new(&build);
         for finding in finder.find(truths, &context, view.definition(), false)? {
             reporter.materialized_view(
                 view,
@@ -143,12 +199,15 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
                 let Some(expression) = expression else {
                     continue;
                 };
-                let context = ExpressionContext::for_expression(
-                    expression,
-                    &scope,
-                    database,
-                    IdentifierCase::Folded,
-                )?;
+                let build = || {
+                    ExpressionContext::for_expression(
+                        expression,
+                        &scope,
+                        database,
+                        IdentifierCase::Folded,
+                    )
+                };
+                let context = LazyContext::new(&build);
                 for finding in finder.find(truths, &context, expression, true)? {
                     let message = format!(
                         "Policy '{}' on '{}' uses {} in its {clause} clause, {problem}.",
@@ -174,12 +233,15 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
         }
         for check in table.check_constraints(database)? {
             let expression = check.expression(database);
-            let context = ExpressionContext::for_expression(
-                expression,
-                &scope,
-                database,
-                IdentifierCase::Folded,
-            )?;
+            let build = || {
+                ExpressionContext::for_expression(
+                    expression,
+                    &scope,
+                    database,
+                    IdentifierCase::Folded,
+                )
+            };
+            let context = LazyContext::new(&build);
             for finding in finder.find(truths, &context, expression, false)? {
                 reporter.table(
                     table,
@@ -196,6 +258,26 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
     check_function_bodies(finder, database, reporter)
 }
 
+/// Reports `found`, the findings of `statement`, each located by the text it
+/// was written as.
+pub(crate) fn report_statement<DB: DatabaseLike>(
+    finder: &impl TypedFinder,
+    statement: &Statement,
+    found: Vec<Located<String>>,
+    reporter: &mut Reporter<'_, DB>,
+) -> Result<(), Interruption> {
+    let problem = finder.problem();
+    for Located { location, finding } in found {
+        reporter.statement(
+            statement,
+            location,
+            format!("The statement uses {}, {problem}.", finding.found),
+            finding.resolution,
+        )?;
+    }
+    Ok(())
+}
+
 /// Reports the findings of SQL and PL/pgSQL function bodies.
 fn check_function_bodies<DB: DatabaseLike>(
     finder: &impl TypedFinder,
@@ -210,30 +292,54 @@ fn check_function_bodies<DB: DatabaseLike>(
     for function in functions {
         let scope = ExpressionScope::FunctionBody(function);
         let mut findings = Vec::new();
-        for statement in &body_statements(function) {
-            let context = ExpressionContext::for_statement(
-                statement,
-                &scope,
-                database,
-                IdentifierCase::Folded,
-            )?;
-            findings.extend(finder.find(truths, &context, statement, false)?);
+        if function.stored_language().as_deref() == Some("plpgsql") {
+            plpgsql_sites(database, function, |site| {
+                let build = || site.context(IdentifierCase::Folded);
+                let context = LazyContext::new(&build);
+                findings.extend(match site.sql() {
+                    EmbeddedSql::Statement(statement) => {
+                        finder.find_in_body(truths, function, &context, statement)?
+                    }
+                    EmbeddedSql::Expression(query) => {
+                        finder.find_in_body(truths, function, &context, query)?
+                    }
+                });
+                Ok(())
+            })?;
+        } else {
+            for statement in &body_statements(function) {
+                let build = || {
+                    ExpressionContext::for_statement(
+                        statement,
+                        &scope,
+                        database,
+                        IdentifierCase::Folded,
+                    )
+                };
+                let context = LazyContext::new(&build);
+                findings.extend(finder.find_in_body(truths, function, &context, statement)?);
+            }
         }
         if let Some(statements) = function.atomic_statements(database)? {
             for statement in statements.iter() {
-                let context = ExpressionContext::for_statement(
-                    statement,
-                    &scope,
-                    database,
-                    IdentifierCase::Folded,
-                )?;
-                findings.extend(finder.find(truths, &context, statement, false)?);
+                let build = || {
+                    ExpressionContext::for_statement(
+                        statement,
+                        &scope,
+                        database,
+                        IdentifierCase::Folded,
+                    )
+                };
+                let context = LazyContext::new(&build);
+                findings.extend(finder.find_in_body(truths, function, &context, statement)?);
             }
         }
         if let Some(body) = function.body_expression(database)? {
-            let context =
-                ExpressionContext::for_expression(&body, &scope, database, IdentifierCase::Folded)?;
-            findings.extend(finder.find(truths, &context, body.as_ref(), false)?);
+            let build = || {
+                ExpressionContext::for_expression(&body, &scope, database, IdentifierCase::Folded)
+            };
+            let context = LazyContext::new(&build);
+            findings.extend(finder.find_in_body(truths, function, &context, body.as_ref())?);
         }
         for finding in findings {
             reporter.function(

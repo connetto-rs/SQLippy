@@ -28,7 +28,9 @@ use crate::{
         function_reach_support::calls_catalog,
         interval_class_support::{ClassReader, Classes, called},
         operand_support::right_values,
-        typed_site_support::{Findings, Located, TypedFinder, TypedFinding, check_typed_sites},
+        typed_site_support::{
+            Findings, LazyContext, Located, TypedFinder, TypedFinding, check_typed_sites,
+        },
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -808,11 +810,12 @@ impl TypedFinder for Finder {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
+        let context = context.get()?;
         Ok(mixes(database, context, node, |_| ())?
             .into_iter()
             .map(|mix| mix.finding)
