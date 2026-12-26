@@ -100,6 +100,23 @@ fn a_column_a_client_role_may_write_is_reported_for_each_writing_command() {
 }
 
 #[test]
+fn a_computed_column_is_not_reported_while_the_one_it_reads_is() {
+    let findings = reported(
+        app(),
+        "CREATE ROLE app;
+         CREATE TABLE readings (
+             id INTEGER PRIMARY KEY,
+             epoch_s BIGINT NOT NULL,
+             taken_at TIMESTAMPTZ GENERATED ALWAYS AS (to_timestamp(epoch_s)) STORED,
+             synced_at TIMESTAMPTZ NOT NULL,
+             synced_utc_at TIMESTAMP GENERATED ALWAYS AS (synced_at AT TIME ZONE 'UTC') VIRTUAL
+         );",
+    );
+    let objects: Vec<&str> = findings.iter().map(|(object, _)| object.as_str()).collect();
+    assert_eq!(objects, ["readings.synced_at"]);
+}
+
+#[test]
 fn the_resolution_offers_a_trigger_for_the_written_commands_and_a_clock_check() {
     let mut constrainer: GenericConstrainer<ParserDB> = ClientChosenTimestamp::default().into();
     constrainer.set_deployment(app());
