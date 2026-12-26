@@ -140,6 +140,33 @@ fn a_lifecycle_boolean_a_foreign_key_copies_is_judged_as_its_source() {
 }
 
 #[test]
+fn a_computed_lifecycle_boolean_is_not_reported() {
+    let sql = "CREATE TABLE templates (
+                   id INT PRIMARY KEY,
+                   state_id TEXT NOT NULL,
+                   is_published BOOLEAN NOT NULL GENERATED ALWAYS AS (state_id <> 'draft') STORED,
+                   is_archived BOOLEAN GENERATED ALWAYS AS (state_id = 'archived') VIRTUAL,
+                   deleted BOOLEAN NOT NULL,
+                   is_deleted BOOLEAN GENERATED ALWAYS AS (deleted) STORED,
+                   UNIQUE (id, is_published)
+               );
+               CREATE TABLE steps (
+                   id INT PRIMARY KEY,
+                   template_id INT NOT NULL,
+                   published BOOLEAN NOT NULL,
+                   FOREIGN KEY (template_id, published) REFERENCES templates (id, is_published)
+               );";
+    assert_eq!(
+        objects(
+            BooleanStateWithoutTime::default(),
+            Deployment::default(),
+            sql
+        ),
+        ["templates.deleted"]
+    );
+}
+
+#[test]
 fn a_lifecycle_boolean_copying_a_column_named_for_no_event_is_not_reported() {
     let sql = "CREATE TABLE resources (
                    id INT PRIMARY KEY,

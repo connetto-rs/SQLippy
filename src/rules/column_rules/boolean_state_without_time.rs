@@ -32,7 +32,9 @@ rule_definition!(
     /// moment column named for the same event, such as `revoked_at`, already
     /// keeps the time and is not reported. A column a foreign key forces to
     /// equal a referenced column whenever it is set is a copy that records no
-    /// event of its own, and is judged as the column it copies.
+    /// event of its own, and is judged as the column it copies. A computed
+    /// `GENERATED ALWAYS AS (expression)` column records no event either and
+    /// is not reported.
     ///
     /// # Example
     ///
@@ -66,13 +68,17 @@ rule_definition!(
     Basis::Names
 );
 
-/// Whether `column` is named for an event whose moment its table does not
-/// keep in a column named for it, such as `revoked_at`.
-fn names_untimed_event<DB: DatabaseLike>(
+/// Whether `column` holds a value of its own, not one computed from its row,
+/// and is named for an event whose moment its table does not keep in a column
+/// named for it, such as `revoked_at`.
+fn records_untimed_event<DB: DatabaseLike>(
     database: &DB,
     vocabularies: &[Vocabulary],
     column: &DB::Column,
 ) -> Result<bool, LookupError> {
+    if column.generation_expression().is_some() {
+        return Ok(false);
+    }
     let Some(event) = lifecycle_event(vocabularies, column.column_name()) else {
         return Ok(false);
     };
@@ -109,7 +115,7 @@ impl<DB: DatabaseLike> ColumnRule for BooleanStateWithoutTime<DB> {
             return Ok(());
         }
         if holds_through_references(truths, column, |source| {
-            Ok(!names_untimed_event(database, vocabularies, source)?)
+            Ok(!records_untimed_event(database, vocabularies, source)?)
         })? {
             return Ok(());
         }
