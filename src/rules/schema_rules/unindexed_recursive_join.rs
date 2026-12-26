@@ -6,7 +6,6 @@ use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ExpressionContext, ExpressionScope, IdentifierCase},
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike, ViewLike},
 };
 use sqlparser::ast::Statement;
@@ -291,16 +290,12 @@ impl<DB: DatabaseLike> QueryRule for UnindexedRecursiveJoin<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        let build = || {
-            ExpressionContext::for_statement(
-                statement,
-                &ExpressionScope::Empty,
-                database,
-                IdentifierCase::Folded,
-            )
-        };
-        let context = LazyContext::new(&build);
-        let found = unindexed(reporter.truths(), &context, statement, None)?;
-        report_statement(&UnindexedJoins, statement, found, reporter)
+        report_statement(
+            &UnindexedJoins,
+            database,
+            statement,
+            reporter,
+            |truths, context| unindexed(truths, context, statement, None),
+        )
     }
 }

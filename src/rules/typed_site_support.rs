@@ -258,14 +258,31 @@ pub(crate) fn check_typed_sites<DB: DatabaseLike>(
     check_function_bodies(finder, database, reporter)
 }
 
-/// Reports `found`, the findings of `statement`, each located by the text it
-/// was written as.
+/// Reports what `find` answers for `statement` with the context typing it,
+/// each finding located by the text it was written as.
+///
+/// # Errors
+///
+/// Returns the errors `find` returns.
 pub(crate) fn report_statement<DB: DatabaseLike>(
     finder: &impl TypedFinder,
+    database: &DB,
     statement: &Statement,
-    found: Vec<Located<String>>,
     reporter: &mut Reporter<'_, DB>,
+    find: impl FnOnce(
+        Truths<'_, DB>,
+        &LazyContext<'_, '_, '_, DB>,
+    ) -> Result<Vec<Located<String>>, LookupError>,
 ) -> Result<(), Interruption> {
+    let build = || {
+        ExpressionContext::for_statement(
+            statement,
+            &ExpressionScope::Empty,
+            database,
+            IdentifierCase::Folded,
+        )
+    };
+    let found = find(reporter.truths(), &LazyContext::new(&build))?;
     let problem = finder.problem();
     for Located { location, finding } in found {
         reporter.statement(
@@ -292,6 +309,7 @@ fn check_function_bodies<DB: DatabaseLike>(
     for function in functions {
         let scope = ExpressionScope::FunctionBody(function);
         let mut findings = Vec::new();
+        let mut text = Vec::new();
         if function.stored_language().as_deref() == Some("plpgsql") {
             plpgsql_sites(database, function, |site| {
                 let build = || site.context(IdentifierCase::Folded);
@@ -307,32 +325,23 @@ fn check_function_bodies<DB: DatabaseLike>(
                 Ok(())
             })?;
         } else {
-            for statement in &body_statements(function) {
-                let build = || {
-                    ExpressionContext::for_statement(
-                        statement,
-                        &scope,
-                        database,
-                        IdentifierCase::Folded,
-                    )
-                };
-                let context = LazyContext::new(&build);
-                findings.extend(finder.find_in_body(truths, function, &context, statement)?);
-            }
+            text = body_statements(function);
         }
-        if let Some(statements) = function.atomic_statements(database)? {
-            for statement in statements.iter() {
-                let build = || {
-                    ExpressionContext::for_statement(
-                        statement,
-                        &scope,
-                        database,
-                        IdentifierCase::Folded,
-                    )
-                };
-                let context = LazyContext::new(&build);
-                findings.extend(finder.find_in_body(truths, function, &context, statement)?);
-            }
+        let atomic = function.atomic_statements(database)?;
+        for statement in text
+            .iter()
+            .chain(atomic.iter().flat_map(|body| body.iter()))
+        {
+            let build = || {
+                ExpressionContext::for_statement(
+                    statement,
+                    &scope,
+                    database,
+                    IdentifierCase::Folded,
+                )
+            };
+            let context = LazyContext::new(&build);
+            findings.extend(finder.find_in_body(truths, function, &context, statement)?);
         }
         if let Some(body) = function.body_expression(database)? {
             let build = || {

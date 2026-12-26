@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use sql_traits::{
     errors::LookupError,
-    structs::{ExpressionContext, ExpressionScope, IdentifierCase, TargetName},
+    structs::TargetName,
     traits::{DatabaseLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
@@ -330,16 +330,12 @@ impl<DB: DatabaseLike> QueryRule for DuplicatingRecursiveCte<DB> {
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        let build = || {
-            ExpressionContext::for_statement(
-                statement,
-                &ExpressionScope::Empty,
-                database,
-                IdentifierCase::Folded,
-            )
-        };
-        let context = LazyContext::new(&build);
-        let found = duplicating(reporter.truths(), &context, statement, None)?;
-        report_statement(&DuplicatingItems, statement, found, reporter)
+        report_statement(
+            &DuplicatingItems,
+            database,
+            statement,
+            reporter,
+            |truths, context| duplicating(truths, context, statement, None),
+        )
     }
 }

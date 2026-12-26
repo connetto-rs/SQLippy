@@ -28,7 +28,7 @@ use crate::{
     rules::{
         clause_support::{flow, projected},
         typed_site_support::{
-            Findings, LazyContext, Located, TypedFinder, TypedFinding, check_typed_sites,
+            Findings, LazyContext, Located, TypedFinder, TypedFinding, bare, check_typed_sites,
         },
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -965,10 +965,7 @@ impl TypedFinder for Finder {
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
         let context = context.get()?;
-        Ok(conversions(database, context, node, |_| ())?
-            .into_iter()
-            .map(|conversion| conversion.finding)
-            .collect())
+        Ok(bare(conversions(database, context, node, |_| ())?))
     }
 
     fn problem(&self) -> &'static str {
