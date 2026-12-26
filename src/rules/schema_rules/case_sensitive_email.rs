@@ -37,7 +37,7 @@ use crate::{
         name_support::names_email,
         policy_support::{compared_fields, equated},
         type_support::underlying_type,
-        typed_site_support::{TypedFinder, TypedFinding, check_typed_sites},
+        typed_site_support::{LazyContext, TypedFinder, TypedFinding, check_typed_sites},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, SchemaRule},
     vocabulary::Vocabulary,
@@ -462,11 +462,12 @@ impl TypedFinder for Finder<'_> {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
+        let context = context.get()?;
         let mut comparisons = Comparisons {
             database,
             context,

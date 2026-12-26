@@ -36,7 +36,7 @@ use crate::{
         ladder_support::listed_arguments,
         literal_support::text_literal,
         operand_support::right_values,
-        typed_site_support::{TypedFinder, TypedFinding},
+        typed_site_support::{LazyContext, TypedFinder, TypedFinding},
     },
     traits::Reporter,
 };
@@ -265,11 +265,12 @@ impl<J: Judge> TypedFinder for Finder<J> {
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
-        context: &ExpressionContext<'_, '_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
         _clause: bool,
     ) -> Result<Vec<TypedFinding>, LookupError> {
         let database = truths.database();
+        let context = context.get()?;
         Ok(located(&self.0, database, context, node)?
             .into_iter()
             .map(|(_, finding)| finding)

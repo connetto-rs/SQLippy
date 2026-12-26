@@ -15,8 +15,11 @@ use crate::{
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
     rules::{
         cte_support::scoped_recursive_items,
-        expression_site_support::{ExpressionFinder, check_schema, check_statement},
         index_support::{indexed, snapshot_indexed},
+        typed_site_support::{
+            LazyContext, Located, TypedFinder, TypedFinding, bare, check_typed_sites,
+            report_statement,
+        },
         walked_relation_support::{Fence, Leaf, Place, Reader, written_name},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
@@ -83,16 +86,18 @@ fn judge_leaves<'q, DB: DatabaseLike>(
 /// `path`, or on the database's search path when `None`.
 fn unindexed<DB: DatabaseLike, V: Walk + ?Sized>(
     truths: Truths<'_, DB>,
+    context: &LazyContext<'_, '_, '_, DB>,
     node: &V,
     path: Option<&[(Cow<'_, str>, bool)]>,
-) -> Result<Vec<(String, String)>, LookupError> {
+) -> Result<Vec<Located<String>>, LookupError> {
     let database = truths.database();
     let mut found = Vec::new();
     scoped_recursive_items(node, |item, recursive, items, root| {
         let Some((factor, exposed, _)) = recursive.walked() else {
             return Ok(());
         };
-        let rows = Reader::new(truths).factor(factor, Place::new(items, path, root))?;
+        let rows =
+            Reader::new(truths, root, context).factor(factor, Place::new(items, path, root))?;
         let Some(rows) = rows else {
             return Ok(());
         };
@@ -136,43 +141,52 @@ fn unindexed<DB: DatabaseLike, V: Walk + ?Sized>(
             }
             Some(Verdict::HandedOff) | None => return Ok(()),
         };
-        found.push((
-            format!(
-                "the recursive `WITH` item '{}' joining its working table {joined}",
-                item.alias.name
-            ),
-            item.to_string(),
-        ));
+        found.push(Located {
+            location: item.to_string(),
+            finding: TypedFinding {
+                found: format!(
+                    "the recursive `WITH` item '{}' joining its working table {joined}",
+                    item.alias.name
+                ),
+                resolution: RESOLUTION.to_owned(),
+            },
+        });
         Ok(())
     })?;
     Ok(found)
 }
 
-impl ExpressionFinder for UnindexedJoins {
+/// The corrected shape.
+const RESOLUTION: &str = "Create an index on the walked table leading with the column the recursive term joins on, and keep a view, derived table or `WITH` item in between simple enough for PostgreSQL to pull up into the recursive term.";
+
+impl TypedFinder for UnindexedJoins {
+    fn reads_checks(&self) -> bool {
+        false
+    }
+
     fn find<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
-    ) -> Result<Vec<(String, String)>, LookupError> {
-        unindexed(truths, node, None)
+        _clause: bool,
+    ) -> Result<Vec<TypedFinding>, LookupError> {
+        Ok(bare(unindexed(truths, context, node, None)?))
     }
 
     fn find_in_body<DB: DatabaseLike, V: Walk + ?Sized>(
         &self,
         truths: Truths<'_, DB>,
         function: &DB::Function,
+        context: &LazyContext<'_, '_, '_, DB>,
         node: &V,
-    ) -> Result<Vec<(String, String)>, LookupError> {
-        let database = truths.database();
-        unindexed(truths, node, function.search_path(database)?.as_deref())
+    ) -> Result<Vec<TypedFinding>, LookupError> {
+        let path = function.search_path(truths.database())?;
+        Ok(bare(unindexed(truths, context, node, path.as_deref())?))
     }
 
     fn problem(&self) -> &'static str {
         "so every step of the walk scans the whole table"
-    }
-
-    fn resolution(&self) -> &'static str {
-        "Create an index on the walked table leading with the column the recursive term joins on, and keep a view, derived table or `WITH` item in between simple enough for PostgreSQL to pull up into the recursive term."
     }
 }
 
@@ -263,7 +277,7 @@ impl<DB: DatabaseLike> SchemaRule for UnindexedRecursiveJoin<DB> {
         database: &Self::Database,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_schema(&UnindexedJoins, database, reporter)
+        check_typed_sites(&UnindexedJoins, database, reporter)
     }
 }
 
@@ -272,10 +286,16 @@ impl<DB: DatabaseLike> QueryRule for UnindexedRecursiveJoin<DB> {
 
     fn check_statement(
         &self,
-        _database: &Self::Database,
+        database: &Self::Database,
         statement: &Statement,
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
-        check_statement(&UnindexedJoins, statement, reporter)
+        report_statement(
+            &UnindexedJoins,
+            database,
+            statement,
+            reporter,
+            |truths, context| unindexed(truths, context, statement, None),
+        )
     }
 }

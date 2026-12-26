@@ -323,3 +323,138 @@ fn a_function_body_resolves_the_walked_table_on_its_own_search_path() {
     objects.sort_unstable();
     assert_eq!(objects, ["plpgsql_below(INT)", "public_below(INT)"]);
 }
+
+/// The `owners` and `nodes` tables, each keyed by its namespace and id.
+const HOLDER_TABLES: &str =
+    "CREATE TABLE owners (namespace_id UUID, id UUID, PRIMARY KEY (namespace_id, id));
+    CREATE TABLE nodes (namespace_id UUID, id UUID, owner_namespace_id UUID, owner_id UUID,
+        holder_namespace_id UUID, holder_id UUID, PRIMARY KEY (namespace_id, id));";
+
+/// Whether a walk from holder to holder finds a cycle among the nodes
+/// `condition` keeps, read twice through an item folded into each reader.
+fn holder_cycle(condition: &str) -> String {
+    format!(
+        "WITH RECURSIVE holders AS NOT MATERIALIZED (
+             SELECT node.namespace_id, node.id, node.holder_namespace_id, node.holder_id
+             FROM nodes node
+             JOIN owners owner ON (owner.namespace_id, owner.id) = (node.owner_namespace_id, node.owner_id)
+             WHERE {condition} AND node.holder_id IS NOT NULL
+         ),
+         chains AS (
+             SELECT namespace_id, id, holder_namespace_id, holder_id FROM holders
+             UNION
+             SELECT chain.namespace_id, chain.id, holder.holder_namespace_id, holder.holder_id
+             FROM chains chain
+             JOIN holders holder
+               ON (holder.namespace_id, holder.id) = (chain.holder_namespace_id, chain.holder_id)
+         )
+         SELECT 1 FROM chains WHERE (namespace_id, id) = (holder_namespace_id, holder_id)"
+    )
+}
+
+#[test]
+fn an_item_comparing_with_a_typed_name_of_its_function_is_folded() {
+    let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
+    let by_argument = holder_cycle(
+        "(node.owner_namespace_id, node.owner_id) = (selected_namespace, selected_owner)",
+    );
+    let by_position = holder_cycle("(node.owner_namespace_id, node.owner_id) = ($1, $2)");
+    let by_variable = holder_cycle("node.owner_id = wanted");
+    let by_new = holder_cycle("node.owner_id = NEW.owner_id");
+    for function in [
+        format!(
+            "CREATE FUNCTION f(selected_namespace UUID, selected_owner UUID) RETURNS VOID LANGUAGE plpgsql AS $$
+             BEGIN IF EXISTS ({by_argument}) THEN RAISE EXCEPTION 'holder cycle'; END IF; END $$;"
+        ),
+        format!(
+            "CREATE FUNCTION f(UUID, UUID) RETURNS SETOF INT LANGUAGE plpgsql AS $$
+             BEGIN RETURN QUERY {by_position}; END $$;"
+        ),
+        format!(
+            "CREATE FUNCTION f() RETURNS SETOF INT LANGUAGE plpgsql AS $$
+             DECLARE wanted UUID; BEGIN RETURN QUERY {by_variable}; END $$;"
+        ),
+        format!(
+            "CREATE FUNCTION f() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN IF EXISTS ({by_new}) THEN RAISE EXCEPTION 'holder cycle'; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER t AFTER INSERT ON nodes FOR EACH ROW EXECUTE FUNCTION f();"
+        ),
+        format!(
+            "CREATE FUNCTION f(selected_namespace UUID, selected_owner UUID) RETURNS SETOF INT LANGUAGE sql AS $$ {by_argument} $$;"
+        ),
+        format!(
+            "CREATE FUNCTION f(UUID, UUID) RETURNS SETOF INT LANGUAGE sql AS $$ {by_position} $$;"
+        ),
+        format!(
+            "CREATE FUNCTION f(selected_namespace UUID, selected_owner UUID) RETURNS BOOLEAN LANGUAGE sql RETURN EXISTS ({by_argument});"
+        ),
+        format!(
+            "CREATE FUNCTION f(selected_namespace UUID, selected_owner UUID) RETURNS SETOF INT LANGUAGE sql BEGIN ATOMIC {by_argument}; END;"
+        ),
+    ] {
+        let found = findings(
+            &constrainer,
+            "unindexed_recursive_join",
+            &format!("{HOLDER_TABLES} {function}"),
+        );
+        assert!(found.is_empty(), "{function}\n{found:?}");
+    }
+}
+
+#[test]
+fn an_item_of_a_policy_comparing_with_a_column_of_its_table_is_folded() {
+    let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
+    let below = holder_cycle("node.owner_id = documents.author_id");
+    let found = findings(
+        &constrainer,
+        "unindexed_recursive_join",
+        &format!(
+            "{HOLDER_TABLES}
+             CREATE TABLE documents (id UUID PRIMARY KEY, author_id UUID);
+             CREATE POLICY p ON documents USING (NOT EXISTS ({below}));"
+        ),
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_walk_in_an_atomic_body_is_judged() {
+    let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
+    let found = findings(
+        &constrainer,
+        "unindexed_recursive_join",
+        "CREATE TABLE groups (id INT PRIMARY KEY, parent_id INT);
+         CREATE FUNCTION below(root INT) RETURNS SETOF INT LANGUAGE sql BEGIN ATOMIC
+           WITH RECURSIVE r(id) AS (SELECT root UNION SELECT g.id FROM groups g JOIN r ON g.parent_id = r.id) SELECT id FROM r;
+         END;",
+    );
+    let objects: Vec<&str> = found.iter().map(|(_, object, _)| object.as_str()).collect();
+    assert_eq!(objects, ["below(INT)"]);
+}
+
+#[test]
+fn an_item_of_a_function_calling_a_volatile_function_is_evaluated_whole() {
+    let constrainer: GenericConstrainer<ParserDB> = UnindexedRecursiveJoin::default().into();
+    let sampled = holder_cycle("node.owner_id = wanted AND random() < 0.5");
+    for function in [
+        format!(
+            "CREATE FUNCTION f(wanted UUID) RETURNS SETOF INT LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY {sampled}; END $$;"
+        ),
+        format!(
+            "CREATE FUNCTION f(wanted UUID) RETURNS SETOF INT LANGUAGE sql AS $$ {sampled} $$;"
+        ),
+    ] {
+        let found = findings(
+            &constrainer,
+            "unindexed_recursive_join",
+            &format!("{HOLDER_TABLES} {function}"),
+        );
+        let [(_, _, message)] = found.as_slice() else {
+            panic!("{function}\n{found:?}");
+        };
+        assert!(
+            message.contains("because it calls a volatile function"),
+            "{message}"
+        );
+    }
+}
