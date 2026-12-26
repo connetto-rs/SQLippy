@@ -45,7 +45,9 @@ use crate::{
 /// the source does not prove that it lacks `INSERT` or `UPDATE` on it, by a
 /// table or column privilege held directly, through `PUBLIC` or through a
 /// role it inherits from. A default such as `DEFAULT now()` stamps nothing,
-/// since a client writing the column replaces it.
+/// since a client writing the column replaces it. PostgreSQL refuses every
+/// value written to a `GENERATED ALWAYS AS (expression)` column, so a computed
+/// column is not reported.
 ///
 /// A `BEFORE` row trigger firing on the command in `origin` sessions, as one
 /// left enabled or set `ENABLE ALWAYS` does, stamps the column when every
@@ -566,7 +568,7 @@ impl<DB: DatabaseLike> ColumnRule for ClientChosenTimestamp<DB> {
         let column_name = column.column_name();
 
         // Identify time-related columns by suffix "_at".
-        if !column_name.ends_with("_at") {
+        if !column_name.ends_with("_at") || column.generation_expression().is_some() {
             return Ok(());
         }
 
