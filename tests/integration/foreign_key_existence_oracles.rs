@@ -4750,3 +4750,74 @@ fn guard_facts_together_meet_one_branch_of_a_read_policy() {
         );
     }
 }
+
+/// Objects of every finding on a key into resources each caller reads its
+/// own of, where a row passes the check `check`.
+fn owned_references(check: &str) -> Vec<String> {
+    objects(&format!(
+        "CREATE FUNCTION caller_id() RETURNS INT LANGUAGE sql STABLE
+           AS $$ SELECT current_setting('app.caller', true)::int $$;
+         CREATE TABLE resources (id INT PRIMARY KEY, owner_id INT NOT NULL);
+         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON resources TO app;
+         CREATE POLICY read_resources ON resources FOR SELECT TO app
+           USING (owner_id = current_setting('app.caller', true)::int);
+         CREATE FUNCTION owned(caller INT) RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT id FROM resources WHERE owner_id = caller $$;
+         CREATE FUNCTION others(caller INT) RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT id FROM resources WHERE owner_id <> caller $$;
+         CREATE TABLE refs (resource_id INT CONSTRAINT refs_resource REFERENCES resources (id));
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         GRANT INSERT ON refs TO app;
+         CREATE POLICY insert_refs ON refs FOR INSERT TO app WITH CHECK ({check});"
+    ))
+}
+
+#[test]
+fn each_arm_of_a_check_calling_scalar_helpers_is_read_through_its_own_helper() {
+    const READ: &str = "resource_id IN (SELECT id FROM resources)";
+    const OWNED: &str = "resource_id IN (SELECT owned(caller_id()))";
+    const OTHERS: &str = "resource_id IN (SELECT others(caller_id()))";
+    let reported = vec!["refs.refs_resource"];
+    for (check, expected) in [
+        (OWNED.to_owned(), vec![]),
+        (OTHERS.to_owned(), reported.clone()),
+        (format!("{READ} OR {OWNED}"), vec![]),
+        (format!("{OWNED} OR {READ}"), vec![]),
+        (format!("{OWNED} OR {OTHERS}"), reported.clone()),
+        (format!("{OTHERS} OR {OWNED}"), reported.clone()),
+        (format!("{OWNED} OR {READ} OR {OTHERS}"), reported),
+    ] {
+        assert_eq!(owned_references(&check), expected, "{check}");
+    }
+}
+
+#[test]
+fn each_role_is_judged_by_the_read_policies_it_meets_together() {
+    let deployment = Deployment::default()
+        .with_app_role("author")
+        .with_app_role("editor");
+    let sql = "CREATE ROLE author; CREATE ROLE editor;
+         CREATE TABLE resources (id INT PRIMARY KEY);
+         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON resources TO author, editor;
+         CREATE FUNCTION shared() RETURNS TABLE (id INT) LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 1 $$;
+         CREATE FUNCTION drafted() RETURNS TABLE (id INT) LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 2 $$;
+         CREATE FUNCTION edited() RETURNS TABLE (id INT) LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 3 $$;
+         CREATE POLICY read_shared ON resources FOR SELECT TO author, editor
+           USING (id IN (SELECT shared.id FROM shared()));
+         CREATE POLICY read_drafted ON resources FOR SELECT TO author
+           USING (id IN (SELECT drafted.id FROM drafted()));
+         CREATE POLICY read_edited ON resources FOR SELECT TO editor
+           USING (id IN (SELECT edited.id FROM edited()));
+         CREATE TABLE refs (resource_id INT CONSTRAINT refs_resource REFERENCES resources (id));
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         GRANT INSERT ON refs TO author, editor;
+         CREATE POLICY insert_refs ON refs FOR INSERT TO author, editor
+           WITH CHECK (resource_id IN (SELECT shared.id FROM shared())
+             OR resource_id IN (SELECT drafted.id FROM drafted()));";
+    assert_eq!(objects_under(deployment, sql), ["refs.refs_resource"]);
+}
