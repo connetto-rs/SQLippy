@@ -1760,12 +1760,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(false)
     }
 
-    /// Whether foreign keys pin every column `condition` reads in the
-    /// matched row to a column of one row `arm` reads, whose facts imply the
-    /// condition so stated. `pinned` holds the columns of the matched row
-    /// each row of the arm holds the values of, and `drawn_columns` the
-    /// origin in the arm of each written column it draws. A row in `tested`
-    /// already had its facts tested against the condition as written.
+    /// Whether foreign keys pin every column `condition`, or some arms of it
+    /// when it is a disjunction, reads in the matched row to a column of one
+    /// row `arm` reads, whose facts imply the condition so stated. `pinned`
+    /// holds the columns of the matched row each row of the arm holds the
+    /// values of, and `drawn_columns` the origin in the arm of each written
+    /// column it draws. A row in `tested` already had its facts tested
+    /// against the condition as written.
     fn pinned_implies(
         &self,
         arm: &Arm<'a, DB>,
@@ -1776,7 +1777,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         context: &[&Expr],
     ) -> Result<bool, LookupError> {
         for (index, (row, shared)) in arm.rows.iter().zip(pinned).enumerate() {
-            let Some(stated) = restated(condition.original, shared) else {
+            let Some(stated) = restated_arms(condition.original, shared) else {
                 continue;
             };
             if tested[index] && stated == *condition.original {
@@ -4968,6 +4969,19 @@ fn restated<C: ColumnLike>(condition: &Expr, shared: &[(&C, &C)]) -> Option<Expr
             .find(|(own, _)| own.stored_column_name() == name)
             .map(|(_, other)| other.stored_column_name().into_owned())
     })
+}
+
+/// The disjunction of the arms of `condition` that [`restated`] states of the
+/// other row, which implies `condition` there, or `None` when it states none.
+fn restated_arms<C: ColumnLike>(condition: &Expr, shared: &[(&C, &C)]) -> Option<Expr> {
+    disjuncts(condition)
+        .into_iter()
+        .filter_map(|arm| restated(arm, shared))
+        .reduce(|left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinaryOperator::Or,
+            right: Box::new(right),
+        })
 }
 
 /// `expression` with every column reference outside its subqueries named by
