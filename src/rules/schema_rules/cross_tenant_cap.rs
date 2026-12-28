@@ -1,7 +1,10 @@
 //! Submodule providing the `CrossTenantCap` rule.
 
 use crate::rules::truth_support::Truths;
-use sqlparser_expr_eval::predicate::{conjuncts, unwrapped};
+use sqlparser_expr_eval::{
+    predicate::{conjuncts, unwrapped},
+    syntax::unnest,
+};
 use std::{borrow::Cow, ops::ControlFlow};
 
 use sql_traits::{
@@ -9,7 +12,8 @@ use sql_traits::{
     traits::{ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    Expr, Ident, JoinConstraint, Query, Select, TableAlias, TableFactor, TableWithJoins, Visitor,
+    Expr, Ident, JoinConstraint, JoinOperator, Query, Select, TableAlias, TableFactor,
+    TableWithJoins, Visitor,
 };
 
 use crate::{
@@ -39,6 +43,60 @@ struct TenantRelation<'query, 'database, DB: DatabaseLike> {
     tenant: &'database [String],
     from: &'query TableWithJoins,
     position: usize,
+}
+
+/// Two operands a select equates, and the join whose condition does so.
+struct Equality<'query> {
+    left: &'query Expr,
+    right: &'query Expr,
+    /// The `FROM` item of the join and the position of the relation it adds,
+    /// absent for the select's filter.
+    join: Option<(&'query TableWithJoins, usize)>,
+}
+
+impl Equality<'_> {
+    /// The operands in both orders.
+    fn sides(&self) -> [(&Expr, &Expr); 2] {
+        [(self.left, self.right), (self.right, self.left)]
+    }
+
+    /// Whether the equality holds on every joined row in which `first` and
+    /// `second` are both present. An outer join keeps rows its condition
+    /// does not match, without the relations of the other side.
+    fn binds<DB: DatabaseLike>(
+        &self,
+        first: &TenantRelation<'_, '_, DB>,
+        second: &TenantRelation<'_, '_, DB>,
+    ) -> bool {
+        let Some((from, added)) = self.join else {
+            return true;
+        };
+        let right = || {
+            [first, second]
+                .iter()
+                .any(|relation| std::ptr::eq(relation.from, from) && relation.position == added)
+        };
+        let left = || {
+            [first, second]
+                .iter()
+                .any(|relation| std::ptr::eq(relation.from, from) && relation.position < added)
+        };
+        match &from.joins[added - 1].join_operator {
+            JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => right(),
+            JoinOperator::Right(_) | JoinOperator::RightOuter(_) => left(),
+            JoinOperator::FullOuter(_) => left() && right(),
+            _ => true,
+        }
+    }
+}
+
+/// Whether two operands of one select are written as the same value, casts
+/// included.
+fn same_value(left: &Expr, right: &Expr) -> bool {
+    match (unnest(left), unnest(right)) {
+        (Expr::Identifier(left), Expr::Identifier(right)) => same_name(left, right),
+        (left, right) => left == right,
+    }
 }
 
 /// Pairs of a column of one relation and the column of another it equals.
@@ -93,7 +151,12 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
     /// Checks pairs of tenant-keyed relations in one select.
     fn select(&self, select: &Select) -> Result<Option<[&'database DB::Table; 2]>, LookupError> {
         let mut relations = Vec::new();
-        let mut filters: Vec<&Expr> = select.selection.iter().flat_map(conjuncts).collect();
+        let mut filters: Vec<_> = select
+            .selection
+            .iter()
+            .flat_map(conjuncts)
+            .map(|filter| (filter, None))
+            .collect();
         for from in &select.from {
             for (position, factor) in std::iter::once(&from.relation)
                 .chain(from.joins.iter().map(|join| &join.relation))
@@ -130,20 +193,28 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
                     position,
                 });
             }
-            for join in &from.joins {
+            for (position, join) in from.joins.iter().enumerate() {
                 if let Some(JoinConstraint::On(condition)) = join_constraint(&join.join_operator) {
-                    filters.extend(conjuncts(condition));
+                    filters.extend(
+                        conjuncts(condition)
+                            .into_iter()
+                            .map(|filter| (filter, Some((from, position + 1)))),
+                    );
                 }
             }
         }
         let pairs: Vec<_> = filters
             .iter()
-            .flat_map(|filter| equated(unwrapped(filter)))
+            .flat_map(|&(filter, join)| {
+                equated(unwrapped(filter))
+                    .into_iter()
+                    .map(move |(left, right)| Equality { left, right, join })
+            })
             .collect();
         for (position, relation) in relations.iter().enumerate() {
             let mut pinned = false;
-            for &(left, right) in &pairs {
-                for (reference, value) in [(left, right), (right, left)] {
+            for equality in &pairs {
+                for (reference, value) in equality.sides() {
                     if self.request_value(value)
                         && let Some(column) = column(self.database, relation, reference)?
                         && column.is_primary_key(self.database)?
@@ -169,7 +240,7 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
     /// directly or through a foreign key between their tables.
     fn tenants_equal(
         &self,
-        pairs: &[(&Expr, &Expr)],
+        pairs: &[Equality<'_>],
         first: &TenantRelation<'_, 'database, DB>,
         second: &TenantRelation<'_, 'database, DB>,
     ) -> Result<bool, LookupError> {
@@ -202,7 +273,7 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
     /// unique key of a referenced table no table inherits from.
     fn bound_by_reference(
         &self,
-        pairs: &[(&Expr, &Expr)],
+        pairs: &[Equality<'_>],
         first: &TenantRelation<'_, 'database, DB>,
         second: &TenantRelation<'_, 'database, DB>,
     ) -> Result<EqualColumns<'database, DB>, LookupError> {
@@ -261,28 +332,66 @@ impl<'database, DB: DatabaseLike> TenantJoins<'database, '_, DB> {
     }
 
     /// Whether the select equates column `first_key` of `first` with column
-    /// `second_key` of `second`, through a `USING` or `NATURAL` join or one
-    /// of the equality `pairs`.
+    /// `second_key` of `second`, through a `USING` or `NATURAL` join, one of
+    /// the equality `pairs`, or a request value both equal.
     fn columns_equal(
         &self,
-        pairs: &[(&Expr, &Expr)],
+        pairs: &[Equality<'_>],
         first: (&TenantRelation<'_, '_, DB>, &str),
         second: (&TenantRelation<'_, '_, DB>, &str),
     ) -> Result<bool, LookupError> {
         Ok(self.implicit_equality(first, second)?
-            || self.explicit_equality(pairs, first, second)?)
+            || self.explicit_equality(pairs, first, second)?
+            || self.shared_value(pairs, first, second)?)
+    }
+
+    /// Whether the equality `pairs` equate column `first_key` of the first
+    /// relation and column `second_key` of the second with one request value
+    /// on every row joining the two.
+    fn shared_value(
+        &self,
+        pairs: &[Equality<'_>],
+        (first, first_key): (&TenantRelation<'_, '_, DB>, &str),
+        (second, second_key): (&TenantRelation<'_, '_, DB>, &str),
+    ) -> Result<bool, LookupError> {
+        let mut first_values = Vec::new();
+        let mut second_values = Vec::new();
+        for equality in pairs
+            .iter()
+            .filter(|equality| equality.binds(first, second))
+        {
+            for (reference, value) in equality.sides() {
+                // A cast can map two tenants to one value.
+                if matches!(unnest(reference), Expr::Cast { .. }) || !self.request_value(value) {
+                    continue;
+                }
+                for (relation, key, values) in [
+                    (first, first_key, &mut first_values),
+                    (second, second_key, &mut second_values),
+                ] {
+                    if column(self.database, relation, reference)?
+                        .is_some_and(|column| column.stored_column_name() == key)
+                    {
+                        values.push(value);
+                    }
+                }
+            }
+        }
+        Ok(first_values
+            .iter()
+            .any(|first| second_values.iter().any(|second| same_value(first, second))))
     }
 
     /// Whether one of the equality `pairs` equates column `first_key` of the
     /// first relation with column `second_key` of the second.
     fn explicit_equality(
         &self,
-        pairs: &[(&Expr, &Expr)],
+        pairs: &[Equality<'_>],
         (first, first_key): (&TenantRelation<'_, '_, DB>, &str),
         (second, second_key): (&TenantRelation<'_, '_, DB>, &str),
     ) -> Result<bool, LookupError> {
-        for &(left, right) in pairs {
-            for (first_side, second_side) in [(left, right), (right, left)] {
+        for equality in pairs {
+            for (first_side, second_side) in equality.sides() {
                 if column(self.database, first, first_side)?
                     .is_some_and(|column| column.stored_column_name() == first_key)
                     && column(self.database, second, second_side)?
@@ -375,7 +484,9 @@ impl<DB: DatabaseLike> Visitor for TenantJoins<'_, '_, DB> {
 /// A tenant column also matches when an enforced, not deferrable foreign key
 /// between the two tables pairs it and the join equates key columns covering
 /// a unique key of the referenced table, since the joined row is then the
-/// referenced row and carries the referencing row's tenant.
+/// referenced row and carries the referencing row's tenant. Two tenant
+/// columns equated with the same parameter, credential or request setting
+/// match as well.
 ///
 /// The rule does not run on SQLite, which has no stored functions.
 ///
@@ -461,7 +572,7 @@ impl<DB: DatabaseLike> SchemaRule for CrossTenantCap<DB> {
                 node.walk(&mut visitor).break_value().map_or(Ok(()), Err)
             })?;
             if let Some([first, second]) = visitor.found {
-                reporter.function(function, format!("Function '{}' joins request-selected table '{}' with table '{}' without matching their declared tenant keys.", signature(function, database), first.table_name(), second.table_name()), "Equate both declared tenant keys in a conjunct of the join or filter, or join on a unique key through a foreign key that pairs them.".to_owned())?;
+                reporter.function(function, format!("Function '{}' joins request-selected table '{}' with table '{}' without matching their declared tenant keys.", signature(function, database), first.table_name(), second.table_name()), "Equate both declared tenant keys in a conjunct of the join or filter, equate each with the same request value, or join on a unique key through a foreign key that pairs them.".to_owned())?;
             }
         }
         Ok(())
