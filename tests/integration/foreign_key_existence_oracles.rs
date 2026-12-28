@@ -4974,3 +4974,110 @@ fn a_key_drawn_from_a_row_meeting_some_arms_of_a_read_policy_is_clean() {
         assert_eq!(ruled_templates(&filter), ["refs.refs_template"], "{filter}");
     }
 }
+
+/// Objects of every finding on templates keyed into resources nobody reads,
+/// inserted under `check` and `extra`, with `caller_ns()` declared a
+/// principal accessor and each of `edits` replaced in the schema.
+fn live_templates(check: &str, extra: &str, edits: &[(&str, &str)]) -> Vec<String> {
+    let mut sql = format!(
+        "CREATE ROLE app;
+         CREATE FUNCTION caller_ns() RETURNS INT LANGUAGE sql STABLE AS $$ SELECT 1 $$;
+         CREATE TABLE resources (ns INT, id INT, parent_id INT, PRIMARY KEY (ns, id),
+           UNIQUE (ns, id, parent_id));
+         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY resources_none ON resources FOR SELECT TO app USING (false);
+         CREATE TABLE templates (ns INT, id INT, live_ns INT, live_id INT, project_id INT,
+           PRIMARY KEY (ns, id),
+           CONSTRAINT templates_live FOREIGN KEY (live_ns, live_id, project_id)
+             REFERENCES resources (ns, id, parent_id));
+         ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY templates_insert ON templates FOR INSERT TO app WITH CHECK ({check});
+         GRANT INSERT ON templates TO app;
+         {extra}"
+    );
+    for (from, to) in edits {
+        assert!(sql.contains(from), "{from}");
+        sql = sql.replace(from, to);
+    }
+    objects_under(
+        Deployment::default()
+            .with_app_role("app")
+            .with_principal_accessor("caller_ns()")
+            .unwrap(),
+        &sql,
+    )
+}
+
+#[test]
+fn a_key_the_check_equates_with_a_pinned_column_matches_only_the_writers_rows() {
+    for check in [
+        "ns = (SELECT caller_ns()) AND (live_ns, live_id) = (ns, id)",
+        "ns = (SELECT caller_ns()) AND live_ns = ns AND live_id = id",
+        "ns = live_ns AND ns = (SELECT caller_ns())",
+        "ns = (SELECT caller_ns()) AND project_id = ns AND live_ns = project_id",
+        "ns = (SELECT caller_ns()) AND ((live_ns, live_id) = (ns, id)
+           OR (live_ns, live_id, project_id) IN (SELECT r.ns, r.id, r.parent_id FROM resources r))",
+        "ns = (SELECT caller_ns()) AND (id > 0 OR project_id > 0)
+           AND ((live_ns = ns AND live_id = id)
+             OR (live_ns, live_id, project_id) IN (SELECT r.ns, r.id, r.parent_id FROM resources r))",
+    ] {
+        assert_eq!(
+            live_templates(check, "", &[]),
+            Vec::<String>::new(),
+            "{check}"
+        );
+    }
+    assert_eq!(
+        live_templates(
+            "(live_ns, live_id) = (ns, id)",
+            "CREATE POLICY templates_pinned ON templates AS RESTRICTIVE FOR INSERT TO app
+               WITH CHECK (ns = (SELECT caller_ns()));",
+            &[]
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_key_no_equality_ties_to_the_pinned_column_is_reported() {
+    const OWN_RESOURCES: &str = "GRANT INSERT ON resources TO app;
+        CREATE POLICY resources_insert ON resources FOR INSERT TO app
+          WITH CHECK (ns = (SELECT caller_ns()));";
+    assert_eq!(
+        live_templates(
+            "ns = (SELECT caller_ns()) AND (live_ns, live_id) = (ns, id)",
+            OWN_RESOURCES,
+            &[]
+        ),
+        Vec::<String>::new()
+    );
+    for check in [
+        "ns = (SELECT caller_ns()) AND live_id = id",
+        "ns = (SELECT caller_ns()) AND (live_id, project_id) = (ns, id)",
+        "ns = (SELECT caller_ns()) AND live_ns = project_id",
+        "ns = (SELECT caller_ns()) AND live_ns >= ns",
+        "ns > 0 AND (live_ns, live_id) = (ns, id)",
+        "ns = (SELECT caller_ns()) AND ((live_ns, live_id) = (ns, id) OR live_id = id)",
+        "(ns = (SELECT caller_ns()) AND live_id = id) OR (live_ns, live_id) = (ns, id)",
+    ] {
+        assert_eq!(
+            live_templates(check, OWN_RESOURCES, &[]),
+            ["templates.templates_live"],
+            "{check}"
+        );
+    }
+    // Two BIGINT values may equal one DOUBLE PRECISION value.
+    assert_eq!(
+        live_templates(
+            "ns = (SELECT caller_ns()) AND live_ns = ns",
+            OWN_RESOURCES,
+            &[
+                ("RETURNS INT", "RETURNS BIGINT"),
+                ("resources (ns INT", "resources (ns BIGINT"),
+                ("live_ns INT", "live_ns BIGINT"),
+                ("templates (ns INT", "templates (ns DOUBLE PRECISION"),
+            ]
+        ),
+        ["templates.templates_live"]
+    );
+}

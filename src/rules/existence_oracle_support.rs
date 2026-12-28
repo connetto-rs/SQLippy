@@ -47,8 +47,8 @@ use sqlparser::{
 use crate::{
     deployment::Deployment,
     rules::{
-        closed_set_support::{names_cast_column, names_column, stored_name},
-        consumed_key_support::Consumption,
+        closed_set_support::{names_cast_column, names_column, same_identity, stored_name},
+        consumed_key_support::{Consumption, column_named},
         cte_support::{WithScopes, modifies_data, stored_table},
         grant_support::schema_of,
         helper_set_support::{HelperSets, bound_body, recursive_walk, yielding_arms},
@@ -690,6 +690,7 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     database: &'a DB,
     truths: Truths<'a, DB>,
     deployment: &'a Deployment,
+    written: &'a DB::Table,
     parent: &'a DB::Table,
     key_columns: Vec<Cow<'a, str>>,
     /// The referenced column each key column maps onto, by position.
@@ -842,6 +843,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             database,
             truths,
             deployment,
+            written,
             parent,
             key_columns,
             referenced_columns,
@@ -939,16 +941,39 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         held
     }
 
-    /// Whether `conjunct` pins a principal column of the key to a declared
-    /// principal accessor.
-    fn pins_principal_key(&self, conjunct: &Expr) -> bool {
-        self.key_columns
-            .iter()
-            .enumerate()
-            .any(|(position, column)| {
-                self.principal_columns & 1 << position != 0
-                    && pins_to_principal(self.deployment, conjunct, column)
-            })
+    /// Whether a row meeting every one of `held` holds in a principal column
+    /// of the key the value of a declared principal accessor, equated with it
+    /// directly or through other columns of the row comparing alike.
+    fn pins_principal_key(&self, held: &[(&DB::Policy, &Expr)]) -> Result<bool, LookupError> {
+        let mut columns: Vec<&DB::Column> = Vec::new();
+        for (position, name) in self.key_columns.iter().enumerate() {
+            if self.principal_columns & 1 << position != 0 {
+                columns.extend(column_named(self.database, self.written, name)?);
+            }
+        }
+        let mut next = 0;
+        while let Some(&column) = columns.get(next) {
+            next += 1;
+            let name = column.stored_column_name();
+            for (_, conjunct) in held {
+                if pins_to_principal(self.deployment, conjunct, &name) {
+                    return Ok(true);
+                }
+                for (left, right) in equated(conjunct) {
+                    for (tested, value) in [(left, right), (right, left)] {
+                        if names_column(tested, &name)
+                            && let Some(other) = stored_name(value)
+                            && let Some(other) = column_named(self.database, self.written, &other)?
+                            && !columns.contains(&other)
+                            && same_identity(self.database, column, other)?
+                        {
+                            columns.push(other);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `gate` pins a principal column of the key to a declared
@@ -1446,9 +1471,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         guards: &[Expr],
     ) -> Result<bool, LookupError> {
         if self.columns_confined_by_conjuncts(held.iter().copied())? == self.whole_key()
-            || held
-                .iter()
-                .any(|(_, conjunct)| self.pins_principal_key(conjunct))
+            || self.pins_principal_key(held)?
         {
             return Ok(true);
         }
