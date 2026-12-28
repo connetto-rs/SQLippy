@@ -200,7 +200,10 @@ use crate::{
 /// policy or of every permissive one, while the key compares that column by
 /// identity with a referenced column that every client role holding `INSERT`
 /// or `UPDATE` on it writes only so pinned. Only rows of the writer's own
-/// principal then hold the value the key looks up. A check that none of
+/// principal then hold the value the key looks up. A column the check
+/// equates with a pinned one, as `(live_namespace_id, live_id) =
+/// (namespace_id, id)` does, is pinned alike when `=` holds between the two
+/// only for identical values. A check that none of
 /// these excuses whole is also excused when each of its arms is excused by
 /// one of them, an arm being one permissive policy beside the restrictive
 /// ones or one disjunct of an `OR` among their conjuncts, as

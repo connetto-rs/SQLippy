@@ -988,7 +988,7 @@ fn held_while_referenced<DB: DatabaseLike>(
 }
 
 /// The column of `table` whose stored name is `name`.
-fn column_named<'db, DB: DatabaseLike>(
+pub(crate) fn column_named<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
     name: &str,
