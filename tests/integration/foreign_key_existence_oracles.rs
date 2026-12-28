@@ -4922,3 +4922,55 @@ fn a_key_into_a_table_referencing_itself_through_many_keys_is_judged() {
     );
     assert_eq!(slotted_templates(""), ["refs.refs_template"]);
 }
+
+/// Objects of every finding on a key into templates each caller reads its
+/// organizations' own of, those shared with it and those of its projects,
+/// drawn from the rules `filter` keeps. A rule names its template and the
+/// organization of that template, not its project.
+fn ruled_templates(filter: &str) -> Vec<String> {
+    objects(&format!(
+        "CREATE FUNCTION readable() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 1 $$;
+         CREATE FUNCTION shared() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 2 $$;
+         CREATE FUNCTION joined() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 3 $$;
+         CREATE TABLE templates (id INT PRIMARY KEY, organization_id INT NOT NULL,
+           project_id INT NOT NULL, UNIQUE (id, organization_id));
+         ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON templates TO app;
+         CREATE POLICY read_templates ON templates FOR SELECT TO app
+           USING (organization_id IN (SELECT readable()) OR id IN (SELECT shared())
+             OR project_id IN (SELECT joined()));
+         CREATE TABLE rules (id INT PRIMARY KEY, template_id INT NOT NULL,
+           organization_id INT NOT NULL,
+           FOREIGN KEY (template_id, organization_id)
+             REFERENCES templates (id, organization_id));
+         GRANT SELECT ON rules TO app;
+         CREATE TABLE refs (template_id INT CONSTRAINT refs_template REFERENCES templates (id));
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         GRANT INSERT ON refs TO app;
+         CREATE POLICY insert_refs ON refs FOR INSERT TO app
+           WITH CHECK (template_id IN (SELECT rules.template_id FROM rules WHERE {filter}));"
+    ))
+}
+
+#[test]
+fn a_key_drawn_from_a_row_meeting_some_arms_of_a_read_policy_is_clean() {
+    const READABLE: &str = "rules.organization_id IN (SELECT readable())";
+    const SHARED: &str = "rules.template_id IN (SELECT shared())";
+    for filter in [
+        READABLE.to_owned(),
+        SHARED.to_owned(),
+        format!("{READABLE} OR {SHARED}"),
+    ] {
+        assert_eq!(ruled_templates(&filter), Vec::<String>::new(), "{filter}");
+    }
+    for filter in [
+        "true".to_owned(),
+        format!("{READABLE} OR rules.id IN (SELECT shared())"),
+        format!("{READABLE} OR rules.template_id IN (SELECT joined())"),
+    ] {
+        assert_eq!(ruled_templates(&filter), ["refs.refs_template"], "{filter}");
+    }
+}
