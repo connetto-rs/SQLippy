@@ -39,6 +39,77 @@ fn cross_tenant_caps_require_tenant_equality() {
     }
 }
 
+/// Tenant keys equated with one request value are equal to each other.
+#[test]
+fn one_request_value_equates_tenant_keys() {
+    for value in [
+        "organization",
+        "$2",
+        "organization::TEXT",
+        "current_setting('app.installation_id', true)",
+    ] {
+        for filter in [
+            format!("caps.organization_id = {value} AND resources.organization_id = {value}"),
+            format!("{value} = caps.organization_id AND ({value}) = resources.organization_id"),
+            format!("(caps.organization_id, resources.organization_id) = ({value}, {value})"),
+        ] {
+            let body = format!(
+                "SELECT LEAST(resources.rank, caps.rank) FROM resources JOIN caps ON caps.id = cap_id WHERE {filter}"
+            );
+            assert!(!reported(&body, "cap_id TEXT, organization TEXT"), "{body}");
+        }
+    }
+    for (cap, resource) in [
+        ("organization", "other"),
+        ("$2", "$3"),
+        ("organization", "organization::INT::TEXT"),
+    ] {
+        let body = format!(
+            "SELECT LEAST(resources.rank, caps.rank) FROM resources JOIN caps ON caps.id = cap_id WHERE caps.organization_id = {cap} AND resources.organization_id = {resource}"
+        );
+        assert!(
+            reported(&body, "cap_id TEXT, organization TEXT, other TEXT"),
+            "{body}"
+        );
+    }
+}
+
+/// A cast can map the tenant keys of two tenants to one request value.
+#[test]
+fn a_cast_tenant_key_does_not_carry_the_request_value() {
+    assert!(reported(
+        "SELECT LEAST(resources.rank, caps.rank) FROM resources JOIN caps ON caps.id = cap_id WHERE caps.organization_id::CHAR(1) = organization AND resources.organization_id::CHAR(1) = organization",
+        "cap_id TEXT, organization TEXT"
+    ));
+}
+
+/// An outer join condition binds only the rows the join matched.
+#[test]
+fn outer_joins_keep_rows_their_condition_does_not_bind() {
+    let arguments = "cap_id TEXT, organization TEXT";
+    let caps = "caps ON caps.id = cap_id AND caps.organization_id = organization";
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+        let body = format!(
+            "SELECT LEAST(resources.rank, caps.rank) FROM resources {join} {caps} AND resources.organization_id = organization"
+        );
+        assert!(!reported(&body, arguments), "{body}");
+    }
+    for (join, unbound) in [
+        ("resources JOIN (SELECT 1) extra", false),
+        ("resources LEFT JOIN (SELECT 1) extra", true),
+        ("resources RIGHT JOIN (SELECT 1) extra", false),
+        ("resources FULL JOIN (SELECT 1) extra", true),
+        ("(SELECT 1) extra LEFT JOIN resources", false),
+        ("(SELECT 1) extra RIGHT JOIN resources", true),
+        ("(SELECT 1) extra FULL JOIN resources", true),
+    ] {
+        let body = format!(
+            "SELECT LEAST(resources.rank, caps.rank) FROM {join} ON resources.organization_id = organization JOIN {caps}"
+        );
+        assert_eq!(reported(&body, arguments), unbound, "{body}");
+    }
+}
+
 /// An ordinary foreign-key join has no request-selected row.
 #[test]
 fn cross_tenant_caps_ignore_unpinned_joins() {
