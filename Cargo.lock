@@ -471,7 +471,7 @@ checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 [[package]]
 name = "diesel"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#7418251144f204db416ca29eb76fcd0bdf121d6f"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#7002bf31addd707e7ce82d40f3ac4c93aa5ef608"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "diesel_attribute_parser"
 version = "0.1.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#7418251144f204db416ca29eb76fcd0bdf121d6f"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#7002bf31addd707e7ce82d40f3ac4c93aa5ef608"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -507,7 +507,7 @@ dependencies = [
 [[package]]
 name = "diesel_derives"
 version = "2.4.1"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#7418251144f204db416ca29eb76fcd0bdf121d6f"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#7002bf31addd707e7ce82d40f3ac4c93aa5ef608"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -520,7 +520,7 @@ dependencies = [
 [[package]]
 name = "diesel_table_macro_syntax"
 version = "0.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#7418251144f204db416ca29eb76fcd0bdf121d6f"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#7002bf31addd707e7ce82d40f3ac4c93aa5ef608"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -566,7 +566,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 [[package]]
 name = "dsl_auto_type"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#7418251144f204db416ca29eb76fcd0bdf121d6f"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#7002bf31addd707e7ce82d40f3ac4c93aa5ef608"
 dependencies = [
  "darling",
  "either",
@@ -1604,7 +1604,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "diesel",
  "libc",
@@ -1616,7 +1616,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1632,7 +1632,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#e45ee5d1f7878b39497e49e4f268cb3c6fc5f86b"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2252,7 +2252,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#726102e3fd4a108d502902510cd27ad76207bff4"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#5d26da9238d6aed0ca057b9443caafe11bc24428"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2303,7 +2303,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#8e29518f8601079d4e6e0f8dace182a53e720d34"
 dependencies = [
  "log",
  "recursive",
@@ -2328,7 +2328,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#f78255aaef8b6e28152171b3436955026004a468"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#accf82d1e589f07e2a496e2fb2fab73a520d5c63"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -2374,7 +2374,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#8e29518f8601079d4e6e0f8dace182a53e720d34"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2390,7 +2390,7 @@ checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 [[package]]
 name = "sqlstate"
 version = "0.2.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#7418251144f204db416ca29eb76fcd0bdf121d6f"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#7002bf31addd707e7ce82d40f3ac4c93aa5ef608"
 
 [[package]]
 name = "stable_deref_trait"

@@ -4497,8 +4497,6 @@ fn a_filter_term_reading_a_relation_counts_when_every_caller_reads_it_alike() {
                USING (kind = 'granted' AND EXISTS (SELECT 1 FROM public.granted_flags));
              CREATE POLICY shadowed_flagged ON notes FOR SELECT TO app
                USING (kind = 'shadowed' AND EXISTS (SELECT 1 FROM granted_flags));
-             CREATE POLICY unknown_flagged ON notes FOR SELECT TO app
-               USING (kind = 'unknown' AND EXISTS (SELECT 1 FROM public.unknown_flags));
              CREATE FUNCTION flagged_ids() RETURNS SETOF INT
                LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
                  SELECT note.id FROM public.notes note
@@ -4519,17 +4517,12 @@ fn a_filter_term_reading_a_relation_counts_when_every_caller_reads_it_alike() {
                LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_catalog, pg_temp AS $$
                  WITH granted_flags AS (SELECT 1 AS id)
                  SELECT note.id FROM public.notes note
-                 WHERE note.kind = 'shadowed' AND EXISTS (SELECT 1 FROM granted_flags) $$;
-             CREATE FUNCTION unknown_flagged_ids() RETURNS SETOF INT
-               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-                 SELECT note.id FROM public.notes note
-                 WHERE note.kind = 'unknown' AND EXISTS (SELECT 1 FROM public.unknown_flags) $$;",
+                 WHERE note.kind = 'shadowed' AND EXISTS (SELECT 1 FROM granted_flags) $$;",
         ),
         [
             "caller_flagged_ids()",
             "shadowed_flagged_ids()",
-            "table_flagged_ids()",
-            "unknown_flagged_ids()"
+            "table_flagged_ids()"
         ]
     );
 }

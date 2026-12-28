@@ -5081,3 +5081,85 @@ fn a_key_no_equality_ties_to_the_pinned_column_is_reported() {
         ["templates.templates_live"]
     );
 }
+
+/// Objects of every finding on reads naming a template through the rule
+/// `filter` keeps, whose organization the rule's own key gives the template.
+/// The writer's organizations lie within the reader's, and the templates and
+/// rules the writer holds outright are declared readable.
+fn rule_reads(filter: &str) -> Vec<String> {
+    objects_under(
+        Deployment::default()
+            .with_app_role("app")
+            .with_set_within("org_kinds('writer')", "org_kinds('reader')")
+            .unwrap()
+            .with_readable_rows(
+                "public",
+                "templates",
+                "(ns, id) IN (SELECT * FROM residual('writer'))",
+            )
+            .unwrap()
+            .with_readable_rows(
+                "public",
+                "rules",
+                "(tpl_ns, tpl_id) IN (SELECT * FROM residual('writer'))",
+            )
+            .unwrap(),
+        &format!(
+            "CREATE ROLE app;
+             CREATE FUNCTION org_kinds(role TEXT) RETURNS TABLE (org INT, kind TEXT)
+               LANGUAGE sql STABLE AS $$ SELECT 1, 'ownable' $$;
+             CREATE FUNCTION residual(role TEXT) RETURNS TABLE (ns INT, id INT)
+               LANGUAGE sql STABLE AS $$ SELECT 1, 1 $$;
+             CREATE TABLE templates (ns INT, id INT, org INT NOT NULL,
+               PRIMARY KEY (ns, id), UNIQUE (ns, id, org));
+             ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY templates_select ON templates FOR SELECT TO app
+               USING ((org, 'ownable') IN (SELECT * FROM org_kinds('reader'))
+                 OR (ns, id) IN (SELECT * FROM residual('reader')));
+             CREATE TABLE rules (tpl_ns INT, tpl_id INT, ns INT, id INT, org INT NOT NULL,
+               PRIMARY KEY (tpl_ns, tpl_id, ns, id), UNIQUE (tpl_ns, tpl_id, ns, id, org),
+               FOREIGN KEY (tpl_ns, tpl_id, org) REFERENCES templates (ns, id, org));
+             ALTER TABLE rules ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY rules_select ON rules FOR SELECT TO app
+               USING ((org, 'ownable') IN (SELECT * FROM org_kinds('reader'))
+                 OR (tpl_ns, tpl_id) IN (SELECT * FROM residual('reader')));
+             GRANT SELECT ON templates, rules TO app;
+             CREATE TABLE reads (tpl_ns INT, tpl_id INT, ns INT, id INT, rule_ns INT,
+               rule_id INT, org INT NOT NULL, PRIMARY KEY (tpl_ns, tpl_id, ns, id),
+               CONSTRAINT reads_template FOREIGN KEY (tpl_ns, tpl_id, org)
+                 REFERENCES templates (ns, id, org),
+               CONSTRAINT reads_rule FOREIGN KEY (tpl_ns, tpl_id, rule_ns, rule_id, org)
+                 REFERENCES rules (tpl_ns, tpl_id, ns, id, org));
+             ALTER TABLE reads ENABLE ROW LEVEL SECURITY;
+             GRANT INSERT ON reads TO app;
+             CREATE POLICY reads_insert ON reads FOR INSERT TO app
+               WITH CHECK ((tpl_ns, tpl_id, rule_ns, rule_id) IN (
+                 SELECT rule.tpl_ns, rule.tpl_id, rule.ns, rule.id FROM rules rule
+                 WHERE {filter}));"
+        ),
+    )
+}
+
+#[test]
+fn a_key_drawn_from_a_row_meeting_a_policy_arm_or_a_declared_condition_is_clean() {
+    const OWNED: &str = "(rule.org, 'ownable') IN (SELECT * FROM org_kinds('writer'))";
+    const HELD: &str = "(rule.tpl_ns, rule.tpl_id) IN (SELECT * FROM residual('writer'))";
+    for filter in [
+        OWNED.to_owned(),
+        HELD.to_owned(),
+        format!("{OWNED} OR {HELD}"),
+        format!("{HELD} OR {OWNED}"),
+    ] {
+        assert_eq!(rule_reads(&filter), Vec::<String>::new(), "{filter}");
+    }
+    for other in [
+        "(rule.ns, rule.id) IN (SELECT * FROM residual('writer'))",
+        "(rule.tpl_ns, rule.tpl_id) IN (SELECT * FROM residual('owner'))",
+        "(rule.org, 'ownable') IN (SELECT * FROM org_kinds('owner'))",
+    ] {
+        for arm in [OWNED, HELD] {
+            let filter = format!("{arm} OR {other}");
+            assert_eq!(rule_reads(&filter), ["reads.reads_template"], "{filter}");
+        }
+    }
+}
