@@ -4821,3 +4821,104 @@ fn each_role_is_judged_by_the_read_policies_it_meets_together() {
              OR resource_id IN (SELECT drafted.id FROM drafted()));";
     assert_eq!(objects_under(deployment, sql), ["refs.refs_resource"]);
 }
+
+/// Objects of every finding on a key into documents drawn from the pages of
+/// organizations whose one label the caller reads. A document reaches a step
+/// whose own `previous` key holds the columns `carried`, and a step with a
+/// label has the label of its organization and kind.
+fn labelled_documents(carried: &str, referenced: &str) -> Vec<String> {
+    objects(&format!(
+        "CREATE FUNCTION readable() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 1 $$;
+         CREATE TABLE labels (id INT PRIMARY KEY, organization_id INT NOT NULL UNIQUE,
+           kind INT NOT NULL, UNIQUE (id, organization_id, kind));
+         CREATE TABLE steps (id INT PRIMARY KEY, organization_id INT NOT NULL,
+           kind INT NOT NULL, label_id INT, previous_id INT NOT NULL,
+           previous_label_id INT NOT NULL,
+           UNIQUE (id, organization_id, kind), UNIQUE (id, organization_id, kind, label_id),
+           FOREIGN KEY (previous_id, organization_id, kind{carried})
+             REFERENCES steps (id, organization_id, kind{referenced}),
+           FOREIGN KEY (label_id, organization_id, kind)
+             REFERENCES labels (id, organization_id, kind));
+         CREATE TABLE flows (id INT PRIMARY KEY, organization_id INT NOT NULL,
+           kind INT NOT NULL, step_id INT NOT NULL, UNIQUE (id, organization_id, kind),
+           FOREIGN KEY (step_id, organization_id, kind)
+             REFERENCES steps (id, organization_id, kind));
+         CREATE TABLE documents (id INT PRIMARY KEY, organization_id INT NOT NULL,
+           kind INT NOT NULL, flow_id INT NOT NULL, UNIQUE (id, organization_id),
+           FOREIGN KEY (flow_id, organization_id, kind)
+             REFERENCES flows (id, organization_id, kind));
+         ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON documents TO app;
+         CREATE POLICY read_documents ON documents FOR SELECT TO app
+           USING (kind IN (SELECT readable()));
+         CREATE TABLE pages (id INT PRIMARY KEY, document_id INT NOT NULL,
+           organization_id INT NOT NULL,
+           FOREIGN KEY (document_id, organization_id)
+             REFERENCES documents (id, organization_id));
+         CREATE FUNCTION labelled() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT pages.document_id FROM pages
+             JOIN labels ON labels.organization_id = pages.organization_id
+             WHERE labels.kind IN (SELECT readable()) $$;
+         CREATE TABLE refs (document_id INT CONSTRAINT refs_document REFERENCES documents (id));
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         GRANT INSERT ON refs TO app;
+         CREATE POLICY insert_refs ON refs FOR INSERT TO app
+           WITH CHECK (document_id IN (SELECT labelled()));"
+    ))
+}
+
+#[test]
+fn a_row_reached_again_with_one_more_value_still_follows_its_keys() {
+    assert_eq!(
+        labelled_documents(", previous_label_id", ", label_id"),
+        Vec::<String>::new()
+    );
+    // The previous step may have no label.
+    assert_eq!(labelled_documents("", ""), ["refs.refs_document"]);
+}
+
+/// Objects of every finding on a key into templates each caller reads its
+/// organizations' own of, drawn from the slots `filter` keeps. Each template
+/// references eight templates of its organization.
+fn slotted_templates(filter: &str) -> Vec<String> {
+    let references = (0..8)
+        .map(|index| {
+            format!(
+                ", version_{index} INT NOT NULL,
+                 FOREIGN KEY (version_{index}, organization_id)
+                   REFERENCES templates (id, organization_id)"
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    objects(&format!(
+        "CREATE FUNCTION readable() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+           AS $$ SELECT 1 $$;
+         CREATE TABLE templates (id INT PRIMARY KEY, organization_id INT NOT NULL,
+           UNIQUE (id, organization_id){references});
+         ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON templates TO app;
+         CREATE POLICY read_templates ON templates FOR SELECT TO app
+           USING (organization_id IN (SELECT readable()));
+         CREATE TABLE slots (id INT PRIMARY KEY, template_id INT NOT NULL,
+           organization_id INT NOT NULL,
+           FOREIGN KEY (template_id, organization_id)
+             REFERENCES templates (id, organization_id));
+         GRANT SELECT ON slots TO app;
+         CREATE TABLE refs (template_id INT CONSTRAINT refs_template REFERENCES templates (id));
+         ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+         GRANT INSERT ON refs TO app;
+         CREATE POLICY insert_refs ON refs FOR INSERT TO app
+           WITH CHECK (template_id IN (SELECT slots.template_id FROM slots {filter}));"
+    ))
+}
+
+#[test]
+fn a_key_into_a_table_referencing_itself_through_many_keys_is_judged() {
+    assert_eq!(
+        slotted_templates("WHERE slots.organization_id IN (SELECT readable())"),
+        Vec::<String>::new()
+    );
+    assert_eq!(slotted_templates(""), ["refs.refs_template"]);
+}
