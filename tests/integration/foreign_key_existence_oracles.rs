@@ -5163,3 +5163,70 @@ fn a_key_drawn_from_a_row_meeting_a_policy_arm_or_a_declared_condition_is_clean(
         }
     }
 }
+
+/// Objects of every finding on a key into resources readable through a
+/// visible grant, drawn from the grants a definer keeps under `filter`, with
+/// grants visible under `policies` and to the writer's teams as declared.
+fn granted_notes(policies: &[&str], filter: &str) -> Vec<String> {
+    let policies = policies
+        .iter()
+        .enumerate()
+        .map(|(index, using)| {
+            format!("CREATE POLICY grants_{index} ON grants FOR SELECT TO app USING ({using});")
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    objects_under(
+        Deployment::default()
+            .with_app_role("app")
+            .with_readable_rows("public", "grants", "team = 7")
+            .unwrap(),
+        &format!(
+            "CREATE ROLE app;
+             CREATE TABLE resources (id INT PRIMARY KEY);
+             CREATE TABLE grants (resource_id INT PRIMARY KEY, owner INT NOT NULL, team INT NOT NULL);
+             ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+             {policies}
+             ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY resources_select ON resources FOR SELECT TO app
+               USING (id IN (SELECT resource_id FROM grants));
+             GRANT SELECT ON resources, grants TO app;
+             CREATE FUNCTION granted() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT g.resource_id FROM public.grants g WHERE {filter} $$;
+             CREATE TABLE notes (resource_id INT CONSTRAINT notes_resource REFERENCES resources (id));
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+             GRANT INSERT ON notes TO app;
+             CREATE POLICY notes_insert ON notes FOR INSERT TO app
+               WITH CHECK (resource_id IN (SELECT granted()));"
+        ),
+    )
+}
+
+#[test]
+fn a_key_drawn_from_a_row_each_arm_of_a_filter_shows_differently_is_clean() {
+    const OWNERS: &[&str] = &["owner = 1", "owner = 2"];
+    for (policies, filter) in [
+        (OWNERS, "g.owner = 1"),
+        (OWNERS, "g.team = 7"),
+        (OWNERS, "g.owner = 1 OR g.owner = 2"),
+        (OWNERS, "g.owner = 1 OR g.team = 7"),
+    ] {
+        assert_eq!(
+            granted_notes(policies, filter),
+            Vec::<String>::new(),
+            "{filter}"
+        );
+    }
+    for (policies, filter) in [
+        (OWNERS, "g.owner = 1 OR g.owner = 3"),
+        (OWNERS, "g.owner = 1 OR g.team = 8"),
+        (&[], "g.team = 7"),
+    ] {
+        assert_eq!(
+            granted_notes(policies, filter),
+            ["notes.notes_resource"],
+            "{filter}"
+        );
+    }
+}

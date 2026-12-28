@@ -2057,7 +2057,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     }
 
     /// Whether the row of `arm` at `index`, meeting `facts`, passes the
-    /// `SELECT` policies `role` meets on its table.
+    /// `SELECT` policies `role` meets on its table, a row meeting a condition
+    /// whose rows the permissive ones are declared to admit passing them.
     fn row_readable(
         &self,
         arm: &Arm<'a, DB>,
@@ -2072,30 +2073,25 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let Some(gates) = security.gates() else {
             return Ok(security.exemption().is_some());
         };
-        for gate in gates {
-            for term in gate.restrictive() {
-                let condition = term.expression().expression();
-                if !is_tautology(self.truths, table, condition)?
-                    && !self.entails(arm, index, facts, condition)?
-                {
-                    return Ok(false);
-                }
-            }
-            let mut admitted = false;
-            for term in gate.permissive() {
-                let condition = term.expression().expression();
-                if is_tautology(self.truths, table, condition)?
-                    || self.entails(arm, index, facts, condition)?
-                {
-                    admitted = true;
-                    break;
-                }
-            }
-            if !admitted {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let readable: Vec<&Expr> = self
+            .deployment
+            .readable_rows(
+                &schema_of(self.database, table.stored_table_schema()),
+                &table.stored_table_name(),
+            )
+            .collect();
+        let reading = Reading {
+            confinement: self,
+            role,
+        };
+        admits(
+            gates,
+            &reading,
+            &readable,
+            |condition| is_tautology(self.truths, table, condition),
+            |condition| self.entails(arm, index, facts, condition.original),
+        )
+        .map(|refused| refused.is_none())
     }
 
     /// Whether the row of `arm` at `index`, meeting every one of `facts`,
