@@ -712,11 +712,9 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     /// The key columns that are the columns they map onto, when the key
     /// references the written table itself, `None` for any other key.
     written_row: Option<u64>,
-    /// The helper arms each clause reads, by the clause's address.
-    helpers: RefCell<HashMap<*const Expr, Option<Rc<HelperArms<'a, DB>>>>>,
-    /// Each policy clause as [`listing_every_column`] writes it, by the
-    /// clause's address, held here so that [`Self::helpers`] may key it.
-    listings: RefCell<HashMap<*const Expr, Option<Rc<Expr>>>>,
+    /// The helper arms each clause reads, by the clause itself, since some
+    /// clauses are dropped before the confinement is.
+    helpers: RefCell<HashMap<Expr, Option<Rc<HelperArms<'a, DB>>>>>,
     /// Which sets lie within which.
     sets: HelperSets<'a, DB>,
     /// Triggers taking each held key out of the sets a check may draw it
@@ -854,7 +852,6 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             principal_columns: 0,
             written_row: None,
             helpers: RefCell::new(HashMap::new()),
-            listings: RefCell::new(HashMap::new()),
             sets: HelperSets::new(database),
             consumptions: Vec::new(),
             reading: RefCell::new(Vec::new()),
@@ -1504,8 +1501,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// `restrictive` and `guards` and one of `permissive` when it holds any.
     /// A row meeting a condition whose rows the permissive policies are
     /// declared to admit passes them. Policies `role` may not evaluate pass
-    /// no row. Each clause and condition is read as [`Self::listed`] writes
-    /// it, and again with the scalar helpers they call unfolded.
+    /// no row. Each clause and condition is read as [`listing_every_column`]
+    /// writes it, and again with the scalar helpers they call unfolded.
     fn reads_matched_rows(
         &self,
         restrictive: &[&Expr],
@@ -1536,7 +1533,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             &self.readable,
             |condition| is_tautology(self.truths, self.parent, condition),
             |condition| {
-                let listed = self.listed(condition.original)?;
+                let listed = listing_every_column(self.database, condition.original)?;
                 let listed_condition;
                 let condition = match &listed {
                     Some(listed) => {
@@ -1552,30 +1549,21 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         .map(|refused| refused.is_none())
     }
 
-    /// `clause` as [`listing_every_column`] writes it, read once per clause,
-    /// or `None` when it holds no subquery listing every column of a call.
-    fn listed(&self, clause: &Expr) -> Result<Option<Rc<Expr>>, LookupError> {
-        let address: *const Expr = clause;
-        if let Some(cached) = self.listings.borrow().get(&address) {
-            return Ok(cached.clone());
-        }
-        let found = listing_every_column(self.database, clause)?.map(Rc::new);
-        self.listings.borrow_mut().insert(address, found.clone());
-        Ok(found)
-    }
-
-    /// [`Self::listed`] of each of `clauses`.
-    fn listed_each(&self, clauses: &[&Expr]) -> Result<Vec<Option<Rc<Expr>>>, LookupError> {
-        clauses.iter().map(|clause| self.listed(clause)).collect()
+    /// [`listing_every_column`] of each of `clauses`.
+    fn listed_each(&self, clauses: &[&Expr]) -> Result<Vec<Option<Expr>>, LookupError> {
+        clauses
+            .iter()
+            .map(|clause| listing_every_column(self.database, clause))
+            .collect()
     }
 
     /// Each of `clauses` as its counterpart in `listings`, which
     /// [`Self::listed_each`] read of them, writes it.
-    fn as_listed<'e>(clauses: &[&'e Expr], listings: &'e [Option<Rc<Expr>>]) -> Vec<&'e Expr> {
+    fn as_listed<'e>(clauses: &[&'e Expr], listings: &'e [Option<Expr>]) -> Vec<&'e Expr> {
         clauses
             .iter()
             .zip(listings)
-            .map(|(clause, listed)| listed.as_deref().unwrap_or(clause))
+            .map(|(clause, listed)| listed.as_ref().unwrap_or(clause))
             .collect()
     }
 
@@ -2784,12 +2772,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// one table, read as the arm of an invoker helper selecting it, or
     /// finds a row of such a call as [`Self::exists_arms`] reads it.
     fn helper_arms(&self, clause: &Expr) -> Result<Option<Rc<HelperArms<'a, DB>>>, LookupError> {
-        let address: *const Expr = clause;
-        if let Some(cached) = self.helpers.borrow().get(&address) {
+        if let Some(cached) = self.helpers.borrow().get(clause) {
             return Ok(cached.clone());
         }
         let found = self.read_helper_arms(clause)?.map(Rc::new);
-        self.helpers.borrow_mut().insert(address, found.clone());
+        self.helpers
+            .borrow_mut()
+            .insert(clause.clone(), found.clone());
         Ok(found)
     }
 
