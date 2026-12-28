@@ -435,6 +435,9 @@ struct Known<'db, DB: DatabaseLike> {
     table: &'db DB::Table,
     /// The number of foreign keys followed to reach the row.
     depth: usize,
+    /// The row a foreign key was followed from to reach this one, none for
+    /// a row added as known.
+    reached_from: Option<usize>,
     /// The column of each cell of the row, in the order they were made, none
     /// once the row turned out to be another.
     cells: Vec<(&'db DB::Column, usize)>,
@@ -470,7 +473,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
     /// returns its index.
     pub(crate) fn add(&mut self, table: &'db DB::Table) -> usize {
         self.known += 1;
-        self.push(table, 0)
+        self.push(table, 0, None)
     }
 
     /// Adds a stored row of `table`, before any is followed, and returns its
@@ -486,11 +489,13 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         row
     }
 
-    /// Adds a row of `table` reached through `depth` foreign keys.
-    fn push(&mut self, table: &'db DB::Table, depth: usize) -> usize {
+    /// Adds a row of `table` reached through `depth` foreign keys, the last
+    /// followed from `reached_from`.
+    fn push(&mut self, table: &'db DB::Table, depth: usize, reached_from: Option<usize>) -> usize {
         self.rows.push(Known {
             table,
             depth,
+            reached_from,
             cells: Vec::new(),
             same_as: None,
             followed: Vec::new(),
@@ -524,9 +529,10 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
     /// Follows every foreign key that checks a row and joins every two rows
     /// one unique key tells are one, until neither adds anything. A row a
     /// foreign key reached follows only a foreign key one of whose host
-    /// columns holds a value of a known row, and lies within as many foreign
-    /// keys of a known row as the tables met so far declare, which bounds a
-    /// cycle of foreign keys every row holds a value in.
+    /// columns holds a value of a known row, none while it
+    /// [`Self::repeats_ancestor`], and lies within as many foreign keys of a
+    /// known row as the tables met so far declare, which bounds a cycle of
+    /// foreign keys every row holds a value in.
     pub(crate) fn close(&mut self) -> Result<(), LookupError> {
         loop {
             let mut changed = false;
@@ -661,7 +667,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             ..
         } = self.rows[row];
         let database = self.database;
-        if same_as.is_some() || depth >= self.limit {
+        if same_as.is_some() || depth >= self.limit || self.repeats_ancestor(row)? {
             return Ok(false);
         }
         let mut changed = false;
@@ -697,7 +703,7 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             }
             self.rows[row].followed.push(position);
             let referenced_table = foreign_key.referenced_table(database)?;
-            let referenced = self.push(referenced_table, depth + 1);
+            let referenced = self.push(referenced_table, depth + 1, Some(row));
             self.rows[referenced].stored = self.rows[row].stored
                 && self.names_one_row(referenced_table, pairs, kept.as_deref())?
                 && self.facts.keeps_referenced_row(foreign_key)?;
@@ -716,6 +722,53 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
             changed = true;
         }
         Ok(changed)
+    }
+
+    /// Whether a row `row` was reached through is of its table, holds the
+    /// same values of known rows in the same columns, and holds a value in
+    /// every column `row` does. The keys of `row` then reach rows like those
+    /// the keys of that ancestor reach, so a table referencing itself through
+    /// several keys that share a column would multiply them at every step.
+    fn repeats_ancestor(&self, row: usize) -> Result<bool, LookupError> {
+        let mut reached_from = self.rows[row].reached_from;
+        while let Some(ancestor) = reached_from {
+            let ancestor = self.canonical(ancestor);
+            if self.repeats(row, ancestor)? {
+                return Ok(true);
+            }
+            reached_from = self.rows[ancestor].reached_from;
+        }
+        Ok(false)
+    }
+
+    /// Whether `row` tells no more of known rows than `ancestor`, as
+    /// [`Self::repeats_ancestor`] reads it.
+    fn repeats(&self, row: usize, ancestor: usize) -> Result<bool, LookupError> {
+        let (own, other) = (&self.rows[row], &self.rows[ancestor]);
+        if !ptr::eq(own.table, other.table) || (own.stored && !other.stored) {
+            return Ok(false);
+        }
+        let known_value = |row: usize, column: &DB::Column| {
+            self.find_cell(row, column)
+                .map(|cell| self.root(cell))
+                .filter(|root| self.of_known[*root])
+        };
+        for (column, _) in own.cells.iter().chain(&other.cells) {
+            if known_value(row, column) != known_value(ancestor, column) {
+                return Ok(false);
+            }
+        }
+        for (column, cell) in &own.cells {
+            if self.holds_value(*cell)
+                && column.is_nullable(self.database)?
+                && !self
+                    .find_cell(ancestor, column)
+                    .is_some_and(|cell| self.holds_value(cell))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the referenced columns of `pairs` that `kept` marks, every
