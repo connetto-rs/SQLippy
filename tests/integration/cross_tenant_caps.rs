@@ -4,7 +4,8 @@ use sqlippy::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
 
 const TABLES: &str = "CREATE TABLE resources (id TEXT PRIMARY KEY, organization_id TEXT, rank INT);
-CREATE TABLE caps (id TEXT PRIMARY KEY, organization_id TEXT, rank INT, resource_id TEXT REFERENCES resources(id));";
+CREATE TABLE caps (id TEXT PRIMARY KEY, organization_id TEXT, rank INT, resource_id TEXT REFERENCES resources(id));
+CREATE TABLE members (id TEXT PRIMARY KEY, organization_id TEXT);";
 
 /// Checks a function body through the public API.
 fn reported(body: &str, arguments: &str) -> bool {
@@ -107,6 +108,147 @@ fn outer_joins_keep_rows_their_condition_does_not_bind() {
             "SELECT LEAST(resources.rank, caps.rank) FROM {join} ON resources.organization_id = organization JOIN {caps}"
         );
         assert_eq!(reported(&body, arguments), unbound, "{body}");
+    }
+}
+
+/// Tenant keys equal through a third relation are equal to each other.
+#[test]
+fn tenant_keys_equal_through_a_third_relation() {
+    let arguments = "ours_id TEXT, theirs_id TEXT, base_id TEXT";
+    let body =
+        "SELECT LEAST(ours.rank, theirs.rank, base.rank) FROM caps ours, caps theirs, caps base
+        WHERE ours.id = ours_id AND theirs.id = theirs_id AND base.id = base_id
+          AND theirs.organization_id = ours.organization_id";
+    assert!(reported(body, arguments));
+    for link in ["ours", "theirs"] {
+        let body = format!("{body} AND base.organization_id = {link}.organization_id");
+        assert!(!reported(&body, arguments), "{body}");
+    }
+    for (from, filter) in [
+        (
+            "caps ours JOIN caps base USING (organization_id), caps theirs",
+            "theirs.organization_id = base.organization_id",
+        ),
+        (
+            "caps theirs, caps base NATURAL JOIN caps ours",
+            "theirs.organization_id = base.organization_id",
+        ),
+        (
+            "caps ours, caps theirs, members",
+            "ours.organization_id = members.organization_id AND members.organization_id = theirs.organization_id",
+        ),
+        (
+            "caps ours, caps theirs, caps base",
+            "ours.organization_id = organization AND base.organization_id = organization AND theirs.organization_id = base.organization_id",
+        ),
+    ] {
+        let body = format!(
+            "SELECT LEAST(ours.rank, theirs.rank) FROM {from} WHERE ours.id = ours_id AND {filter}"
+        );
+        assert!(
+            !reported(&body, "ours_id TEXT, organization TEXT"),
+            "{body}"
+        );
+    }
+    for filter in [
+        "ours.organization_id::CHAR(1) = members.organization_id AND theirs.organization_id = members.organization_id",
+        "ours.organization_id = members.organization_id AND theirs.organization_id = members.organization_id::CHAR(1)",
+        "ours.organization_id = members.organization_id AND theirs.organization_id = members.id",
+    ] {
+        let body = format!(
+            "SELECT LEAST(ours.rank, theirs.rank) FROM caps ours, caps theirs, members WHERE ours.id = ours_id AND {filter}"
+        );
+        assert!(reported(&body, "ours_id TEXT"), "{body}");
+    }
+}
+
+/// A chain of equalities holds only through relations present in every row
+/// joining the two tables.
+#[test]
+fn outer_joins_break_chains_through_absent_relations() {
+    let both = "members.organization_id = ours.organization_id AND members.organization_id = theirs.organization_id";
+    let ours = "members.organization_id = ours.organization_id";
+    let theirs = "members.organization_id = theirs.organization_id";
+    for (from, filter, broken) in [
+        (
+            format!("caps ours CROSS JOIN caps theirs JOIN members ON {both}"),
+            "TRUE",
+            false,
+        ),
+        (
+            format!("caps ours CROSS JOIN caps theirs LEFT JOIN members ON {both}"),
+            "TRUE",
+            true,
+        ),
+        // The filter leaves only rows holding `members`.
+        (
+            format!("caps ours CROSS JOIN caps theirs LEFT JOIN members ON {both}"),
+            "members.id = member",
+            false,
+        ),
+        // A matched `theirs` shows `members` is present.
+        (
+            format!("caps ours LEFT JOIN members ON {ours} LEFT JOIN caps theirs ON {theirs}"),
+            "TRUE",
+            false,
+        ),
+        (
+            format!("caps ours LEFT JOIN members ON {ours} FULL JOIN caps theirs ON {theirs}"),
+            "TRUE",
+            false,
+        ),
+        (
+            format!(
+                "caps ours LEFT JOIN members ON {ours} CROSS JOIN caps theirs LEFT JOIN (SELECT 1) extra ON {theirs}"
+            ),
+            "TRUE",
+            true,
+        ),
+        // The right join keeps a row of `ours` without `members`.
+        (
+            format!(
+                "members JOIN resources ON members.organization_id = organization RIGHT JOIN caps ours ON {ours} JOIN caps theirs ON theirs.organization_id = organization"
+            ),
+            "TRUE",
+            true,
+        ),
+        (
+            format!(
+                "members JOIN resources ON members.organization_id = organization JOIN caps ours ON {ours} JOIN caps theirs ON theirs.organization_id = organization"
+            ),
+            "TRUE",
+            false,
+        ),
+    ] {
+        // Only `caps` declares a tenant key, so `ours` and `theirs` are the
+        // one pair compared.
+        let mut constrainer: GenericConstrainer<ParserDB> = CrossTenantCap::default().into();
+        constrainer.set_deployment(Deployment::default().with_tenant_key(
+            "public",
+            "caps",
+            ["organization_id"],
+        ));
+        let schema = ParserDB::parse(&PostgreSqlDialect {}, &format!(
+            "{TABLES} CREATE FUNCTION capped_rank(ours_id TEXT, organization TEXT, member TEXT) RETURNS INT LANGUAGE sql AS $$
+             SELECT LEAST(ours.rank, theirs.rank) FROM {from} WHERE ours.id = ours_id AND {filter} $$;"
+        )).unwrap();
+        assert_eq!(
+            constrainer.validate_schema(&schema).is_err(),
+            broken,
+            "{from} WHERE {filter}"
+        );
+    }
+}
+
+/// A direct comparison in an outer join proves nothing about the rows the
+/// join keeps unmatched.
+#[test]
+fn outer_joins_keep_rows_of_different_tenants() {
+    for (join, unbound) in [("JOIN", false), ("LEFT JOIN", true), ("FULL JOIN", true)] {
+        let body = format!(
+            "SELECT LEAST(resources.rank, caps.rank) FROM resources JOIN caps ON caps.id = cap_id {join} (SELECT 1) extra ON caps.organization_id = resources.organization_id"
+        );
+        assert_eq!(reported(&body, "cap_id TEXT"), unbound, "{body}");
     }
 }
 
@@ -313,6 +455,7 @@ fn composite_tenant_keys_require_every_column_equal() {
                organization_id TEXT, rank INT);
              CREATE TABLE caps (id TEXT PRIMARY KEY, organization_namespace_id TEXT,
                organization_id TEXT, rank INT);
+             CREATE TABLE anchors (id TEXT PRIMARY KEY);
              CREATE FUNCTION capped_rank(cap_id TEXT) RETURNS INT LANGUAGE sql AS $$
                SELECT LEAST(resources.rank, caps.rank) FROM {from} $$;"
             ),
@@ -321,6 +464,9 @@ fn composite_tenant_keys_require_every_column_equal() {
         constrainer.validate_schema(&schema).is_err()
     };
     for from in [
+        "resources, caps, anchors base, anchors other WHERE caps.id = cap_id
+           AND caps.organization_id = base.id AND base.id = resources.organization_id
+           AND caps.organization_namespace_id = other.id",
         "resources JOIN caps ON caps.id = cap_id AND caps.organization_id = resources.organization_id",
         "resources JOIN caps USING (organization_id) WHERE caps.id = cap_id",
         "resources JOIN caps ON caps.id = cap_id
@@ -332,6 +478,10 @@ fn composite_tenant_keys_require_every_column_equal() {
         assert!(reported(from), "{from}");
     }
     for from in [
+        "resources, caps, anchors base, anchors other WHERE caps.id = cap_id
+           AND caps.organization_id = base.id AND base.id = resources.organization_id
+           AND caps.organization_namespace_id = other.id
+           AND other.id = resources.organization_namespace_id",
         "resources JOIN caps ON caps.id = cap_id
            AND caps.organization_id = resources.organization_id
            AND resources.organization_namespace_id = caps.organization_namespace_id",
@@ -417,6 +567,15 @@ fn enforced_foreign_key_binds_tenant_of_joined_unique_row() {
            JOIN acceptances acceptance ON acceptance.installation_namespace_id = installation.namespace_id
              AND acceptance.installation_id = installation.id
            WHERE installation.namespace_id = target_namespace AND installation.id = target_installation"
+    ));
+    let third = ACCEPTANCE_JOIN.replace("WHERE", "CROSS JOIN acceptances other WHERE");
+    assert!(acceptance_reported(ACCEPTANCES, &third));
+    assert!(!acceptance_reported(
+        ACCEPTANCES,
+        &format!(
+            "{third} AND (other.organization_namespace_id, other.organization_id)
+               = (installation.organization_namespace_id, installation.organization_id)"
+        )
     ));
     for join in [
         "installation.id = acceptance.installation_id",
