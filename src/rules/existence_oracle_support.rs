@@ -62,6 +62,7 @@ use crate::{
         },
         row_equality_support::{ColumnPairs, RowEqualities, TableFacts},
         set_call_support::listing_every_column,
+        walk_support::holds_subquery,
     },
 };
 
@@ -571,7 +572,8 @@ struct Sublink<'db, DB: DatabaseLike> {
 struct NullForcing<'a, DB: DatabaseLike> {
     written: &'a DB::Table,
     /// The enforced and validated checks of `written` that read a column of
-    /// `linked`, which every written row meets.
+    /// `linked`, which every written row meets, in the order `written` holds
+    /// them, so that keys tied to the same checks share the reads under them.
     checks: Vec<Assumption<'a, DB>>,
     /// `IS NULL` over the nullable key columns, joined with `OR`.
     test: Expr,
@@ -614,30 +616,33 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
         let Some(test) = test else {
             return Ok(None);
         };
-        let mut reads = Vec::new();
+        let mut checks = Vec::new();
         for check in written.check_constraints(database)? {
             if check.is_enforced() && check.is_validated(database)? {
                 let read: Vec<Cow<'a, str>> = check
                     .columns(database)?
                     .map(ColumnLike::stored_column_name)
                     .collect();
-                reads.push((check, read));
+                checks.push((check, read, false));
             }
         }
         // A check reading a linked column ties every column it reads to it.
-        let mut checks = Vec::new();
-        while let Some(index) = reads
-            .iter()
-            .position(|(_, read)| read.iter().any(|column| linked.contains(column)))
+        while let Some((_, read, tied)) = checks
+            .iter_mut()
+            .find(|(_, read, tied)| !tied && read.iter().any(|column| linked.contains(column)))
         {
-            let (check, read) = reads.swap_remove(index);
+            *tied = true;
             for column in read {
-                if !linked.contains(&column) {
-                    linked.push(column);
+                if !linked.contains(column) {
+                    linked.push(column.clone());
                 }
             }
-            checks.push(Assumption::Check(check));
         }
+        let checks = checks
+            .into_iter()
+            .filter(|(_, _, tied)| *tied)
+            .map(|(check, ..)| Assumption::Check(check))
+            .collect();
         Ok(Some(Self {
             written,
             checks,
@@ -664,12 +669,36 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
         if let Some(&forced) = self.answers.borrow().get(clause) {
             return Ok(forced);
         }
-        let mut assumptions = self.checks.clone();
-        assumptions.push(Assumption::Expression {
-            expression: clause,
-            outcomes: Outcomes::TRUE,
-        });
-        let forced = !truths
+        let mut forced = true;
+        for arm in disjuncts(clause) {
+            if !self.arm_forces(truths, arm)? {
+                forced = false;
+                break;
+            }
+        }
+        self.answers.borrow_mut().insert(clause.clone(), forced);
+        Ok(forced)
+    }
+
+    /// [`Self::forces`] of one arm. Reading the checks beside a conjunct is
+    /// slow, so a conjunct no other ties to a linked column is left out, and
+    /// so is a subquery that reads no linked column itself.
+    fn arm_forces(&self, truths: Truths<'_, DB>, arm: &Expr) -> Result<bool, LookupError> {
+        let linked: HashSet<Expr> = self.linked.iter().map(|name| column_tie(name)).collect();
+        let conjuncts = conjuncts(arm)
+            .into_iter()
+            .map(|conjunct| (conjunct, ties(conjunct)))
+            .filter(|(conjunct, tied)| !tied.is_disjoint(&linked) || !holds_subquery(conjunct))
+            .collect();
+        let held =
+            tied_to(linked, conjuncts)
+                .into_iter()
+                .map(|expression| Assumption::Expression {
+                    expression,
+                    outcomes: Outcomes::TRUE,
+                });
+        let assumptions: Vec<_> = self.checks.iter().copied().chain(held).collect();
+        Ok(!truths
             .truth_under(
                 self.written,
                 &self.test,
@@ -677,10 +706,43 @@ impl<'a, DB: DatabaseLike> NullForcing<'a, DB> {
                 &assumptions,
             )?
             .outcomes
-            .falsity;
-        self.answers.borrow_mut().insert(clause.clone(), forced);
-        Ok(forced)
+            .falsity)
     }
+}
+
+/// The columns and calls `expression` reads, through which it may bear on
+/// another expression reading one of them.
+fn ties(expression: &Expr) -> HashSet<Expr> {
+    let mut ties = HashSet::new();
+    let _ = walk_expressions(expression, |node| {
+        if let Some(name) = stored_name(node) {
+            ties.insert(column_tie(&name));
+        } else if matches!(node, Expr::Function(_)) {
+            ties.insert(node.clone());
+        }
+        ControlFlow::<Infallible>::Continue(())
+    });
+    ties
+}
+
+/// The tie of the column stored as `name`.
+fn column_tie(name: &str) -> Expr {
+    Expr::Identifier(Ident::with_quote('"', name))
+}
+
+/// The expressions of `expressions` that `tied` reaches, each passing on its
+/// own ties.
+fn tied_to(mut tied: HashSet<Expr>, mut expressions: Vec<(&Expr, HashSet<Expr>)>) -> Vec<&Expr> {
+    let mut reached = Vec::new();
+    while let Some(index) = expressions
+        .iter()
+        .position(|(_, ties)| !ties.is_disjoint(&tied))
+    {
+        let (expression, read) = expressions.remove(index);
+        reached.push(expression);
+        tied.extend(read);
+    }
+    reached
 }
 
 /// Decides whether the check on a written row confines a key to rows its

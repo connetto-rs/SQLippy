@@ -561,6 +561,24 @@ fn an_arm_forcing_a_key_column_null_checks_nothing() {
                 "invitation_id IS NOT NULL OR (organization_id, invitation_id) IN (SELECT organization_id, id FROM invitations)",
                 vec!["memberships.memberships_invitation"],
             ),
+            (
+                "(invitation_id IS NULL AND id > 0) OR (note = 'x' AND invitation_id IS NULL)",
+                vec![],
+            ),
+            (
+                "(invitation_id IS NULL AND id > 0) OR note = 'x'",
+                vec!["memberships.memberships_invitation"],
+            ),
+            ("invitation_id = id AND id < 0 AND id > 0", vec![]),
+            (
+                "invitation_id IS NULL AND id IN (SELECT id FROM invitations)",
+                vec![],
+            ),
+            (
+                "id > 0 AND id IN (SELECT id FROM invitations)",
+                vec!["memberships.memberships_invitation"],
+            ),
+            ("note = 'x' AND note = 'y'", vec![]),
         ] {
             assert_eq!(
                 objects(&format!(

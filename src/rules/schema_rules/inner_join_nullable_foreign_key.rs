@@ -35,6 +35,7 @@ use crate::{
         policy_support::equated,
         statement_support::{OwnLevel, root_query},
         trigger_support::stored,
+        walk_support::{stop_on, stopped},
     },
     traits::{Constrainer, GenericConstrainer, QueryRule, Reporter, SchemaRule},
 };
@@ -210,17 +211,44 @@ enum Reads<'db, DB: DatabaseLike> {
     Other,
 }
 
+/// What reads `NULL` where [`Facts::rejects`] asks about a conjunct.
+#[derive(Clone, Copy)]
+enum Nulled {
+    Column(Entry),
+    /// Every column of a null-extended `FROM` item.
+    Item(*const TableFactor),
+    /// A column together with every column of another `FROM` item.
+    Both(Entry, *const TableFactor),
+}
+
+impl Nulled {
+    /// Whether `entry` reads `NULL`.
+    fn holds(self, entry: Entry) -> bool {
+        match self {
+            Self::Column(column) => entry == column,
+            Self::Item(item) => entry.factor == item,
+            Self::Both(column, item) => entry == column || entry.factor == item,
+        }
+    }
+
+    /// Whether a conjunct reading the columns `read` reads all of this.
+    fn is_read_by(self, read: &[Entry]) -> bool {
+        match self {
+            Self::Column(column) => read.contains(&column),
+            Self::Item(item) => read.iter().any(|entry| entry.factor == item),
+            Self::Both(column, item) => {
+                Self::Column(column).is_read_by(read) && Self::Item(item).is_read_by(read)
+            }
+        }
+    }
+}
+
 /// A conjunct that a `LEFT JOIN` rewrite of a join of its `SELECT` cannot
-/// escape, with the columns and `FROM` items whose `NULL` keeps it from
-/// being true.
+/// escape.
 struct Conjunct {
     node: *const Expr,
-    entries: Vec<Entry>,
-    factors: Vec<*const TableFactor>,
-    /// The columns paired with another `FROM` item such that the column
-    /// being `NULL` and the item being null-extended together keep the
-    /// conjunct from being true.
-    pairs: Vec<(Entry, *const TableFactor)>,
+    /// The columns of `FROM` items it reads outside its subqueries.
+    read: Vec<Entry>,
     /// The stored table the conjunct reads alone, with the conjunct naming
     /// its columns as [`may_hold_null_where`] reads them.
     local: Option<(*const TableFactor, Expr)>,
@@ -233,46 +261,93 @@ struct Block<'db, DB: DatabaseLike> {
     conjuncts: Vec<Conjunct>,
 }
 
-impl<DB: DatabaseLike> Block<'_, DB> {
-    /// Whether a conjunct outside `skip` satisfies `rejected`.
-    fn rejects(&self, skip: &[*const Expr], rejected: impl Fn(&Conjunct) -> bool) -> bool {
-        self.conjuncts
-            .iter()
-            .any(|conjunct| !skip.contains(&conjunct.node) && rejected(conjunct))
-    }
-}
-
 /// What the rule needs of one query and every query it holds, kept by
 /// address so that it outlives the walk collecting it.
-struct Facts<'db, DB: DatabaseLike> {
+struct Facts<'q, 'db, DB: DatabaseLike> {
+    root: &'q Query,
+    types: ExpressionContext<'q, 'db, DB>,
     blocks: Vec<Block<'db, DB>>,
     /// The column each output of a query projects, by output position, up to
     /// the first output that projects none.
     outputs: Vec<(*const Query, Vec<Option<Entry>>)>,
 }
 
-impl<'db, DB: DatabaseLike> Facts<'db, DB> {
-    /// The facts of `root`, whose nodes `types` resolves.
-    fn of(
-        truths: Truths<'db, DB>,
-        types: &ExpressionContext<'_, 'db, DB>,
-        root: &Query,
-    ) -> Result<Self, LookupError> {
-        let database = truths.database();
+impl<'q, 'db, DB: DatabaseLike> Facts<'q, 'db, DB> {
+    /// The facts of `root`.
+    fn of(database: &'db DB, root: &'q Query) -> Result<Self, LookupError> {
+        let types = ExpressionContext::new(root, database, IdentifierCase::Folded)?;
         let scope = ColumnScope::from_query(root, database, IdentifierCase::Folded)?;
         let mut collect = Collect {
             database,
-            types,
+            types: &types,
             scope: &scope,
             scopes: WithScopes::default(),
             bodies: Vec::new(),
-            facts: Self {
-                blocks: Vec::new(),
-                outputs: Vec::new(),
-            },
+            blocks: Vec::new(),
+            outputs: Vec::new(),
         };
         walk(root, &mut collect).break_value().map_or(Ok(()), Err)?;
-        Ok(collect.facts)
+        let Collect {
+            blocks, outputs, ..
+        } = collect;
+        Ok(Self {
+            root,
+            types,
+            blocks,
+            outputs,
+        })
+    }
+
+    /// Whether a conjunct of `block` outside `skip` is never true where
+    /// `nulled` reads `NULL`.
+    fn rejects(
+        &self,
+        block: &Block<'db, DB>,
+        skip: &[*const Expr],
+        nulled: Nulled,
+    ) -> Result<bool, LookupError> {
+        for conjunct in &block.conjuncts {
+            if !skip.contains(&conjunct.node)
+                && nulled.is_read_by(&conjunct.read)
+                && self.rejects_null(conjunct.node, nulled)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the conjunct at `node` is never true where `nulled` reads
+    /// `NULL`. Reading a long condition is slow, so this is asked only about a
+    /// join that is reported otherwise.
+    fn rejects_null(&self, node: *const Expr, nulled: Nulled) -> Result<bool, LookupError> {
+        struct Finder<'f, 'q, 'db, DB: DatabaseLike> {
+            types: &'f ExpressionContext<'q, 'db, DB>,
+            node: *const Expr,
+            nulled: Nulled,
+        }
+
+        impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
+            type Break = Option<LookupError>;
+
+            fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+                if !ptr::eq(expression, self.node) {
+                    return ControlFlow::Continue(());
+                }
+                let nulled = self.nulled;
+                let bound = |reference: &Expr| {
+                    Ok(entry(self.types, reference)?.is_some_and(|entry| nulled.holds(entry)))
+                };
+                stop_on(self.types.rejects_null(expression, bound))
+            }
+        }
+
+        let mut finder = Finder {
+            types: &self.types,
+            node,
+            nulled,
+        };
+        stopped(walk(self.root, &mut finder))
     }
 
     /// The `SELECT` whose `FROM` holds `factor`.
@@ -298,6 +373,20 @@ impl<'db, DB: DatabaseLike> Facts<'db, DB> {
     }
 }
 
+/// The column the column reference `expression` reads, as `types` resolves it.
+fn entry<DB: DatabaseLike>(
+    types: &ExpressionContext<'_, '_, DB>,
+    expression: &Expr,
+) -> Result<Option<Entry>, LookupError> {
+    if !is_column_reference(expression) {
+        return Ok(None);
+    }
+    Ok(types
+        .reference(expression)?
+        .and_then(|(_, binding)| binding.entry())
+        .map(Entry::of))
+}
+
 /// Collects the facts of a query.
 struct Collect<'c, 'q, 'db, DB: DatabaseLike> {
     database: &'db DB,
@@ -306,7 +395,8 @@ struct Collect<'c, 'q, 'db, DB: DatabaseLike> {
     scopes: WithScopes,
     /// The bodies of the `WITH` items of each query holding a `WITH`.
     bodies: Vec<(*const Query, Vec<*const Query>)>,
-    facts: Facts<'db, DB>,
+    blocks: Vec<Block<'db, DB>>,
+    outputs: Vec<(*const Query, Vec<Option<Entry>>)>,
 }
 
 impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
@@ -328,22 +418,10 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
                     .projection
                     .get(item)
                     .and_then(output_expression)
-                    .map_or(Ok(None), |expression| self.entry(expression))?,
+                    .map_or(Ok(None), |expression| entry(self.types, expression))?,
             });
         }
         Ok(found)
-    }
-
-    /// The column the column reference `expression` reads.
-    fn entry(&self, expression: &Expr) -> Result<Option<Entry>, LookupError> {
-        if !is_column_reference(expression) {
-            return Ok(None);
-        }
-        Ok(self
-            .types
-            .reference(expression)?
-            .and_then(|(_, binding)| binding.entry())
-            .map(Entry::of))
     }
 
     /// What `factor` reads, as the `WITH` items visible where it stands
@@ -428,8 +506,8 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
         })
     }
 
-    /// The columns and `FROM` items whose `NULL` keeps `condition` from
-    /// being true, among the `FROM` items `sources` of its `SELECT`.
+    /// What the rule needs of `condition`, among the `FROM` items `sources`
+    /// of its `SELECT`.
     fn conjunct(
         &self,
         condition: &Expr,
@@ -437,7 +515,7 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
     ) -> Result<Conjunct, LookupError> {
         let mut read: Vec<Entry> = Vec::new();
         OwnLevel::new(|expression: &Expr| {
-            if let Some(entry) = self.entry(expression)?
+            if let Some(entry) = entry(self.types, expression)?
                 && !read.contains(&entry)
             {
                 read.push(entry);
@@ -445,48 +523,15 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
             Ok(())
         })
         .over(condition)?;
-        let mut items: Vec<*const TableFactor> = Vec::new();
-        for entry in &read {
-            if !items.contains(&entry.factor) {
-                items.push(entry.factor);
+        let local = match read.as_slice() {
+            [first, rest @ ..] if rest.iter().all(|entry| entry.factor == first.factor) => {
+                self.local(condition, first.factor, sources)?
             }
-        }
-        let mut entries = Vec::new();
-        let mut factors = Vec::new();
-        let mut pairs = Vec::new();
-        for &entry in &read {
-            let column = |expression: &Expr| Ok(self.entry(expression)? == Some(entry));
-            if self.types.rejects_null(condition, column)? {
-                entries.push(entry);
-            }
-            let item = |expression: &Expr| {
-                Ok(self
-                    .entry(expression)?
-                    .is_some_and(|found| found.factor == entry.factor))
-            };
-            if !factors.contains(&entry.factor) && self.types.rejects_null(condition, item)? {
-                factors.push(entry.factor);
-            }
-            for &factor in &items {
-                let either = |expression: &Expr| {
-                    Ok(self
-                        .entry(expression)?
-                        .is_some_and(|found| found == entry || found.factor == factor))
-                };
-                if factor != entry.factor && self.types.rejects_null(condition, either)? {
-                    pairs.push((entry, factor));
-                }
-            }
-        }
-        let local = match items.as_slice() {
-            [factor] => self.local(condition, *factor, sources)?,
             _ => None,
         };
         Ok(Conjunct {
             node: ptr::from_ref(condition),
-            entries,
-            factors,
-            pairs,
+            read,
             local,
         })
     }
@@ -511,7 +556,7 @@ impl<'db, DB: DatabaseLike> Collect<'_, '_, 'db, DB> {
             .map(|column| column.stored_column_name().into_owned())
             .collect();
         let failure = Cell::new(None);
-        let rename = |expression: &Expr| match self.entry(expression) {
+        let rename = |expression: &Expr| match entry(self.types, expression) {
             Ok(entry) => entry
                 .filter(|entry| entry.factor == factor)
                 .and_then(|entry| names.get(entry.ordinal).cloned())
@@ -544,7 +589,7 @@ impl<DB: DatabaseLike> Visitor for Collect<'_, '_, '_, DB> {
         }
         let outputs = self.outputs(query);
         outputs
-            .map(|outputs| self.facts.outputs.push((ptr::from_ref(query), outputs)))
+            .map(|outputs| self.outputs.push((ptr::from_ref(query), outputs)))
             .map_or_else(ControlFlow::Break, ControlFlow::Continue)
     }
 
@@ -556,7 +601,7 @@ impl<DB: DatabaseLike> Visitor for Collect<'_, '_, '_, DB> {
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<LookupError> {
         let block = self.block(select);
         block
-            .map(|block| self.facts.blocks.push(block))
+            .map(|block| self.blocks.push(block))
             .map_or_else(ControlFlow::Break, ControlFlow::Continue)
     }
 }
@@ -636,7 +681,7 @@ struct Roots<'db, DB: DatabaseLike> {
     database: &'db DB,
     truths: Truths<'db, DB>,
     /// The facts of each view definition followed so far.
-    views: Vec<(*const Query, Rc<Facts<'db, DB>>)>,
+    views: Vec<Rc<Facts<'db, 'db, DB>>>,
     found: Vec<(String, String)>,
     depth: usize,
     /// Whether each statement the walk stands in was checked as a whole.
@@ -647,15 +692,13 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
     /// Checks the joins of `root`, whose first `FROM` item is the target of
     /// an `UPDATE` or `DELETE` when `target` holds.
     fn inspect(&mut self, root: &Query, target: bool) -> Result<(), LookupError> {
-        let types = ExpressionContext::new(root, self.database, IdentifierCase::Folded)?;
-        let facts = Facts::of(self.truths, &types, root)?;
+        let facts = Facts::of(self.database, root)?;
         let target = match root.body.as_ref() {
             SetExpr::Select(select) if target => select.from.first().map(ptr::from_ref),
             _ => None,
         };
         let mut joins = Joins {
             roots: self,
-            types: &types,
             facts: &facts,
             target,
         };
@@ -663,18 +706,16 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
     }
 
     /// The facts of `definition`, the stored definition of a view.
-    fn view(&mut self, definition: &'db Query) -> Result<Rc<Facts<'db, DB>>, LookupError> {
-        if let Some((_, facts)) = self
+    fn view(&mut self, definition: &'db Query) -> Result<Rc<Facts<'db, 'db, DB>>, LookupError> {
+        if let Some(facts) = self
             .views
             .iter()
-            .find(|(held, _)| ptr::eq(*held, definition))
+            .find(|facts| ptr::eq(facts.root, definition))
         {
             return Ok(Rc::clone(facts));
         }
-        let types = ExpressionContext::new(definition, self.database, IdentifierCase::Folded)?;
-        let facts = Rc::new(Facts::of(self.truths, &types, definition)?);
-        self.views
-            .push((ptr::from_ref(definition), Rc::clone(&facts)));
+        let facts = Rc::new(Facts::of(self.database, definition)?);
+        self.views.push(Rc::clone(&facts));
         Ok(facts)
     }
 
@@ -685,16 +726,33 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
     /// every null-extended item of its `SELECT` when `None`.
     fn judge(
         &mut self,
-        facts: &Facts<'db, DB>,
+        facts: &Facts<'_, 'db, DB>,
+        entry: Entry,
+        skip: &[*const Expr],
+        site: Option<&[*const TableFactor]>,
+        remaining: usize,
+    ) -> Result<Judgment, LookupError> {
+        let judged = self.follow(facts, entry, skip, site, remaining)?;
+        let settled = match judged {
+            Judgment::NotNull | Judgment::Unknown => false,
+            Judgment::Nullable | Judgment::Stored => {
+                facts.rejects(facts.holding(entry.factor), skip, Nulled::Column(entry))?
+            }
+        };
+        Ok(if settled { Judgment::NotNull } else { judged })
+    }
+
+    /// [`Self::judge`] before the conjuncts of the `SELECT` holding `entry`
+    /// are asked whether they reject its `NULL`.
+    fn follow(
+        &mut self,
+        facts: &Facts<'_, 'db, DB>,
         entry: Entry,
         skip: &[*const Expr],
         site: Option<&[*const TableFactor]>,
         remaining: usize,
     ) -> Result<Judgment, LookupError> {
         let block = facts.holding(entry.factor);
-        if block.rejects(skip, |conjunct| conjunct.entries.contains(&entry)) {
-            return Ok(Judgment::NotNull);
-        }
         if site.unwrap_or(&block.extended).contains(&entry.factor) {
             return Ok(Judgment::Nullable);
         }
@@ -736,14 +794,9 @@ impl<'db, DB: DatabaseLike> Roots<'db, DB> {
             }
             Reads::Other => (None, None),
         };
-        column.map_or(Ok(Judgment::Unknown), |column| {
-            self.judge(
-                inner.as_deref().unwrap_or(facts),
-                column,
-                &[],
-                None,
-                remaining,
-            )
+        column.map_or(Ok(Judgment::Unknown), |column| match &inner {
+            Some(inner) => self.judge(inner, column, &[], None, remaining),
+            None => self.judge(facts, column, &[], None, remaining),
         })
     }
 }
@@ -823,8 +876,7 @@ struct Equality<'t, DB: DatabaseLike> {
 /// Checks the joins of every `SELECT` of a query.
 struct Joins<'r, 'c, 'q, 'db, DB: DatabaseLike> {
     roots: &'r mut Roots<'db, DB>,
-    types: &'c ExpressionContext<'q, 'db, DB>,
-    facts: &'c Facts<'db, DB>,
+    facts: &'c Facts<'q, 'db, DB>,
     /// The `FROM` item an `UPDATE` or `DELETE` writes.
     target: Option<*const TableWithJoins>,
 }
@@ -836,9 +888,9 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
         if !is_column_reference(expression) {
             return Ok(None);
         }
-        let types = self.types;
+        let facts = self.facts;
         let Some((ColumnDefinition::Base { table, column, .. }, binding)) =
-            types.reference(expression)?
+            facts.types.reference(expression)?
         else {
             return Ok(None);
         };
@@ -1189,11 +1241,6 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
         let (child, parent) = pairs[0];
         let facts = self.facts;
         let block = facts.holding(child.entry.factor);
-        if block.rejects(skip, |conjunct| {
-            conjunct.factors.contains(&parent.entry.factor)
-        }) {
-            return Ok(None);
-        }
         let database = self.roots.database;
         for foreign_key in child.table.foreign_keys(database)? {
             if foreign_key.referenced_table(database)? != parent.table {
@@ -1211,11 +1258,6 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
                     continue;
                 }
                 matched.push(position);
-                if block.rejects(skip, |conjunct| {
-                    conjunct.pairs.contains(&(host.entry, target.entry.factor))
-                }) {
-                    continue;
-                }
                 let judged = self
                     .roots
                     .judge(facts, host.entry, skip, site, FOLLOWED_RELATIONS)?;
@@ -1223,12 +1265,19 @@ impl<'c, 'db: 'c, DB: DatabaseLike> Joins<'_, 'c, '_, 'db, DB> {
                     Judgment::Nullable => true,
                     Judgment::Stored => !forced(self.roots.truths, foreign_key)?,
                     Judgment::NotNull | Judgment::Unknown => false,
-                } {
+                } && !facts.rejects(
+                    block,
+                    skip,
+                    Nulled::Both(host.entry, target.entry.factor),
+                )? {
                     nullable.push(format!("`{}`", host.text));
                     referenced.push(format!("`{}`", target.text));
                 }
             }
             if !nullable.is_empty() {
+                if facts.rejects(block, skip, Nulled::Item(parent.entry.factor))? {
+                    return Ok(None);
+                }
                 return Ok(Some((
                     format!(
                         "an inner join from nullable {} to {}",

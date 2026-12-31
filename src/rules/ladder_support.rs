@@ -19,8 +19,8 @@ use sql_traits::{
 use sqlparser::ast::{
     ArgMode, BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionBehavior, GroupByExpr, InTarget, JoinConstraint, JoinOperator,
-    Query, Select, SelectFlavor, SelectItem, SetExpr, SetOperator, Statement, TableFactor,
-    TableFunctionArgs, TableWithJoins, Visitor,
+    ObjectNamePart, Query, Select, SelectFlavor, SelectItem, SetExpr, SetOperator, Statement,
+    TableFactor, TableFunctionArgs, TableWithJoins, Visitor,
 };
 
 use sqlparser_expr_eval::predicate::{parameter, parameter_ordinal, unwrapped};
@@ -70,6 +70,10 @@ impl<'a, DB: DatabaseLike> Ladders<'a, DB> {
         else {
             return Ok(false);
         };
+        // Refused before either call is resolved, which costs far more.
+        if !share_name(narrower, wider) || !passes_literals(narrower) || !passes_literals(wider) {
+            return Ok(false);
+        }
         let Some(function) = called(self.database, narrower)? else {
             return Ok(false);
         };
@@ -83,9 +87,6 @@ impl<'a, DB: DatabaseLike> Ladders<'a, DB> {
             return Ok(false);
         };
         for (position, (low, high)) in lower.into_iter().zip(upper).enumerate() {
-            if literal(low).is_none() || literal(high).is_none() {
-                return Ok(false);
-            }
             if low == high {
                 continue;
             }
@@ -178,6 +179,23 @@ impl<'a, DB: DatabaseLike> Ladders<'a, DB> {
         }
         .query(query)
     }
+}
+
+/// Whether two calls may reach one function by the name each writes last.
+fn share_name(one: &Function, other: &Function) -> bool {
+    let one = one.name.0.last().and_then(ObjectNamePart::as_ident);
+    let other = other.name.0.last().and_then(ObjectNamePart::as_ident);
+    one.zip(other)
+        .is_none_or(|(one, other)| one.value.eq_ignore_ascii_case(&other.value))
+}
+
+/// Whether `call` passes only literals, each positionally.
+fn passes_literals(call: &Function) -> bool {
+    listed_arguments(call).is_some_and(|arguments| {
+        arguments
+            .into_iter()
+            .all(|argument| literal(argument).is_some())
+    })
 }
 
 /// The enum type of the input parameter of `function` at `position`.
