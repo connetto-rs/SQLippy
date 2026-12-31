@@ -320,8 +320,9 @@ fn context_forms<N: Walk + ?Sized, DB: DatabaseLike>(
     let read = |expression: &Expr| context.truth_under(expression, &[]).map(Some);
     let volatile = |expression: &Expr| runs_volatile(context, expression);
     let judged = |expression: &Expr| {
+        let reader = context.truth_reader();
         let site = TermSite::new(
-            |expression, assumptions| context.truth_under(expression, assumptions),
+            |expression, assumptions| reader.truth_under(expression, assumptions),
             Vec::new(),
         );
         Ok(!site.redundant_terms(expression, Outcomes::TRUE)?.is_empty())
