@@ -398,8 +398,9 @@ fn clause_findings<DB: DatabaseLike, N: Walk + ?Sized>(
             Clause::On => "ON",
             Clause::Selected => return Ok(()),
         };
+        let reader = context.truth_reader();
         let site = Site::new(
-            |expression, assumptions| context.truth_under(expression, assumptions),
+            |expression, assumptions| reader.truth_under(expression, assumptions),
             Vec::new(),
         );
         for term in site.redundant_terms(expression, Outcomes::TRUE)? {

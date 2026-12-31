@@ -1168,7 +1168,7 @@ checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
 dependencies = [
  "cfg-if",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1240,7 +1240,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2489,7 +2489,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3044,7 +3044,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#5d26da9238d6aed0ca057b9443caafe11bc24428"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#de4fae4e80c376dd4dff559ba0b34f7cc6f429dc"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3109,7 +3109,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#8e29518f8601079d4e6e0f8dace182a53e720d34"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#7a9ef87bbcd9ec158a9c5ceb178be388598f3b74"
 dependencies = [
  "log",
  "recursive",
@@ -3133,7 +3133,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#accf82d1e589f07e2a496e2fb2fab73a520d5c63"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#bcc309ec1614b244b51d097117dfbe3200f7b96f"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -3179,7 +3179,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#8e29518f8601079d4e6e0f8dace182a53e720d34"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#7a9ef87bbcd9ec158a9c5ceb178be388598f3b74"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3868,7 +3868,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
