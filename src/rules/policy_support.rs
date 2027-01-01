@@ -537,9 +537,9 @@ impl<DB: DatabaseLike> Visitor for RowReferences<'_, DB> {
     }
 }
 
-/// Finds the outermost sublinks of a policy expression PostgreSQL runs again
-/// for each row checked.
-struct PerRowSublinks<'e, 'db, DB: DatabaseLike> {
+/// Calls `found` with each outermost sublink of a policy expression PostgreSQL
+/// runs again for each row checked.
+struct PerRowSublinks<'e, 'db, DB: DatabaseLike, F> {
     references: RowReferences<'db, DB>,
     table: &'db DB::Table,
     /// The policy expression.
@@ -547,10 +547,10 @@ struct PerRowSublinks<'e, 'db, DB: DatabaseLike> {
     depth: usize,
     /// The sublink of the last `EXISTS` met.
     tested: *const Query,
-    per_row: Vec<String>,
+    found: F,
 }
 
-impl<'db, DB: DatabaseLike> PerRowSublinks<'_, 'db, DB> {
+impl<'db, DB: DatabaseLike, F> PerRowSublinks<'_, 'db, DB, F> {
     fn runs_per_row(&self, query: &Query) -> Result<bool, LookupError> {
         let local =
             ColumnScope::from_query(query, self.references.database, IdentifierCase::Folded)?;
@@ -736,7 +736,9 @@ fn reads_scope<DB: DatabaseLike>(
     Ok(reads)
 }
 
-impl<DB: DatabaseLike> Visitor for PerRowSublinks<'_, '_, DB> {
+impl<DB: DatabaseLike, F: FnMut(&Query) -> Result<(), LookupError>> Visitor
+    for PerRowSublinks<'_, '_, DB, F>
+{
     type Break = LookupError;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
@@ -745,12 +747,8 @@ impl<DB: DatabaseLike> Visitor for PerRowSublinks<'_, '_, DB> {
             return ControlFlow::Continue(());
         }
         self.runs_per_row(query)
-            .map_or_else(ControlFlow::Break, |per_row| {
-                if per_row {
-                    self.per_row.push(query.to_string());
-                }
-                ControlFlow::Continue(())
-            })
+            .and_then(|per_row| if per_row { (self.found)(query) } else { Ok(()) })
+            .map_or_else(ControlFlow::Break, ControlFlow::Continue)
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
@@ -931,25 +929,26 @@ pub(crate) fn reads_row<'db, DB: DatabaseLike, V: Walk>(
     found(walk(node, &mut RowReferences::new(database, table, column)))
 }
 
-/// Returns every outermost sublink of a policy expression on `table` that
-/// PostgreSQL runs again for each row checked, rendered as SQL. It references
-/// the row, and is not the sublink of an `EXISTS` PostgreSQL can hash.
+/// Calls `found` with every outermost sublink of a policy expression on
+/// `table` that PostgreSQL runs again for each row checked. It references the
+/// row, and is not the sublink of an `EXISTS` PostgreSQL can hash.
 pub(crate) fn per_row_subqueries<DB: DatabaseLike>(
     database: &DB,
     table: &DB::Table,
     expression: &Expr,
-) -> Result<Vec<String>, LookupError> {
+    found: impl FnMut(&Query) -> Result<(), LookupError>,
+) -> Result<(), LookupError> {
     let mut sublinks = PerRowSublinks {
         references: RowReferences::new(database, table, None),
         table,
         root: expression,
         depth: 0,
         tested: ptr::null(),
-        per_row: Vec::new(),
+        found,
     };
     walk(expression, &mut sublinks)
         .break_value()
-        .map_or(Ok(sublinks.per_row), Err)
+        .map_or(Ok(()), Err)
 }
 
 /// Returns whether PostgreSQL can prove the expression true for every row.

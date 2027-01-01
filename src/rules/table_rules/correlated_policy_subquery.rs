@@ -113,7 +113,12 @@ impl<DB: DatabaseLike> TableRule for CorrelatedPolicySubquery<DB> {
                 let Some(expression) = expression else {
                     continue;
                 };
-                for subquery in per_row_subqueries(database, table, expression)? {
+                let mut subqueries = Vec::new();
+                per_row_subqueries(database, table, expression, |query| {
+                    subqueries.push(query.to_string());
+                    Ok(())
+                })?;
+                for subquery in subqueries {
                     let (name, table_name) = (policy.name(), table.table_name());
                     reporter.policies(
                         vec![PolicySite {
