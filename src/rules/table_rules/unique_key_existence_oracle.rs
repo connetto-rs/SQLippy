@@ -385,19 +385,13 @@ impl<'db, DB: DatabaseLike> KeyProbes<'db, DB> {
                 .iter()
                 .any(|kept| kept.iter().all(|column| !held.update.on_column(column)))
                 && writes_whole_key(truths, columns.iter().copied(), &held.update, true)?
-                && writes(
-                    RowStatement::Update { reads: false },
-                    RowVersion::Updated,
-                    &verified_columns(
-                        truths,
-                        deployment,
-                        table,
-                        columns,
-                        &Writing::Update(&held.update),
-                    )?,
-                )?
             {
-                commands.push("UPDATE");
+                let writing = Writing::Update(&held.update);
+                let updated = verified_columns(truths, deployment, table, columns, &writing)?;
+                let statement = RowStatement::Update { reads: false };
+                if writes(statement, RowVersion::Updated, &updated)? {
+                    commands.push("UPDATE");
+                }
             }
             if !commands.is_empty() {
                 probes.push(Probe {

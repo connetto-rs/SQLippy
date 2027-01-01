@@ -4617,6 +4617,54 @@ fn a_key_whose_foreign_key_skips_rows_hidden_or_written_by_the_role_is_reported(
 }
 
 #[test]
+fn a_key_the_policies_refuse_every_write_of_is_clean() {
+    let insert = "CREATE POLICY grants_insert ON grants FOR INSERT TO app";
+    // Without the check nothing settles the key, so only the refusal clears it.
+    let unchecked = (SHARED_CHECK, "CHECK (kind <> '')");
+    for refused in [
+        (
+            insert,
+            "CREATE POLICY grants_insert ON grants AS RESTRICTIVE FOR INSERT TO app",
+        ),
+        (
+            GRANT_INSERT,
+            "GRANT SELECT, INSERT ON grants TO app;
+             CREATE TABLE members (id UUID PRIMARY KEY);
+             ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY members_select ON members FOR SELECT TO app
+                 USING (id IN (SELECT other.id FROM members other));
+             GRANT SELECT ON members TO app;
+             CREATE POLICY grants_member ON grants AS RESTRICTIVE FOR INSERT TO app
+                 WITH CHECK (grantee IN (SELECT id FROM members));",
+        ),
+    ] {
+        assert_eq!(
+            shared_grants_findings(&[unchecked, refused]),
+            Vec::<String>::new(),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(shared_grants_findings(&[unchecked]), ["grants.grants_pkey"]);
+}
+
+#[test]
+fn a_role_whose_policies_the_schema_does_not_settle_is_not_named() {
+    let findings = reported_under(
+        organization_principal(),
+        &organization_grants(
+            "resource_id, grantee",
+            "GRANT SELECT, INSERT ON grants TO PUBLIC;",
+        ),
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].1.contains("tells 'app' through INSERT whether"),
+        "{}",
+        findings[0].1
+    );
+}
+
+#[test]
 fn a_scope_the_shared_rows_are_read_under_must_hold_for_the_write() {
     let read = "AND (SELECT authz.scope_allows('read'::authz.list_verb))";
     assert_eq!(
