@@ -25,8 +25,9 @@ use std::{
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
-        Assumption, ColumnDefinitionScope, ColumnPrivilege, ColumnScope, GateTerm, IdentifierCase,
-        Outcomes, RowGate, RowSecurity, RowStatement, RowVersion, TargetName, WrittenCall,
+        Assumption, ColumnDefinitionScope, ColumnPrivilege, ColumnScope, ExpressionScope, GateTerm,
+        IdentifierCase, Outcomes, RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
+        WrittenCall,
     },
     traits::{CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, TableLike},
     utils::admits,
@@ -54,13 +55,14 @@ use crate::{
         helper_set_support::{HelperSets, recursive_walk, yielding_arms},
         key_support::{equality_keys, instances, named},
         ladder_support::{called, defaulted_arguments, defaulted_relation_arguments},
-        null_support::may_hold_null,
+        null_support::{checked_assumptions, may_hold_null, may_hold_null_where, null_test},
         policy_read_support::{reads_every_row, sublink_reads},
         policy_support::{
             acting, client_roles, equated, evaluates_every_term, is_contradiction, is_tautology,
         },
         row_equality_support::{ColumnPairs, RowEqualities, TableFacts},
         set_call_support::listing_every_column,
+        volatility_support::runs_volatile_in,
         walk_support::holds_subquery,
     },
 };
@@ -89,7 +91,124 @@ pub(crate) fn hides_rows<DB: DatabaseLike>(
     role: Option<&DB::Role>,
     security: &RowSecurity<'_, DB::Policy>,
 ) -> Result<bool, LookupError> {
+    leaves_rows_out(truths.database(), role, security, |clause| {
+        is_tautology(truths, table, clause)
+    })
+}
+
+/// Whether a role writing `table` through `statement` may write a row
+/// holding `NULL` in one of `columns`, or may not read some stored one, as
+/// its policies and the table's enforced and validated checks tell. `read`
+/// holds the `SELECT` policies the role meets, in which a condition the
+/// write's check also states holds for every row when it reads no column and
+/// runs no `VOLATILE` function.
+pub(crate) fn opens_null_rows<DB: DatabaseLike>(
+    truths: Truths<'_, DB>,
+    table: &DB::Table,
+    statement: RowStatement,
+    written: RowVersion,
+    role: Option<&DB::Role>,
+    read: &RowSecurity<'_, DB::Policy>,
+    columns: &[&DB::Column],
+) -> Result<bool, LookupError> {
     let database = truths.database();
+    let security = row_security(database, table, statement, role)?;
+    let Some(gates) = security.as_ref().and_then(RowSecurity::gates) else {
+        return Ok(true);
+    };
+    let gates: Vec<_> = gates.iter().filter(|gate| gate.row() == written).collect();
+    let mut constant = Vec::new();
+    for condition in gates.iter().flat_map(|gate| required(gate)) {
+        if !reads_any_column(condition)
+            && !runs_volatile_in(
+                database,
+                &ExpressionScope::Table(table),
+                IdentifierCase::AsWritten,
+                condition,
+            )?
+        {
+            constant.push(condition);
+        }
+    }
+    for column in columns {
+        let mut admitted = true;
+        for gate in &gates {
+            admitted = admitted && admits_null(truths, gate, column)?;
+        }
+        if admitted {
+            return Ok(true);
+        }
+        let null = null_test(*column, true);
+        let mut assumptions = checked_assumptions(database, table)?;
+        assumptions.push(Assumption::Expression {
+            expression: &null,
+            outcomes: Outcomes::TRUE,
+        });
+        if leaves_rows_out(database, role, read, |clause| {
+            for condition in conjuncts(clause) {
+                if constant.contains(&condition) {
+                    continue;
+                }
+                let outcomes = truths
+                    .truth_under(table, condition, IdentifierCase::AsWritten, &assumptions)?
+                    .outcomes;
+                if outcomes.falsity || outcomes.null {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The conjuncts every row `gate` admits meets, those of its restrictive
+/// clauses and those its permissive clauses share.
+fn required<'t, P>(gate: &'t RowGate<'_, P>) -> Vec<&'t Expr> {
+    let mut required: Vec<&Expr> = clauses(gate.restrictive())
+        .into_iter()
+        .flat_map(conjuncts)
+        .collect();
+    if let [first, rest @ ..] = clauses(gate.permissive()).as_slice() {
+        required.extend(
+            conjuncts(first)
+                .into_iter()
+                .filter(|shared| rest.iter().all(|clause| conjuncts(clause).contains(shared))),
+        );
+    }
+    required
+}
+
+/// Whether `gate` admits a row holding `NULL` in `column` that the enforced
+/// and validated checks of its table admit.
+fn admits_null<DB: DatabaseLike>(
+    truths: Truths<'_, DB>,
+    gate: &RowGate<'_, DB::Policy>,
+    column: &DB::Column,
+) -> Result<bool, LookupError> {
+    let mut held = clauses(gate.restrictive());
+    let restricted = held.len();
+    for clause in clauses(gate.permissive()) {
+        held.truncate(restricted);
+        held.push(clause);
+        if may_hold_null_where(truths, column, &held)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the policies in `security`, which `role` meets, leave some row
+/// out of those `admits_all` tells whether a clause admits every one of.
+/// Policies the role may not evaluate leave out every row.
+fn leaves_rows_out<DB: DatabaseLike>(
+    database: &DB,
+    role: Option<&DB::Role>,
+    security: &RowSecurity<'_, DB::Policy>,
+    admits_all: impl Fn(&Expr) -> Result<bool, LookupError>,
+) -> Result<bool, LookupError> {
     let Some(gates) = security.gates() else {
         // An exempt role reads every row, and a refused read reads none.
         return Ok(security.infinite_recursion().is_some());
@@ -100,13 +219,13 @@ pub(crate) fn hides_rows<DB: DatabaseLike>(
     for gate in gates {
         let mut admitted = false;
         for term in gate.permissive() {
-            if is_tautology(truths, table, term.expression().expression())? {
+            if admits_all(term.expression().expression())? {
                 admitted = true;
                 break;
             }
         }
         for term in gate.restrictive() {
-            if !is_tautology(truths, table, term.expression().expression())? {
+            if !admits_all(term.expression().expression())? {
                 admitted = false;
             }
         }

@@ -16,7 +16,7 @@ use crate::{
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
-use super::unique_key_existence_oracle::{Probe, kept_keys, probes};
+use super::unique_key_existence_oracle::{KeyProbes, Probe};
 
 rule_definition!(
     /// Struct defining a rule that reports a primary key strictly containing
@@ -248,21 +248,18 @@ impl<DB: DatabaseLike> SuperkeyPrimaryKey<DB> {
         let database = truths.database();
         let references = checked_references(truths, table, primary_key)?;
         let deployment = reporter.deployment();
-        let mut probed = None;
+        let mut asked = None;
         let mut key = primary_key.to_vec();
         let mut removed = Vec::new();
         while let Some(found) = determined(&references, &key, |narrowed| {
-            let (kept, wide) = if let Some(probed) = &probed {
-                probed
+            let (keys, wide) = if let Some(asked) = &asked {
+                asked
             } else {
-                let kept = kept_keys(database, table)?;
-                let wide = probes(truths, deployment, table, primary_key, true, &kept)?;
-                probed.insert((kept, wide))
+                let keys = KeyProbes::new(truths, deployment, table)?;
+                let wide = keys.of(primary_key, true)?;
+                asked.insert((keys, wide))
             };
-            Ok(opens_nothing(
-                &probes(truths, deployment, table, narrowed, true, kept)?,
-                wide,
-            ))
+            Ok(opens_nothing(&keys.of(narrowed, true)?, wide))
         })? {
             key.retain(|&column| column != found.column);
             removed.push(found);
