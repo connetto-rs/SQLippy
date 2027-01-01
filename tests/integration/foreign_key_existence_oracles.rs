@@ -3349,6 +3349,125 @@ fn a_deferred_key_of_the_referenced_row_pins_a_restrictive_read() {
     }
 }
 
+const OWNED_TEMPLATES: &str =
+    "CREATE TABLE templates (id UUID PRIMARY KEY, organization_id UUID NOT NULL,";
+const UNOWNED_TEMPLATES: (&str, &str) = (
+    OWNED_TEMPLATES,
+    "CREATE TABLE templates (id UUID PRIMARY KEY, organization_id UUID,",
+);
+const SHARED_TEMPLATES: (&str, &str) = (
+    OWNED_TEMPLATES,
+    "CREATE TABLE templates (id UUID PRIMARY KEY, kind TEXT NOT NULL, organization_id UUID,
+      CHECK ((kind = 'shared') = (organization_id IS NULL)),",
+);
+const TEMPLATES_BLOCKED: &str = "ON templates AS RESTRICTIVE FOR ALL TO app\n      USING (NOT (";
+const UNOWNED_READ: (&str, &str) = (
+    TEMPLATES_BLOCKED,
+    "ON templates AS RESTRICTIVE FOR ALL TO app
+      USING (organization_id IS NULL OR NOT (",
+);
+const SHARED_READ: (&str, &str) = (
+    TEMPLATES_BLOCKED,
+    "ON templates AS RESTRICTIVE FOR ALL TO app
+      USING (kind = 'shared' OR NOT (",
+);
+
+#[test]
+fn a_key_of_the_referenced_row_that_skips_only_readable_rows_pins_its_read() {
+    let deferred = (
+        "REFERENCES resources (organization_id, id));\n    ALTER TABLE templates",
+        "REFERENCES resources (organization_id, id) DEFERRABLE INITIALLY DEFERRED);\n    ALTER TABLE templates",
+    );
+    // One permissive policy reads the unowned templates, another the owned.
+    let apart = (
+        "ON templates FOR SELECT TO app
+      USING (id = ANY (ARRAY(SELECT authz.readable_resources())));",
+        "ON templates FOR SELECT TO app
+      USING (NOT (organization_id = ANY (ARRAY(SELECT authz.blocking_organizations()))));
+    CREATE POLICY templates_unowned ON templates FOR SELECT TO app
+      USING (organization_id IS NULL);",
+    );
+    for edits in [
+        &[UNOWNED_TEMPLATES, UNOWNED_READ][..],
+        &[SHARED_TEMPLATES, UNOWNED_READ],
+        &[SHARED_TEMPLATES, SHARED_READ],
+        &[UNOWNED_TEMPLATES, UNOWNED_READ, deferred],
+        &[UNOWNED_TEMPLATES, UNOWNED_READ, apart],
+    ] {
+        for helper in [&[][..], &RESOURCES_WITH] {
+            if edits.contains(&apart) && !helper.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                runs_findings(edits, helper, &[]),
+                Vec::<String>::new(),
+                "{edits:?} {helper:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_helper_reading_the_referenced_row_itself_follows_its_key_past_readable_rows() {
+    let helper = (
+        "    ALTER TABLE templates ENABLE ROW LEVEL SECURITY;",
+        "    ALTER TABLE templates ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION authz.readable_templates() RETURNS SETOF UUID
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      SELECT template.id FROM public.templates template
+      WHERE template.id IN (SELECT authz.readable_resources()) $$;
+    GRANT EXECUTE ON FUNCTION authz.readable_templates() TO app;",
+    );
+    let drawn = (
+        "template_id = ANY (ARRAY(SELECT authz.readable_resources()))",
+        "template_id = ANY (ARRAY(SELECT authz.readable_templates()))",
+    );
+    for (edits, expected) in [
+        (&[][..], Vec::<&str>::new()),
+        (&[UNOWNED_TEMPLATES, UNOWNED_READ], vec![]),
+        (&[SHARED_TEMPLATES, SHARED_READ], vec![]),
+        (&[UNOWNED_TEMPLATES], vec!["runs.runs_template_id_fkey"]),
+        (&[SHARED_TEMPLATES], vec!["runs.runs_template_id_fkey"]),
+    ] {
+        assert_eq!(
+            runs_findings(&[helper, drawn], edits, &[]),
+            expected,
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_of_the_referenced_row_that_skips_hidden_rows_pins_nothing() {
+    let unchecked = (
+        OWNED_TEMPLATES,
+        "CREATE TABLE templates (id UUID PRIMARY KEY, kind TEXT NOT NULL, organization_id UUID,",
+    );
+    // A template of no section names its organization in no checked key.
+    let sectioned = (
+        "FOREIGN KEY (organization_id, id) REFERENCES resources (organization_id, id));\n    ALTER TABLE templates",
+        "section UUID,
+      FOREIGN KEY (organization_id, id, section) REFERENCES resources (organization_id, id, section));
+    ALTER TABLE templates",
+    );
+    let sections = (
+        "UNIQUE (organization_id, id));",
+        "section UUID, UNIQUE (organization_id, id), UNIQUE (organization_id, id, section));",
+    );
+    for edits in [
+        &[UNOWNED_TEMPLATES][..],
+        &[SHARED_TEMPLATES],
+        &[unchecked, SHARED_READ],
+        &[UNOWNED_TEMPLATES, UNOWNED_READ, sections, sectioned],
+    ] {
+        assert_eq!(
+            runs_findings(edits, &[], &[]),
+            ["runs.runs_template_id_fkey"],
+            "{edits:?}"
+        );
+    }
+}
+
 const PINNED: &str = "namespace_id = (SELECT authz.caller_namespace())";
 
 /// Teams whose subtype key into the grantees `app` reads only through its

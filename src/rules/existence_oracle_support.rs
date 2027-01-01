@@ -29,7 +29,9 @@ use sql_traits::{
         IdentifierCase, Outcomes, RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
         WrittenCall,
     },
-    traits::{CheckConstraintLike, ColumnLike, DatabaseLike, FunctionLike, TableLike},
+    traits::{
+        CheckConstraintLike, ColumnLike, DatabaseLike, ForeignKeyLike, FunctionLike, TableLike,
+    },
     utils::admits,
     utils::identifier_resolution::normalize_identifier,
     utils::walk::{walk, walk_expressions, walk_mut, walk_relations},
@@ -149,10 +151,7 @@ pub(crate) fn opens_null_rows<DB: DatabaseLike>(
                 if constant.contains(&condition) {
                     continue;
                 }
-                let outcomes = truths
-                    .truth_under(table, condition, IdentifierCase::AsWritten, &assumptions)?
-                    .outcomes;
-                if outcomes.falsity || outcomes.null {
+                if !holds_under(truths, table, condition, &assumptions)? {
                     return Ok(false);
                 }
             }
@@ -162,6 +161,19 @@ pub(crate) fn opens_null_rows<DB: DatabaseLike>(
         }
     }
     Ok(false)
+}
+
+/// Whether every row of `table` meeting `assumptions` meets `condition`.
+fn holds_under<DB: DatabaseLike>(
+    truths: Truths<'_, DB>,
+    table: &DB::Table,
+    condition: &Expr,
+    assumptions: &[Assumption<'_, DB>],
+) -> Result<bool, LookupError> {
+    let outcomes = truths
+        .truth_under(table, condition, IdentifierCase::AsWritten, assumptions)?
+        .outcomes;
+    Ok(!outcomes.falsity && !outcomes.null)
 }
 
 /// The conjuncts every row `gate` admits meets, those of its restrictive
@@ -726,6 +738,17 @@ enum ItemRows {
     Query(Rc<Cte>),
 }
 
+/// For each arm of a helper, the columns of the matched row each row it
+/// reads holds the values of.
+type PinnedColumns<'db, DB> = Rc<[Vec<ColumnPairs<'db, DB>>]>;
+
+/// The answers of [`Confinement::pinned_columns`], by the columns of the
+/// matched row given to hold a value.
+type PinnedAnswers<'db, DB> = Vec<(
+    Vec<&'db <DB as DatabaseLike>::Column>,
+    PinnedColumns<'db, DB>,
+)>;
+
 /// The arms of the helper a check reads the written row from, with the
 /// position of each written item among the helper's outputs.
 struct HelperArms<'db, DB: DatabaseLike> {
@@ -736,9 +759,8 @@ struct HelperArms<'db, DB: DatabaseLike> {
     /// column only bare.
     drawn: Vec<(String, usize)>,
     arms: Vec<Arm<'db, DB>>,
-    /// For each arm, the columns of the matched row each row it reads holds
-    /// the values of, read on first use.
-    pinned: OnceCell<Vec<Vec<ColumnPairs<'db, DB>>>>,
+    /// What [`Confinement::pinned_columns`] answered.
+    pinned: RefCell<PinnedAnswers<'db, DB>>,
 }
 
 impl<'db, DB: DatabaseLike> HelperArms<'db, DB> {
@@ -775,7 +797,7 @@ impl<'db, DB: DatabaseLike> HelperArms<'db, DB> {
             positions,
             drawn,
             arms,
-            pinned: OnceCell::new(),
+            pinned: RefCell::default(),
         }
     }
 
@@ -2023,7 +2045,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// reads the matched row itself and its filters imply the condition, or
     /// foreign keys pin what the condition reads in the matched row to a row
     /// the arm reads whose filters, with what `context` states of the
-    /// written columns drawn from that row, imply it, or the condition
+    /// written columns drawn from that row, imply it, a foreign key that
+    /// leaves rows holding `NULL` unchecked counting when those rows meet
+    /// the condition by themselves, or the condition
     /// admits key columns from rows of a table the writer reads and the arm
     /// draws every one of them from one such row.
     fn arm_implies(
@@ -2085,8 +2109,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
             tested[index] = true;
         }
-        let pinned = &self.pinned_columns(helper)?[arm_index];
-        if self.pinned_implies(arm, pinned, &drawn_columns, &tested, condition, context)? {
+        let pinned = self.pinned_columns(helper, &[])?;
+        let pins = |pinned: &PinnedColumns<'a, DB>| {
+            let pinned = &pinned[arm_index];
+            self.pinned_implies(arm, pinned, &drawn_columns, &tested, condition, context)
+        };
+        if pins(&pinned)? {
+            return Ok(true);
+        }
+        let valued = self.met_where_null(self.parent, condition.original)?;
+        if !valued.is_empty() && pins(&self.pinned_columns(helper, &valued)?)? {
             return Ok(true);
         }
         for sublink in self.sublink_memberships(condition.original)? {
@@ -2224,26 +2256,69 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         Ok(false)
     }
 
+    /// The nullable host columns of the foreign keys of `table` whose every
+    /// row holding `NULL` there meets `condition`, as the table's enforced
+    /// and validated checks tell. A row left to prove then holds a value in
+    /// each of them.
+    fn met_where_null(
+        &self,
+        table: &'a DB::Table,
+        condition: &Expr,
+    ) -> Result<Vec<&'a DB::Column>, LookupError> {
+        let mut met: Vec<&'a DB::Column> = Vec::new();
+        let mut asked: Vec<&'a DB::Column> = Vec::new();
+        for foreign_key in table.foreign_keys(self.database)? {
+            for column in foreign_key.host_columns(self.database)? {
+                if asked.iter().any(|other| ptr::eq(*other, column))
+                    || !column.is_nullable(self.database)?
+                {
+                    continue;
+                }
+                asked.push(column);
+                let null = null_test(column, true);
+                let mut assumptions = checked_assumptions(self.database, table)?;
+                assumptions.push(Assumption::Expression {
+                    expression: &null,
+                    outcomes: Outcomes::TRUE,
+                });
+                if holds_under(self.truths, table, condition, &assumptions)? {
+                    met.push(column);
+                }
+            }
+        }
+        Ok(met)
+    }
+
     /// For each arm of `helper`, the columns of the matched row each row the
-    /// arm reads holds the values of, read once per helper. The matched row
+    /// arm reads holds the values of while the matched row holds a value in
+    /// each of `valued`, read once per helper and `valued`. The matched row
     /// holds the key columns an arm draws, and [`RowEqualities`] follows the
     /// foreign keys that check it and the arm's rows, and the unique keys
     /// telling two of those rows are one, to the columns each pair of them
     /// holds one value in. The matched row is stored, since a key matches a
     /// committed row or one the writer's own transaction wrote, never the
     /// row being written.
-    fn pinned_columns<'h>(
+    fn pinned_columns(
         &self,
-        helper: &'h HelperArms<'a, DB>,
-    ) -> Result<&'h [Vec<ColumnPairs<'a, DB>>], LookupError> {
-        if let Some(pinned) = helper.pinned.get() {
-            return Ok(pinned);
+        helper: &HelperArms<'a, DB>,
+        valued: &[&'a DB::Column],
+    ) -> Result<PinnedColumns<'a, DB>, LookupError> {
+        if let Some((_, pinned)) = helper
+            .pinned
+            .borrow()
+            .iter()
+            .find(|(given, _)| given == valued)
+        {
+            return Ok(Rc::clone(pinned));
         }
         let mut pinned = Vec::with_capacity(helper.arms.len());
         for arm in &helper.arms {
             let origins = helper.origins(arm);
             let mut equalities = RowEqualities::new(&self.facts);
             let matched = equalities.add_stored(self.parent);
+            for &column in valued {
+                equalities.hold(matched, column)?;
+            }
             let rows: Vec<usize> = arm
                 .rows
                 .iter()
@@ -2268,7 +2343,12 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             }
             pinned.push(shared);
         }
-        Ok(helper.pinned.get_or_init(|| pinned))
+        let pinned: PinnedColumns<'a, DB> = pinned.into();
+        helper
+            .pinned
+            .borrow_mut()
+            .push((valued.to_vec(), Rc::clone(&pinned)));
+        Ok(pinned)
     }
 
     /// What `row`, at `index` among the rows of its arm, is known to meet:
@@ -2656,13 +2736,34 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     }
 
     /// Whether the first row of `premises` meets `target` from what it
-    /// meets and what each other row meets on columns it shares with it.
+    /// meets and what each other row meets on columns it shares with it, or
+    /// does wherever it holds a value in the columns
+    /// [`Self::met_where_null`] names.
     fn premises_meet(
         &self,
         premises: &Premises<'a, DB>,
         target: &Expr,
     ) -> Result<bool, LookupError> {
-        let equalities = self.equalities(premises)?;
+        if self.premises_meet_valued(premises, &[], target)? {
+            return Ok(true);
+        }
+        if premises.rows.len() == 1 {
+            return Ok(false);
+        }
+        let valued = self.met_where_null(premises.rows[0].table, target)?;
+        Ok(!valued.is_empty() && self.premises_meet_valued(premises, &valued, target)?)
+    }
+
+    /// Whether the first row of `premises`, holding a value in each of
+    /// `valued`, meets `target` from what it meets and what each other row
+    /// meets on columns it shares with it.
+    fn premises_meet_valued(
+        &self,
+        premises: &Premises<'a, DB>,
+        valued: &[&'a DB::Column],
+        target: &Expr,
+    ) -> Result<bool, LookupError> {
+        let equalities = self.equalities(premises, valued)?;
         let mut carried = Vec::new();
         for (index, row) in premises.rows.iter().enumerate().skip(1) {
             let shared = equalities.shared_columns(index, 0)?;
@@ -2681,14 +2782,19 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     }
 
     /// The rows of `premises` with the columns they hold one value in,
-    /// following the foreign keys that check them.
+    /// following the foreign keys that check them while the first holds a
+    /// value in each of `valued`.
     fn equalities(
         &self,
         premises: &Premises<'a, DB>,
+        valued: &[&'a DB::Column],
     ) -> Result<RowEqualities<'_, 'a, DB>, LookupError> {
         let mut equalities = RowEqualities::new(&self.facts);
         for row in &premises.rows {
             equalities.add(row.table);
+        }
+        for &column in valued {
+            equalities.hold(0, column)?;
         }
         for ((row, column), (other, other_column)) in &premises.equal {
             equalities.equate(*row, column, *other, other_column)?;
@@ -2760,7 +2866,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 }
             }
         }
-        let equalities = self.equalities(premises)?;
+        let equalities = self.equalities(premises, &[])?;
         let restated_target = if row == 0 {
             Some(target.clone())
         } else {
@@ -2985,7 +3091,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         // A walk row no edge row holds says nothing of the edge row the
         // invariant speaks of.
         if !self
-            .equalities(&case)?
+            .equalities(&case, &[])?
             .holds_row_of(walk.edge, row, &drawn)?
         {
             return Ok(None);
@@ -2995,7 +3101,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             case.equal
                 .push(((row, (*column).to_owned()), (reached, (*to).to_owned())));
         }
-        let shared = self.equalities(&case)?.shared_columns(0, reached)?;
+        let shared = self.equalities(&case, &[])?.shared_columns(0, reached)?;
         let Some(invariant) = restated(target, &shared) else {
             return Ok(None);
         };
@@ -3068,7 +3174,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             .map(|(to, from)| (to.as_str(), from.as_str()))
             .collect();
         if !self
-            .equalities(&stepped)?
+            .equalities(&stepped, &[])?
             .holds_row_of(walk.edge, child, &held)?
         {
             return Ok(false);

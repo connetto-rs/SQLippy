@@ -526,6 +526,13 @@ impl<'f, 'db, DB: DatabaseLike> RowEqualities<'f, 'db, DB> {
         Ok(())
     }
 
+    /// States that `column` of `row` holds a value, never `NULL`.
+    pub(crate) fn hold(&mut self, row: usize, column: &'db DB::Column) -> Result<(), LookupError> {
+        let cell = self.cell_of(row, column)?;
+        self.hold_value(cell);
+        Ok(())
+    }
+
     /// Follows every foreign key that checks a row and joins every two rows
     /// one unique key tells are one, until neither adds anything. A row a
     /// foreign key reached follows only a foreign key one of whose host
