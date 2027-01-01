@@ -712,7 +712,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             proved: Vec::new(),
             arms: RefCell::default(),
             drawing: RefCell::default(),
-            sets: HelperSets::new(database),
+            sets: HelperSets::new(truths),
             exposed: function,
             released: Cell::new(None),
             tests: RefCell::default(),

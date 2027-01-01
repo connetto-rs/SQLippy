@@ -4840,6 +4840,66 @@ fn each_role_is_judged_by_the_read_policies_it_meets_together() {
     assert_eq!(objects_under(deployment, sql), ["refs.refs_resource"]);
 }
 
+#[test]
+fn a_key_drawn_from_rows_only_one_role_reads_is_reported_for_the_other() {
+    let owned = "owner_id = current_setting('app.caller', true)::int";
+    for (author, editor, owner, expected) in [
+        (owned, owned, "", vec![]),
+        (owned, "false", "", vec!["'editor'"]),
+        ("false", owned, "", vec!["'author'"]),
+        ("false", "false", "", vec!["'author'", "'editor'"]),
+        // An owner reads past the policies of its table.
+        ("false", "false", "editor", vec!["'author'"]),
+        ("false", "false", "author", vec!["'editor'"]),
+    ] {
+        let ownership = if owner.is_empty() {
+            String::new()
+        } else {
+            format!("ALTER TABLE grants OWNER TO {owner};")
+        };
+        let mut constrainer: GenericConstrainer<ParserDB> =
+            ForeignKeyExistenceOracle::default().into();
+        constrainer.set_deployment(
+            Deployment::default()
+                .with_app_role("author")
+                .with_app_role("editor"),
+        );
+        let found = findings(
+            &constrainer,
+            "foreign_key_existence_oracle",
+            &format!(
+                "CREATE ROLE author; CREATE ROLE editor;
+                 CREATE TABLE resources (id INT PRIMARY KEY);
+                 CREATE TABLE grants (resource_id INT NOT NULL, owner_id INT NOT NULL);
+                 {ownership}
+                 ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+                 GRANT SELECT ON resources, grants TO author, editor;
+                 CREATE POLICY author_grants ON grants FOR SELECT TO author USING ({author});
+                 CREATE POLICY editor_grants ON grants FOR SELECT TO editor USING ({editor});
+                 CREATE POLICY read_granted ON resources FOR SELECT TO author, editor
+                   USING (id IN (SELECT resource_id FROM grants));
+                 CREATE FUNCTION granted() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+                   AS $$ SELECT resource_id FROM grants WHERE {owned} $$;
+                 CREATE TABLE refs (
+                   resource_id INT CONSTRAINT refs_resource REFERENCES resources (id));
+                 ALTER TABLE refs ENABLE ROW LEVEL SECURITY;
+                 GRANT INSERT ON refs TO author, editor;
+                 CREATE POLICY insert_refs ON refs FOR INSERT TO author, editor
+                   WITH CHECK (resource_id IN (SELECT granted()));"
+            ),
+        );
+        let named: Vec<&str> = ["'author'", "'editor'"]
+            .into_iter()
+            .filter(|role| found.iter().any(|(_, _, message)| message.contains(role)))
+            .collect();
+        assert_eq!(
+            named, expected,
+            "author {author}, editor {editor}, owner {owner}"
+        );
+    }
+}
+
 /// Objects of every finding on a key into documents drawn from the pages of
 /// organizations whose one label the caller reads. A document reaches a step
 /// whose own `previous` key holds the columns `carried`, and a step with a

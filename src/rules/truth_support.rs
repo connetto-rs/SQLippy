@@ -8,10 +8,20 @@ use sql_traits::{
 };
 use sqlparser::ast::Expr;
 
+use crate::rules::{existence_oracle_support::ArmProofs, helper_set_support::HelperBodies};
+
+/// What a run reads of the schema once for every rule and object asking.
+#[derive(Default)]
+pub(crate) struct RunReads {
+    pub(crate) bodies: HelperBodies,
+    pub(crate) proofs: ArmProofs,
+}
+
 /// A database and the truths read from it during one run.
 pub(crate) struct RunTruths<'run, DB> {
     database: &'run DB,
     memo: TruthMemo<'run>,
+    kept: RunReads,
 }
 
 impl<'run, DB: DatabaseLike> RunTruths<'run, DB> {
@@ -19,6 +29,7 @@ impl<'run, DB: DatabaseLike> RunTruths<'run, DB> {
         Self {
             database,
             memo: TruthMemo::new(),
+            kept: RunReads::default(),
         }
     }
 
@@ -33,6 +44,8 @@ impl<'run, DB: DatabaseLike> RunTruths<'run, DB> {
 /// The reads of [`RunTruths`] without its lifetime, which [`TruthMemo`] keeps
 /// invariant and every type holding a [`Truths`] would otherwise have to name.
 trait ReadTruths<DB: DatabaseLike> {
+    fn kept(&self) -> &RunReads;
+
     fn expression_truth(
         &self,
         table: &DB::Table,
@@ -56,6 +69,10 @@ trait ReadTruths<DB: DatabaseLike> {
 }
 
 impl<DB: DatabaseLike> ReadTruths<DB> for RunTruths<'_, DB> {
+    fn kept(&self) -> &RunReads {
+        &self.kept
+    }
+
     fn expression_truth(
         &self,
         table: &DB::Table,
@@ -103,6 +120,11 @@ impl<DB> Copy for Truths<'_, DB> {}
 impl<'db, DB: DatabaseLike> Truths<'db, DB> {
     pub(crate) const fn database(self) -> &'db DB {
         self.database
+    }
+
+    /// What the run read so far besides truths.
+    pub(crate) fn kept(self) -> &'db RunReads {
+        self.reads.kept()
     }
 
     /// [`TableLike::expression_truth`] of `table`.

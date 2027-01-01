@@ -51,14 +51,13 @@ use crate::{
         consumed_key_support::{Consumption, column_named},
         cte_support::{WithScopes, modifies_data, stored_table},
         grant_support::schema_of,
-        helper_set_support::{HelperSets, bound_body, recursive_walk, yielding_arms},
+        helper_set_support::{HelperSets, recursive_walk, yielding_arms},
         key_support::{equality_keys, instances, named},
         ladder_support::{called, defaulted_arguments, defaulted_relation_arguments},
         null_support::may_hold_null,
         policy_read_support::{reads_every_row, sublink_reads},
         policy_support::{
             acting, client_roles, equated, evaluates_every_term, is_contradiction, is_tautology,
-            sets_only_search_path, sql_set_body,
         },
         row_equality_support::{ColumnPairs, RowEqualities, TableFacts},
         set_call_support::listing_every_column,
@@ -175,6 +174,120 @@ struct Arm<'db, DB: DatabaseLike> {
     /// Whether the arm yields a row only for rows its `FROM` and filters
     /// leave, as [`yields_per_row`] tells of each select it is read through.
     witnessed: bool,
+    /// What [`Confinement::entails`] settled of the rows of every arm of the
+    /// same [`ArmShape`], looked up on first use.
+    proved: OnceCell<Rc<RowProofs>>,
+}
+
+/// Everything [`Confinement::entails`] reads of an arm.
+#[derive(PartialEq, Eq, Hash)]
+struct ArmShape {
+    /// The table of each row, by address with type erased, and what the
+    /// arm's filters state of the row.
+    rows: Vec<(*const (), StatedShape)>,
+    equal: Vec<ColumnEquality>,
+}
+
+impl ArmShape {
+    fn new<DB: DatabaseLike>(arm: &Arm<'_, DB>) -> Self {
+        Self {
+            rows: arm
+                .rows
+                .iter()
+                .map(|row| (erased(row.table), StatedShape::new(&row.facts, &row.stated)))
+                .collect(),
+            equal: arm.equal.clone(),
+        }
+    }
+}
+
+/// A [`Stated`] naming tables and functions by address with type erased.
+#[derive(PartialEq, Eq, Hash)]
+struct StatedShape {
+    facts: Vec<Expr>,
+    open: Vec<OpenShape>,
+}
+
+impl StatedShape {
+    fn new<DB: DatabaseLike>(facts: &[Expr], open: &[Open<'_, DB>]) -> Self {
+        Self {
+            facts: facts.to_vec(),
+            open: open.iter().map(OpenShape::new).collect(),
+        }
+    }
+}
+
+/// An [`Open`] naming tables and functions by address with type erased.
+#[derive(PartialEq, Eq, Hash)]
+enum OpenShape {
+    Drawn {
+        columns: Vec<DrawnColumn>,
+        from: DrawnRelation,
+        reader: Reader,
+        within: Vec<*const ()>,
+    },
+    Either {
+        arms: Vec<StatedShape>,
+        fact: Option<Box<Expr>>,
+    },
+}
+
+impl OpenShape {
+    fn new<DB: DatabaseLike>(open: &Open<'_, DB>) -> Self {
+        match open {
+            Open::Drawn(drawn) => Self::Drawn {
+                columns: drawn.columns.clone(),
+                from: drawn.from.relation(),
+                reader: drawn.reader,
+                within: drawn.within.iter().copied().map(erased).collect(),
+            },
+            Open::Either { arms, fact } => Self::Either {
+                arms: arms
+                    .iter()
+                    .map(|arm| StatedShape::new(&arm.facts, &arm.open))
+                    .collect(),
+                fact: fact.clone(),
+            },
+        }
+    }
+}
+
+/// The address of `object` with its type erased.
+fn erased<T>(object: &T) -> *const () {
+    ptr::from_ref(object).cast()
+}
+
+/// What [`Confinement::entails`] settled during a run, by the arm.
+#[derive(Default)]
+pub(crate) struct ArmProofs(RefCell<HashMap<ArmShape, Rc<RowProofs>>>);
+
+/// Whether the row of an arm at a position, meeting some facts, meets a
+/// target, by the position, the facts and the target.
+#[derive(Default)]
+struct RowProofs(RefCell<HashMap<usize, FactProofs>>);
+
+/// Whether a row meets a target, by the facts it meets and the target.
+type FactProofs = HashMap<Vec<Expr>, HashMap<Expr, bool>>;
+
+impl RowProofs {
+    fn settled(&self, index: usize, facts: &[Expr], target: &Expr) -> Option<bool> {
+        self.0
+            .borrow()
+            .get(&index)?
+            .get(facts)?
+            .get(target)
+            .copied()
+    }
+
+    fn settle(&self, index: usize, facts: &[Expr], target: &Expr, met: bool) {
+        self.0
+            .borrow_mut()
+            .entry(index)
+            .or_default()
+            .entry(facts.to_vec())
+            .or_default()
+            .insert(target.clone(), met);
+    }
 }
 
 /// A column of one row and a column of another, each row by its position
@@ -234,6 +347,18 @@ enum DrawnFrom<'db, DB: DatabaseLike> {
     Query(Rc<Query>),
     /// The rows a call yields.
     Call(Rc<Call<'db, DB>>),
+}
+
+impl<DB: DatabaseLike> DrawnFrom<'_, DB> {
+    fn relation(&self) -> DrawnRelation {
+        match self {
+            Self::Query(query) => DrawnRelation::Query(Rc::clone(query)),
+            Self::Call(call) => DrawnRelation::Call(
+                ptr::from_ref(call.function).cast::<()>(),
+                call.arguments.clone(),
+            ),
+        }
+    }
 }
 
 impl<DB: DatabaseLike> Clone for DrawnFrom<'_, DB> {
@@ -810,7 +935,53 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
     /// Whether the relations being read are ones a proof draws from or
     /// walks, so that each is read as at most [`MAX_ARMS`] arms.
     capped: Cell<bool>,
+    /// What [`Self::reads_matched_rows`] answered.
+    matched: RefCell<HashMap<MatchedRows, Vec<MatchedRead<'a, DB>>>>,
+    /// The tables the answer being read asked the role's policies of.
+    consulted: RefCell<Vec<Consulted<'a, DB>>>,
 }
+
+/// The clauses of a gate, restrictive and permissive.
+type GateClauses = (Vec<Expr>, Vec<Expr>);
+
+/// What decides which rows of a table a role reads, none where the schema
+/// settles neither.
+#[derive(PartialEq, Eq, Hash)]
+struct Read {
+    /// Whether the role reads every row, no policy applying to it.
+    exempt: bool,
+    /// The gates each row read passes.
+    gates: Option<Vec<GateClauses>>,
+}
+
+impl Read {
+    fn new<P>(security: Option<&RowSecurity<'_, P>>) -> Self {
+        Self {
+            exempt: security.is_some_and(|security| security.exemption().is_some()),
+            gates: security.and_then(RowSecurity::gates).map(gate_clauses),
+        }
+    }
+}
+
+/// What [`Confinement::reads_matched_rows`] is asked besides the role, which
+/// may evaluate every one of the gates `read`.
+#[derive(PartialEq, Eq, Hash)]
+struct MatchedRows {
+    read: Vec<GateClauses>,
+    restrictive: Vec<Expr>,
+    permissive: Vec<Expr>,
+    guards: Vec<Expr>,
+}
+
+/// An answer of [`Confinement::reads_matched_rows`], which holds for every
+/// role reading each of `consulted` as given.
+struct MatchedRead<'a, DB: DatabaseLike> {
+    passed: bool,
+    consulted: Vec<Consulted<'a, DB>>,
+}
+
+/// A table whose rows a proof found a role to read, with what it reads.
+type Consulted<'a, DB> = (&'a <DB as DatabaseLike>::Table, Read);
 
 /// The called function, by address, the arguments a call binds, and who
 /// runs the call.
@@ -916,7 +1087,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             principal_columns: 0,
             written_row: None,
             helpers: RefCell::new(HashMap::new()),
-            sets: HelperSets::new(database),
+            sets: HelperSets::new(truths),
             consumptions: Vec::new(),
             reading: RefCell::new(Vec::new()),
             facts: TableFacts::new(truths, deployment),
@@ -927,6 +1098,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             unread: RefCell::new(HashSet::new()),
             cases_left: Cell::new(MAX_CASES),
             capped: Cell::new(false),
+            matched: RefCell::default(),
+            consulted: RefCell::default(),
         })
     }
 
@@ -1586,8 +1759,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// `restrictive` and `guards` and one of `permissive` when it holds any.
     /// A row meeting a condition whose rows the permissive policies are
     /// declared to admit passes them. Policies `role` may not evaluate pass
-    /// no row. Each clause and condition is read as [`listing_every_column`]
-    /// writes it, and again with the scalar helpers they call unfolded.
+    /// no row. An answer is kept for the roles that read every table it
+    /// consulted alike.
     fn reads_matched_rows(
         &self,
         restrictive: &[&Expr],
@@ -1602,6 +1775,58 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         if !evaluates_every_term(self.database, role, gates)? {
             return Ok(false);
         }
+        let owned = |clauses: &[&Expr]| clauses.iter().copied().cloned().collect();
+        let asked = MatchedRows {
+            read: gate_clauses(gates),
+            restrictive: owned(restrictive),
+            permissive: owned(permissive),
+            guards: guards.to_vec(),
+        };
+        for answer in self.matched.borrow().get(&asked).into_iter().flatten() {
+            if self.reads_alike(role, &answer.consulted)? {
+                return Ok(answer.passed);
+            }
+        }
+        self.consulted.borrow_mut().clear();
+        let passed = self.passes_matched_rows(restrictive, permissive, gates, role, guards)?;
+        self.matched
+            .borrow_mut()
+            .entry(asked)
+            .or_default()
+            .push(MatchedRead {
+                passed,
+                consulted: self.consulted.take(),
+            });
+        Ok(passed)
+    }
+
+    /// Whether `role` reads each of `consulted` as given.
+    fn reads_alike(
+        &self,
+        role: Option<&'a DB::Role>,
+        consulted: &[Consulted<'a, DB>],
+    ) -> Result<bool, LookupError> {
+        for (table, read) in consulted {
+            let security = row_security(self.database, table, RowStatement::Select, role)?;
+            if Read::new(security.as_ref()) != *read {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Self::reads_matched_rows`] uncached, for `gates` the role may
+    /// evaluate. Each clause and condition is read as
+    /// [`listing_every_column`] writes it, and again with the scalar helpers
+    /// they call unfolded.
+    fn passes_matched_rows(
+        &self,
+        restrictive: &[&Expr],
+        permissive: &[&Expr],
+        gates: &[RowGate<'_, DB::Policy>],
+        role: Option<&'a DB::Role>,
+        guards: &[Expr],
+    ) -> Result<bool, LookupError> {
         let held: Vec<&Expr> = restrictive.iter().copied().chain(guards).collect();
         let held_listings = self.listed_each(&held)?;
         let held = Self::as_listed(&held, &held_listings);
@@ -2129,7 +2354,18 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         role: Option<&'a DB::Role>,
     ) -> Result<bool, LookupError> {
         let table = arm.rows[index].table;
-        let Some(security) = row_security(self.database, table, RowStatement::Select, role)? else {
+        let security = row_security(self.database, table, RowStatement::Select, role)?;
+        if self
+            .consulted
+            .borrow()
+            .iter()
+            .all(|(consulted, _)| *consulted != table)
+        {
+            self.consulted
+                .borrow_mut()
+                .push((table, Read::new(security.as_ref())));
+        }
+        let Some(security) = security else {
             return Ok(false);
         };
         let Some(gates) = security.gates() else {
@@ -2159,8 +2395,29 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// Whether the row of `arm` at `index`, meeting every one of `facts`,
     /// stated of its columns, meets `target`. Besides `facts`, the other
     /// rows the arm reads and the rows the filters of each draw columns from
-    /// tell what it meets, as [`Self::premises_hold`] reads them.
+    /// tell what it meets, as [`Self::premises_hold`] reads them. Nothing of
+    /// the key or the role tells it, so it is settled once for the run.
     fn entails(
+        &self,
+        arm: &Arm<'a, DB>,
+        index: usize,
+        facts: &[Expr],
+        target: &Expr,
+    ) -> Result<bool, LookupError> {
+        let proved = arm.proved.get_or_init(|| {
+            let proofs = &self.truths.kept().proofs.0;
+            Rc::clone(proofs.borrow_mut().entry(ArmShape::new(arm)).or_default())
+        });
+        if let Some(met) = proved.settled(index, facts, target) {
+            return Ok(met);
+        }
+        let met = self.entails_uncached(arm, index, facts, target)?;
+        proved.settle(index, facts, target, met);
+        Ok(met)
+    }
+
+    /// [`Self::entails`] uncached.
+    fn entails_uncached(
         &self,
         arm: &Arm<'a, DB>,
         index: usize,
@@ -2357,14 +2614,13 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         // The functions a subquery calls in its `FROM`, whose bodies the arms
         // read unless the call is left open as a drawn row.
         let mut called = Vec::new();
-        let relation = match &drawn.from {
+        match &drawn.from {
             DrawnFrom::Query(query) => {
                 called = self.called_in_from(query)?;
                 if called.iter().any(|function| reached(function)) {
                     return Ok(None);
                 }
                 extend_once(&mut within, called.iter().copied());
-                DrawnRelation::Query(Rc::clone(query))
             }
             DrawnFrom::Call(call) => {
                 if reached(call.function) {
@@ -2383,12 +2639,8 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                     )?;
                     return Ok(case.map(|case| vec![case]));
                 }
-                DrawnRelation::Call(
-                    ptr::from_ref(call.function).cast::<()>(),
-                    call.arguments.clone(),
-                )
             }
-        };
+        }
         let equalities = self.equalities(premises)?;
         let restated_target = if row == 0 {
             Some(target.clone())
@@ -2413,7 +2665,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         };
         if !self.relation_keeps(
             (premises, row),
-            (relation, &drawn),
+            (drawn.from.relation(), &drawn),
             (&within, &called),
             anchor,
             &invariant,
@@ -3145,6 +3397,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                 rows,
                 equal,
                 witnessed,
+                proved: OnceCell::new(),
             }],
             Some(arms) => arms
                 .into_iter()
@@ -3158,6 +3411,7 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
                     rows: arm.rows,
                     equal: arm.equal,
                     witnessed: witnessed && arm.witnessed,
+                    proved: OnceCell::new(),
                 })
                 .collect(),
         }))
@@ -3891,38 +4145,19 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
             .any(|reading| ptr::eq(*reading, function))
     }
 
-    /// The query the set-returning `LANGUAGE sql` `function` runs, reading
-    /// each of `arguments`, when they are known, in place of every reference
-    /// to the parameter it is passed for, or `None` when it sets a parameter
-    /// other than the search path, which may change what its expressions
-    /// yield, or a name in its body reaches another object on the search
-    /// path it sets than on the schema's own.
+    /// [`HelperSets::passed_body`] of `function` for `arguments`, when they
+    /// are known and it binds them, or for none.
     fn helper_body(
         &self,
-        function: &'a DB::Function,
+        function: &DB::Function,
         arguments: Option<&[Expr]>,
-    ) -> Result<Option<Cow<'a, Query>>, LookupError> {
-        if !sets_only_search_path(function) {
-            return Ok(None);
-        }
-        let Some(body) = sql_set_body(self.database, function)? else {
-            return Ok(None);
-        };
-        if let Some(path) = function.search_path(self.database)?
-            && !resolves_alike(self.database, body.as_ref(), &path)?
+    ) -> Result<Option<Rc<Query>>, LookupError> {
+        if let Some(arguments) = arguments.filter(|arguments| !arguments.is_empty())
+            && let Some(bound) = self.sets.passed_body(function, arguments)?
         {
-            return Ok(None);
+            return Ok(Some(bound));
         }
-        let Some(arguments) = arguments.filter(|arguments| !arguments.is_empty()) else {
-            return Ok(Some(body));
-        };
-        let arguments: Vec<&Expr> = arguments.iter().collect();
-        Ok(Some(
-            match bound_body(self.database, function, body.as_ref().clone(), &arguments) {
-                Some(bound) => Cow::Owned(bound),
-                None => body,
-            },
-        ))
+        self.sets.passed_body(function, &[])
     }
 
     /// The walk the call `call`, run by `reader`, runs, cached by the call.
@@ -5247,6 +5482,15 @@ pub(crate) fn writes_free_key<'a, DB: DatabaseLike>(
         }
     }
     Ok(true)
+}
+
+/// The clauses of each of `gates`.
+fn gate_clauses<P>(gates: &[RowGate<'_, P>]) -> Vec<GateClauses> {
+    let owned = |terms| clauses(terms).into_iter().cloned().collect();
+    gates
+        .iter()
+        .map(|gate| (owned(gate.restrictive()), owned(gate.permissive())))
+        .collect()
 }
 
 /// The clause of each of `terms`.
