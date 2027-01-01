@@ -194,12 +194,7 @@ impl ArmShape {
             rows: arm
                 .rows
                 .iter()
-                .map(|row| {
-                    (
-                        ptr::from_ref(row.table).cast::<()>(),
-                        StatedShape::new(&row.facts, &row.stated),
-                    )
-                })
+                .map(|row| (erased(row.table), StatedShape::new(&row.facts, &row.stated)))
                 .collect(),
             equal: arm.equal.clone(),
         }
@@ -244,11 +239,7 @@ impl OpenShape {
                 columns: drawn.columns.clone(),
                 from: drawn.from.relation(),
                 reader: drawn.reader,
-                within: drawn
-                    .within
-                    .iter()
-                    .map(|function| ptr::from_ref(*function).cast::<()>())
-                    .collect(),
+                within: drawn.within.iter().copied().map(erased).collect(),
             },
             Open::Either { arms, fact } => Self::Either {
                 arms: arms
@@ -259,6 +250,11 @@ impl OpenShape {
             },
         }
     }
+}
+
+/// The address of `object` with its type erased.
+fn erased<T>(object: &T) -> *const () {
+    ptr::from_ref(object).cast()
 }
 
 /// What [`Confinement::entails`] settled during a run, by the arm.
@@ -948,25 +944,21 @@ pub(crate) struct Confinement<'a, DB: DatabaseLike> {
 /// The clauses of a gate, restrictive and permissive.
 type GateClauses = (Vec<Expr>, Vec<Expr>);
 
-/// What decides which rows of a table a role reads.
+/// What decides which rows of a table a role reads, none where the schema
+/// settles neither.
 #[derive(PartialEq, Eq, Hash)]
-enum Read {
-    Every,
-    /// The rows passing each of these gates.
-    Gated(Vec<GateClauses>),
-    /// None the schema settles.
-    Unsettled,
+struct Read {
+    /// Whether the role reads every row, no policy applying to it.
+    exempt: bool,
+    /// The gates each row read passes.
+    gates: Option<Vec<GateClauses>>,
 }
 
 impl Read {
     fn new<P>(security: Option<&RowSecurity<'_, P>>) -> Self {
-        let Some(security) = security else {
-            return Self::Unsettled;
-        };
-        match security.gates() {
-            Some(gates) => Self::Gated(gate_clauses(gates)),
-            None if security.exemption().is_some() => Self::Every,
-            None => Self::Unsettled,
+        Self {
+            exempt: security.is_some_and(|security| security.exemption().is_some()),
+            gates: security.and_then(RowSecurity::gates).map(gate_clauses),
         }
     }
 }

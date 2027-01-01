@@ -4843,12 +4843,20 @@ fn each_role_is_judged_by_the_read_policies_it_meets_together() {
 #[test]
 fn a_key_drawn_from_rows_only_one_role_reads_is_reported_for_the_other() {
     let owned = "owner_id = current_setting('app.caller', true)::int";
-    for (author, editor, expected) in [
-        (owned, owned, vec![]),
-        (owned, "false", vec!["'editor'"]),
-        ("false", owned, vec!["'author'"]),
-        ("false", "false", vec!["'author'", "'editor'"]),
+    for (author, editor, owner, expected) in [
+        (owned, owned, "", vec![]),
+        (owned, "false", "", vec!["'editor'"]),
+        ("false", owned, "", vec!["'author'"]),
+        ("false", "false", "", vec!["'author'", "'editor'"]),
+        // An owner reads past the policies of its table.
+        ("false", "false", "editor", vec!["'author'"]),
+        ("false", "false", "author", vec!["'editor'"]),
     ] {
+        let ownership = if owner.is_empty() {
+            String::new()
+        } else {
+            format!("ALTER TABLE grants OWNER TO {owner};")
+        };
         let mut constrainer: GenericConstrainer<ParserDB> =
             ForeignKeyExistenceOracle::default().into();
         constrainer.set_deployment(
@@ -4863,6 +4871,7 @@ fn a_key_drawn_from_rows_only_one_role_reads_is_reported_for_the_other() {
                 "CREATE ROLE author; CREATE ROLE editor;
                  CREATE TABLE resources (id INT PRIMARY KEY);
                  CREATE TABLE grants (resource_id INT NOT NULL, owner_id INT NOT NULL);
+                 {ownership}
                  ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
                  ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
                  GRANT SELECT ON resources, grants TO author, editor;
@@ -4884,7 +4893,10 @@ fn a_key_drawn_from_rows_only_one_role_reads_is_reported_for_the_other() {
             .into_iter()
             .filter(|role| found.iter().any(|(_, _, message)| message.contains(role)))
             .collect();
-        assert_eq!(named, expected, "author {author}, editor {editor}");
+        assert_eq!(
+            named, expected,
+            "author {author}, editor {editor}, owner {owner}"
+        );
     }
 }
 
