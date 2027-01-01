@@ -292,7 +292,7 @@ impl<'db, DB: DatabaseLike> TableFacts<'db, DB> {
     /// at once. Changes are those a client role holds the privilege for. The
     /// key must be enforced and validated, and nothing may inherit from its
     /// table.
-    fn committed_pairs(
+    pub(crate) fn committed_pairs(
         &self,
         foreign_key: &'db DB::ForeignKey,
     ) -> Result<Option<Rc<[bool]>>, LookupError> {

@@ -1,9 +1,11 @@
 //! Submodule providing the `UniqueKeyExistenceOracle` rule.
 
+use std::cell::RefCell;
+
 use crate::rules::truth_support::Truths;
 use sql_traits::{
     errors::LookupError,
-    structs::{ConstraintDeferral, RowStatement, RowVersion},
+    structs::{ConstraintDeferral, RowSecurity, RowStatement, RowVersion},
     traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike},
 };
 
@@ -15,13 +17,13 @@ use crate::{
     rules::{
         consumed_key_support::consumptions,
         existence_oracle_support::{
-            Confinement, hides_rows, principal_columns, row_security, writes_free_key,
-            writes_whole_key,
+            Confinement, hides_rows, opens_null_rows, principal_columns, row_security,
+            writes_free_key, writes_whole_key,
         },
         guarded_parent_support::before_triggers_leave,
         policy_support::{acting, client_roles},
         trigger_support::fires_on_update,
-        verified_column_support::{Writing, verified_columns},
+        verified_column_support::{Verified, Writing, verified_columns},
     },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
@@ -50,10 +52,10 @@ rule_definition!(
     /// write. Only rows of the writer's own principal then hold the key it
     /// writes. A write is also excused when its check excuses the key
     /// widened by a column outside it that every row holding the key shares
-    /// with the written row. That holds when an enforced, validated and not
-    /// deferrable foreign key maps key columns onto a unique key of a table
-    /// nothing inherits from and maps that column beside them, none of its
-    /// columns may hold `NULL`, and a `BEFORE` row trigger running with the
+    /// with the written row. That holds when an enforced and validated
+    /// foreign key maps key columns onto a unique key of a table nothing
+    /// inherits from, and maps that column beside them, and when a `BEFORE`
+    /// row trigger running with the
     /// caller's rights raises or skips the written row unless `EXISTS` over
     /// the referenced table equates those referenced columns with `NEW`'s in
     /// top-level `AND` terms of its `WHERE`, as `EXISTS (SELECT 1 FROM
@@ -62,7 +64,18 @@ rule_definition!(
     /// column of the foreign key that the role may update, under the
     /// conditions
     /// [`ForeignKeyExistenceOracle`](crate::prelude::ForeignKeyExistenceOracle)
-    /// sets on a trigger confining a key. A trigger running as its owner
+    /// sets on a trigger confining a key. A deferrable foreign key counts
+    /// unless a client role may leave a stored row breaking it until the
+    /// commit, by updating its columns, or by updating or deleting the
+    /// referenced row under an action PostgreSQL defers. Where a column of
+    /// the foreign key may hold `NULL`, PostgreSQL leaves such a row
+    /// unchecked, so the write's check must refuse every such row and the
+    /// role's `SELECT` policies must admit every stored one, as `is_shared
+    /// OR org_id = ...` does beside `CHECK (is_shared = (org_id IS NULL))`.
+    /// A condition of those policies that reads no column and runs no
+    /// `VOLATILE` function counts as met when the write's check repeats it.
+    /// A `NULL` in the key itself needs neither unless the key is `NULLS
+    /// NOT DISTINCT`. A trigger running as its owner
     /// fires before the insert policy, so whether it raises tells the
     /// writer whether the referenced row holds the written values, and is
     /// not counted. A check whose arms are each excused by one of these is
@@ -166,14 +179,14 @@ impl<DB: DatabaseLike> TableRule for UniqueKeyExistenceOracle<DB> {
         reporter: &mut Reporter<'_, Self::Database>,
     ) -> Result<(), Interruption> {
         let truths = reporter.truths();
-        let kept = kept_keys(database, table)?;
+        let probes = KeyProbes::new(truths, reporter.deployment(), table)?;
         for key in table.unique_indices(database)? {
-            if let Some(message) = key_message(truths, reporter.deployment(), table, key, &kept)? {
+            if let Some(message) = key_message(&probes, key)? {
                 reporter.unique_index(key, message, resolution(table.table_name()))?;
             }
         }
         for key in table.indices(database)?.filter(|index| index.is_unique()) {
-            if let Some(message) = key_message(truths, reporter.deployment(), table, key, &kept)? {
+            if let Some(message) = key_message(&probes, key)? {
                 reporter.index(key, message, resolution(table.table_name()))?;
             }
         }
@@ -189,28 +202,19 @@ fn resolution(name: &str) -> String {
 }
 
 /// The message reporting the client roles that write `key`, a unique key
-/// of `table`, over rows they cannot read, or `None` when no role does or
-/// the key is not over plain columns.
+/// of the table of `probes`, over rows they cannot read, or `None` when no
+/// role does or the key is not over plain columns.
 fn key_message<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
-    truths: Truths<'db, DB>,
-    deployment: &'db Deployment,
-    table: &'db DB::Table,
+    probes: &KeyProbes<'db, DB>,
     key: &'db I,
-    kept: &[Vec<&'db DB::Column>],
 ) -> Result<Option<String>, LookupError> {
-    let database = truths.database();
+    let database = probes.truths.database();
     if !key.is_simple(database)? {
         return Ok(None);
     }
     let columns: Vec<&DB::Column> = key.columns(database)?.collect();
-    let probes = probes(
-        truths,
-        deployment,
-        table,
-        &columns,
-        key.nulls_distinct(),
-        kept,
-    )?;
+    let name = probes.table.table_name();
+    let probes = probes.of(&columns, key.nulls_distinct())?;
     if probes.is_empty() {
         return Ok(None);
     }
@@ -225,7 +229,6 @@ fn key_message<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
         .map(|probe| format!("{} through {}", probe.role, probe.commands.join(" and ")))
         .collect::<Vec<_>>()
         .join(", ");
-    let name = table.table_name();
     Ok(Some(format!(
         "A unique key of '{name}' on ({list}) tells {probes} whether a row of '{name}' it cannot read holds a key, since the key is checked past row-level security."
     )))
@@ -233,7 +236,7 @@ fn key_message<'db, DB: DatabaseLike, I: TableIndexLike<DB = DB>>(
 
 /// The columns of each unique key of `table` that keeps every row's value
 /// through an update leaving its columns, as [`kept_key`] reads it.
-pub(super) fn kept_keys<'db, DB: DatabaseLike>(
+fn kept_keys<'db, DB: DatabaseLike>(
     database: &'db DB,
     table: &'db DB::Table,
 ) -> Result<Vec<Vec<&'db DB::Column>>, LookupError> {
@@ -281,116 +284,258 @@ pub(super) struct Probe {
     pub(super) commands: Vec<&'static str>,
 }
 
-/// The client roles that write a unique key of `table` on `columns` over
-/// rows they cannot read. An update leaving every column of one of
-/// `kept` that the key contains cannot collide. A column outside the key
-/// that [`verified_columns`] finds every colliding row to share with the
-/// written row is confined with the key.
-pub(super) fn probes<'db, DB: DatabaseLike>(
+/// A confinement of some columns of a table, with what it answered.
+struct Confined<'db, DB: DatabaseLike> {
+    columns: Vec<&'db DB::Column>,
+    nulls_distinct: bool,
+    confinement: Confinement<'db, DB>,
+    /// Whether a role writes the columns freely, by the role, the statement
+    /// and whether it may read rows.
+    answers: Vec<(Option<&'db DB::Role>, RowStatement, bool, bool)>,
+}
+
+/// Finds the client roles that write a unique key of one table over rows
+/// they cannot read, sharing between its keys the proofs over the columns a
+/// foreign key gives several of them.
+pub(super) struct KeyProbes<'db, DB: DatabaseLike> {
     truths: Truths<'db, DB>,
     deployment: &'db Deployment,
     table: &'db DB::Table,
-    columns: &[&'db DB::Column],
-    nulls_distinct: bool,
-    kept: &[Vec<&'db DB::Column>],
-) -> Result<Vec<Probe>, LookupError> {
-    let database = truths.database();
-    let contained: Vec<&[&DB::Column]> = kept
-        .iter()
-        .map(Vec::as_slice)
-        .filter(|kept| {
-            kept.len() < columns.len() && kept.iter().all(|column| columns.contains(column))
+    /// The keys [`kept_keys`] reads.
+    kept: Vec<Vec<&'db DB::Column>>,
+    confined: RefCell<Vec<Confined<'db, DB>>>,
+}
+
+impl<'db, DB: DatabaseLike> KeyProbes<'db, DB> {
+    pub(super) fn new(
+        truths: Truths<'db, DB>,
+        deployment: &'db Deployment,
+        table: &'db DB::Table,
+    ) -> Result<Self, LookupError> {
+        Ok(Self {
+            truths,
+            deployment,
+            table,
+            kept: kept_keys(truths.database(), table)?,
+            confined: RefCell::default(),
         })
-        .collect();
-    let confinement = |verified: &[&'db DB::Column]| {
-        let confined: Vec<&DB::Column> = columns.iter().chain(verified).copied().collect();
-        let names: Vec<_> = confined
+    }
+
+    /// The client roles that write a unique key on `columns` over rows they
+    /// cannot read. An update leaving every column of a kept key that the
+    /// key contains cannot collide.
+    pub(super) fn of(
+        &self,
+        columns: &[&'db DB::Column],
+        nulls_distinct: bool,
+    ) -> Result<Vec<Probe>, LookupError> {
+        let Self {
+            truths,
+            deployment,
+            table,
+            ..
+        } = *self;
+        let database = truths.database();
+        let contained: Vec<&[&DB::Column]> = self
+            .kept
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|kept| {
+                kept.len() < columns.len() && kept.iter().all(|column| columns.contains(column))
+            })
+            .collect();
+        let inserted = verified_columns(truths, deployment, table, columns, &Writing::Insert)?;
+        let mut probes = Vec::new();
+        for (role_name, role) in client_roles(database, deployment) {
+            let held = table.privileges(acting(role), database)?;
+            let read = if columns.iter().all(|column| held.select.on_column(column)) {
+                let Some(read) = row_security(database, table, RowStatement::Select, role)? else {
+                    continue;
+                };
+                if !hides_rows(truths, table, role, &read)? {
+                    continue;
+                }
+                Some(read)
+            } else {
+                None
+            };
+            let writes = |statement, written, verified: &[Verified<'db, DB>]| {
+                self.writes(
+                    columns,
+                    nulls_distinct,
+                    verified,
+                    statement,
+                    written,
+                    role,
+                    read.as_ref(),
+                )
+            };
+            let mut commands = Vec::new();
+            if writes_whole_key(truths, columns.iter().copied(), &held.insert, false)?
+                && writes(
+                    RowStatement::Insert { returning: false },
+                    RowVersion::Inserted,
+                    &inserted,
+                )?
+            {
+                commands.push("INSERT");
+            }
+            // Rows may share a kept key holding `NULL`, where `writes_whole_key` fails anyway.
+            if !contained
+                .iter()
+                .any(|kept| kept.iter().all(|column| !held.update.on_column(column)))
+                && writes_whole_key(truths, columns.iter().copied(), &held.update, true)?
+                && writes(
+                    RowStatement::Update { reads: false },
+                    RowVersion::Updated,
+                    &verified_columns(
+                        truths,
+                        deployment,
+                        table,
+                        columns,
+                        &Writing::Update(&held.update),
+                    )?,
+                )?
+            {
+                commands.push("UPDATE");
+            }
+            if !commands.is_empty() {
+                probes.push(Probe {
+                    role: role_name,
+                    commands,
+                });
+            }
+        }
+        Ok(probes)
+    }
+
+    /// Whether `role` freely writes a unique key on `columns`. What
+    /// `verified` finds every colliding row to share with the written row is
+    /// confined with the key, as long as the role writes no row the foreign
+    /// key leaves unchecked and reads every stored one. The columns one
+    /// foreign key gives are tried alone first, since other keys share them.
+    #[expect(clippy::too_many_arguments, reason = "one write of one key")]
+    fn writes(
+        &self,
+        columns: &[&'db DB::Column],
+        nulls_distinct: bool,
+        verified: &[Verified<'db, DB>],
+        statement: RowStatement,
+        written: RowVersion,
+        role: Option<&'db DB::Role>,
+        read: Option<&RowSecurity<'db, DB::Policy>>,
+    ) -> Result<bool, LookupError> {
+        let free = |confined: &[&'db DB::Column]| {
+            self.writes_freely(confined, nulls_distinct, statement, written, role, read)
+        };
+        let mut widened = columns.to_vec();
+        for verified in verified {
+            let unchecked: Vec<&DB::Column> = verified
+                .nullable
+                .iter()
+                .copied()
+                .filter(|column| !nulls_distinct || !columns.contains(column))
+                .collect();
+            if !unchecked.is_empty() {
+                let Some(read) = read else {
+                    continue;
+                };
+                if opens_null_rows(
+                    self.truths,
+                    self.table,
+                    statement,
+                    written,
+                    role,
+                    read,
+                    &unchecked,
+                )? {
+                    continue;
+                }
+            }
+            if !free(&verified.columns)? {
+                return Ok(false);
+            }
+            for &column in &verified.columns {
+                if !widened.contains(&column) {
+                    widened.push(column);
+                }
+            }
+        }
+        free(&widened)
+    }
+
+    /// [`writes_free_key`] for a key on `columns`, answered once for each
+    /// role and statement.
+    fn writes_freely(
+        &self,
+        columns: &[&'db DB::Column],
+        nulls_distinct: bool,
+        statement: RowStatement,
+        written: RowVersion,
+        role: Option<&'db DB::Role>,
+        read: Option<&RowSecurity<'db, DB::Policy>>,
+    ) -> Result<bool, LookupError> {
+        let mut confined = self.confined.borrow_mut();
+        let index = if let Some(index) = confined
+            .iter()
+            .position(|held| held.columns == columns && held.nulls_distinct == nulls_distinct)
+        {
+            index
+        } else {
+            confined.push(Confined {
+                columns: columns.to_vec(),
+                nulls_distinct,
+                confinement: self.confinement(columns, nulls_distinct)?,
+                answers: Vec::new(),
+            });
+            confined.len() - 1
+        };
+        let held = &mut confined[index];
+        if let Some(&(.., free)) = held.answers.iter().find(|(asked, run, reads, _)| {
+            *asked == role && *run == statement && *reads == read.is_some()
+        }) {
+            return Ok(free);
+        }
+        let free = writes_free_key(
+            &held.confinement,
+            self.table,
+            statement,
+            written,
+            role,
+            read,
+            &[],
+        )?;
+        held.answers.push((role, statement, read.is_some(), free));
+        Ok(free)
+    }
+
+    /// The confinement of a key on `columns`.
+    fn confinement(
+        &self,
+        columns: &[&'db DB::Column],
+        nulls_distinct: bool,
+    ) -> Result<Confinement<'db, DB>, LookupError> {
+        let Self {
+            truths,
+            deployment,
+            table,
+            ..
+        } = *self;
+        let names: Vec<_> = columns
             .iter()
             .copied()
             .map(ColumnLike::stored_column_name)
             .collect();
-        Ok::<_, LookupError>(
-            Confinement::new(
-                truths,
-                deployment,
-                table,
-                names.clone(),
-                table,
-                names,
-                nulls_distinct,
-            )?
-            .with_consumptions(consumptions(truths, deployment, table)?)
-            .with_principal_columns(principal_columns(truths, deployment, table, &confined)?),
-        )
-    };
-    let inserted = verified_columns(truths, deployment, table, columns, &Writing::Insert)?;
-    let insert_confinement = confinement(&inserted)?;
-    let mut probes = Vec::new();
-    for (role_name, role) in client_roles(database, deployment) {
-        let held = table.privileges(acting(role), database)?;
-        let read = if columns.iter().all(|column| held.select.on_column(column)) {
-            let Some(read) = row_security(database, table, RowStatement::Select, role)? else {
-                continue;
-            };
-            if !hides_rows(truths, table, role, &read)? {
-                continue;
-            }
-            Some(read)
-        } else {
-            None
-        };
-        let mut commands = Vec::new();
-        if writes_whole_key(truths, columns.iter().copied(), &held.insert, false)?
-            && writes_free_key(
-                &insert_confinement,
-                table,
-                RowStatement::Insert { returning: false },
-                RowVersion::Inserted,
-                role,
-                read.as_ref(),
-                &[],
-            )?
-        {
-            commands.push("INSERT");
-        }
-        // Rows may share a kept key holding `NULL`, where `writes_whole_key` fails anyway.
-        if !contained
-            .iter()
-            .any(|kept| kept.iter().all(|column| !held.update.on_column(column)))
-            && writes_whole_key(truths, columns.iter().copied(), &held.update, true)?
-        {
-            let updated = verified_columns(
-                truths,
-                deployment,
-                table,
-                columns,
-                &Writing::Update(&held.update),
-            )?;
-            let rebuilt;
-            let update_confinement = if updated == inserted {
-                &insert_confinement
-            } else {
-                rebuilt = confinement(&updated)?;
-                &rebuilt
-            };
-            if writes_free_key(
-                update_confinement,
-                table,
-                RowStatement::Update { reads: false },
-                RowVersion::Updated,
-                role,
-                read.as_ref(),
-                &[],
-            )? {
-                commands.push("UPDATE");
-            }
-        }
-        if !commands.is_empty() {
-            probes.push(Probe {
-                role: role_name,
-                commands,
-            });
-        }
+        Ok(Confinement::new(
+            truths,
+            deployment,
+            table,
+            names.clone(),
+            table,
+            names,
+            nulls_distinct,
+        )?
+        .with_consumptions(consumptions(truths, deployment, table)?)
+        .with_principal_columns(principal_columns(truths, deployment, table, columns)?))
     }
-    Ok(probes)
 }

@@ -4288,6 +4288,11 @@ fn a_key_whose_confined_column_a_trigger_matches_to_the_referenced_row_is_clean(
     );
 }
 
+const DEFERRABLE_KEY: (&str, &str) = (
+    "REFERENCES resources (org_id, id)",
+    "REFERENCES resources (org_id, id) DEFERRABLE",
+);
+
 #[test]
 fn a_key_whose_confined_column_no_trigger_matches_to_the_referenced_row_is_reported() {
     let reported = ["grants.grants_pkey"];
@@ -4372,23 +4377,20 @@ fn a_key_whose_confined_column_no_trigger_matches_to_the_referenced_row_is_repor
         &resource_check("", "INSERT", MATCHING_RESOURCE),
     );
     for edits in [
-        [(
-            "REFERENCES resources (org_id, id)",
-            "REFERENCES resources (org_id, id) DEFERRABLE",
-        )],
-        [(
+        &[DEFERRABLE_KEY, (GRANT_RESOURCES, WRITE_RESOURCES)][..],
+        &[(
             "FOREIGN KEY (org_id, resource_id) REFERENCES resources (org_id, id)",
             "FOREIGN KEY (resource_id) REFERENCES resources (id)",
         )],
         // A stored grant holding no organization escapes the foreign key.
-        [("org_id UUID NOT NULL,\n", "org_id UUID,\n")],
-        [(
+        &[("org_id UUID NOT NULL,\n", "org_id UUID,\n")],
+        &[(
             "FOR EACH ROW EXECUTE",
             "FOR EACH ROW WHEN (NEW.grantee <> NEW.org_id) EXECUTE",
         )],
     ] {
         assert_eq!(
-            objects_under(organization_principal(), &edited(&schema, &edits)),
+            objects_under(organization_principal(), &edited(&schema, edits)),
             reported,
             "{edits:?}"
         );
@@ -4458,4 +4460,313 @@ fn a_unique_index_whose_confined_column_a_trigger_matches_is_clean() {
         ),
         Vec::<String>::new()
     );
+}
+
+/// [`organization_grants`] that hold no organization where they are shared,
+/// which `app` reads and never writes. Their deferrable foreign key follows
+/// the resource, and a trigger matches every other grant to it.
+fn shared_grants() -> String {
+    edited(
+        &organization_grants(
+            "resource_id, grantee",
+            &resource_check("", "INSERT OR UPDATE", MATCHING_RESOURCE)
+                .replace("FOR EACH ROW", "FOR EACH ROW WHEN (NEW.org_id IS NOT NULL)"),
+        ),
+        &[
+            (
+                "org_id UUID NOT NULL,\n             grantee",
+                "org_id UUID,
+                 kind TEXT NOT NULL,
+                 CONSTRAINT grants_shared CHECK ((kind = 'shared') = (org_id IS NULL)),
+                 grantee",
+            ),
+            (
+                "REFERENCES resources (org_id, id)",
+                "REFERENCES resources (org_id, id)
+                     ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED",
+            ),
+            (
+                "ON grants FOR SELECT TO app\n             USING (",
+                "ON grants FOR SELECT TO app
+                 USING (kind = 'shared' OR ",
+            ),
+        ],
+    )
+}
+
+fn shared_grants_findings(edits: &[(&str, &str)]) -> Vec<String> {
+    objects_under(organization_principal(), &edited(&shared_grants(), edits))
+}
+
+const SHARED_CHECK: &str = "CHECK ((kind = 'shared') = (org_id IS NULL))";
+const SHARED_ACTIONS: &str = "ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED";
+const GRANT_INSERT: &str = "GRANT SELECT, INSERT ON grants TO app;";
+const GRANT_RESOURCES: &str = "GRANT SELECT ON resources TO app;";
+const SCOPES: (&str, &str) = (
+    "CREATE TABLE resources (",
+    "CREATE TYPE authz.list_verb AS ENUM ('read', 'insert');
+     CREATE FUNCTION authz.scope_allows(verb authz.list_verb) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+         SELECT current_setting('app.scopes') LIKE '%' || verb::TEXT || '%'
+     $$;
+     CREATE TABLE resources (",
+);
+
+/// Restrictive policies holding each command to a scope of the caller, whose
+/// insert check also meets `inserting`.
+fn scoped(inserting: &str) -> String {
+    format!(
+        "GRANT SELECT, INSERT ON grants TO app;
+         CREATE POLICY grants_scope_read ON grants AS RESTRICTIVE FOR SELECT TO app
+             USING ((SELECT authz.scope_allows('read'::authz.list_verb)));
+         CREATE POLICY grants_scope_insert ON grants AS RESTRICTIVE FOR INSERT TO app
+             WITH CHECK ((SELECT authz.scope_allows('insert'::authz.list_verb)) {inserting});"
+    )
+}
+
+const WRITE_RESOURCES: &str = "GRANT SELECT, UPDATE (org_id), DELETE ON resources TO app;";
+
+#[test]
+fn a_key_whose_foreign_key_skips_only_readable_rows_is_clean() {
+    for edits in [
+        &[][..],
+        &[(SHARED_ACTIONS, "")],
+        &[(SHARED_ACTIONS, "DEFERRABLE")],
+        &[
+            (
+                SHARED_ACTIONS,
+                "ON UPDATE RESTRICT ON DELETE SET NULL DEFERRABLE",
+            ),
+            (GRANT_RESOURCES, WRITE_RESOURCES),
+        ],
+        &[(GRANT_RESOURCES, WRITE_RESOURCES)],
+        &[(
+            SHARED_CHECK,
+            "CHECK (org_id IS NOT NULL OR kind = 'shared')",
+        )],
+        &[(
+            GRANT_INSERT,
+            "GRANT SELECT, INSERT ON grants TO app;
+             CREATE POLICY grants_kept ON grants AS RESTRICTIVE FOR SELECT TO app
+                 USING (org_id IS NULL OR org_id = (SELECT authz.caller_org()));",
+        )],
+        // A restrictive policy alone refuses the shared grants a permissive
+        // one lets the role insert.
+        &[(
+            GRANT_INSERT,
+            "GRANT SELECT, INSERT ON grants TO app;
+             CREATE POLICY grants_share ON grants FOR INSERT TO app
+                 WITH CHECK (kind = 'shared');
+             CREATE POLICY grants_owned ON grants AS RESTRICTIVE FOR INSERT TO app
+                 WITH CHECK (org_id IS NOT NULL);",
+        )],
+        &[
+            (SHARED_ACTIONS, ""),
+            (
+                GRANT_INSERT,
+                "GRANT SELECT, INSERT, UPDATE ON grants TO app;
+                 CREATE POLICY grants_update ON grants FOR UPDATE TO app
+                     USING (org_id = (SELECT authz.caller_org()))
+                     WITH CHECK (org_id = (SELECT authz.caller_org()));",
+            ),
+        ],
+    ] {
+        assert_eq!(
+            shared_grants_findings(edits),
+            Vec::<String>::new(),
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_whose_foreign_key_skips_rows_hidden_or_written_by_the_role_is_reported() {
+    for edits in [
+        // Nothing ties the missing organization to what the policy reads.
+        (SHARED_CHECK, "CHECK (kind <> '')"),
+        (
+            SHARED_CHECK,
+            "CHECK ((kind = 'shared') = (org_id IS NULL)) NOT ENFORCED",
+        ),
+        (SHARED_CHECK, "CHECK (kind <> 'shared' OR org_id IS NULL)"),
+        ("USING (kind = 'shared' OR ", "USING ("),
+        (
+            GRANT_INSERT,
+            "GRANT SELECT, INSERT ON grants TO app;
+             CREATE POLICY grants_kept ON grants AS RESTRICTIVE FOR SELECT TO app
+                 USING (org_id = (SELECT authz.caller_org()));",
+        ),
+        (
+            GRANT_INSERT,
+            "GRANT INSERT, SELECT (kind) ON grants TO app;",
+        ),
+        // A shared grant the role inserts meets no trigger and names the
+        // resource of any organization.
+        (
+            GRANT_INSERT,
+            "GRANT SELECT, INSERT ON grants TO app;
+             CREATE POLICY grants_share ON grants FOR INSERT TO app
+                 WITH CHECK (kind = 'shared');",
+        ),
+    ] {
+        assert_eq!(
+            shared_grants_findings(&[edits]),
+            ["grants.grants_pkey"],
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_scope_the_shared_rows_are_read_under_must_hold_for_the_write() {
+    let read = "AND (SELECT authz.scope_allows('read'::authz.list_verb))";
+    assert_eq!(
+        shared_grants_findings(&[SCOPES, (GRANT_INSERT, &scoped(read))]),
+        Vec::<String>::new()
+    );
+    let permissive = (
+        "ON grants FOR INSERT TO app\n             WITH CHECK (",
+        "ON grants FOR INSERT TO app
+             WITH CHECK ((SELECT authz.scope_allows('read'::authz.list_verb)) AND ",
+    );
+    assert_eq!(
+        shared_grants_findings(&[SCOPES, permissive, (GRANT_INSERT, &scoped(""))]),
+        Vec::<String>::new()
+    );
+    let unscoped = format!(
+        "{} CREATE POLICY grants_member ON grants FOR INSERT TO app
+             WITH CHECK (org_id = (SELECT authz.caller_org()) AND grantee = org_id);",
+        scoped("")
+    );
+    let volatile = (
+        "RETURNS BOOLEAN LANGUAGE sql STABLE AS $$\n         SELECT current_setting('app.scopes')",
+        "RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$\n         SELECT current_setting('app.scopes')",
+    );
+    for edits in [
+        &[SCOPES, volatile, (GRANT_INSERT, scoped(read).as_str())][..],
+        &[SCOPES, (GRANT_INSERT, scoped("").as_str())],
+        &[SCOPES, permissive, (GRANT_INSERT, &unscoped)],
+    ] {
+        assert_eq!(
+            shared_grants_findings(edits),
+            ["grants.grants_pkey"],
+            "{edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_whose_deferrable_foreign_key_the_role_may_break_until_the_commit_is_reported() {
+    for actions in [
+        "DEFERRABLE",
+        "ON UPDATE CASCADE DEFERRABLE",
+        "ON DELETE CASCADE DEFERRABLE",
+        "ON UPDATE CASCADE ON DELETE SET DEFAULT DEFERRABLE",
+    ] {
+        assert_eq!(
+            shared_grants_findings(&[
+                (SHARED_ACTIONS, actions),
+                (GRANT_RESOURCES, WRITE_RESOURCES),
+            ]),
+            ["grants.grants_pkey"],
+            "{actions}"
+        );
+    }
+}
+
+#[test]
+fn an_update_sharing_a_grant_over_a_hidden_one_is_reported() {
+    let findings = reported_under(
+        organization_principal(),
+        &edited(
+            &shared_grants(),
+            &[
+                (SHARED_ACTIONS, ""),
+                (
+                    GRANT_INSERT,
+                    "GRANT SELECT, INSERT, UPDATE ON grants TO app;
+                     CREATE POLICY grants_update ON grants FOR UPDATE TO app
+                         USING (org_id = (SELECT authz.caller_org()))
+                         WITH CHECK (kind = 'shared' OR org_id = (SELECT authz.caller_org()));",
+                ),
+            ],
+        ),
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].1.contains("'app' through UPDATE") && !findings[0].1.contains("INSERT"),
+        "{}",
+        findings[0].1
+    );
+}
+
+#[test]
+fn keys_sharing_a_foreign_key_are_settled_each_by_its_own_columns() {
+    let findings = |policies: &str| {
+        objects_under(
+            Deployment::default(),
+            &edited(
+                &organization_grants(
+                    "resource_id, grantee",
+                    &format!(
+                        "{} {policies}",
+                        resource_check("", "INSERT", MATCHING_RESOURCE)
+                    ),
+                ),
+                &[(
+                    "CONSTRAINT grants_pkey",
+                    "note TEXT NOT NULL,
+                     CONSTRAINT grants_noted UNIQUE (resource_id, note),
+                     CONSTRAINT grants_pkey",
+                )],
+            ),
+        )
+    };
+    let own = "(grantee = (SELECT current_setting('app.grantee')::uuid))";
+    let read =
+        format!("CREATE POLICY grants_own ON grants AS RESTRICTIVE FOR SELECT TO app USING {own};");
+    let write = format!(
+        "CREATE POLICY grants_give ON grants AS RESTRICTIVE FOR INSERT TO app WITH CHECK {own};"
+    );
+    assert_eq!(findings(""), Vec::<String>::new());
+    let mut hidden = findings(&read);
+    hidden.sort();
+    assert_eq!(hidden, ["grants.grants_noted", "grants.grants_pkey"]);
+    // Only the primary key holds the grantee the policies compare.
+    assert_eq!(
+        findings(&format!("{read} {write}")),
+        ["grants.grants_noted"]
+    );
+}
+
+#[test]
+fn a_null_in_the_key_itself_matters_only_where_the_key_compares_it() {
+    let findings = |nulls: &str| {
+        objects_under(
+            organization_principal(),
+            &edited(
+                &organization_grants(
+                    "resource_id, org_id, grantee",
+                    &resource_check("", "INSERT", MATCHING_RESOURCE),
+                ),
+                &[
+                    (
+                        "UNIQUE (org_id, id));",
+                        "project_id UUID, UNIQUE (org_id, id), UNIQUE (org_id, id, project_id));",
+                    ),
+                    (
+                        "FOREIGN KEY (org_id, resource_id) REFERENCES resources (org_id, id)",
+                        &format!(
+                            "project_id UUID,
+                             CONSTRAINT grants_project
+                                 UNIQUE {nulls} (resource_id, project_id, grantee),
+                             FOREIGN KEY (org_id, resource_id, project_id)
+                                 REFERENCES resources (org_id, id, project_id)"
+                        ),
+                    ),
+                ],
+            ),
+        )
+    };
+    assert_eq!(findings("NULLS DISTINCT"), Vec::<String>::new());
+    assert_eq!(findings("NULLS NOT DISTINCT"), ["grants.grants_project"]);
 }

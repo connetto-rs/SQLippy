@@ -27,6 +27,7 @@ use crate::{
         },
         null_support::may_hold_null,
         policy_support::equated,
+        row_equality_support::TableFacts,
         trigger_support::stored,
     },
 };
@@ -38,50 +39,61 @@ pub(crate) enum Writing<'p, 'db, DB: DatabaseLike> {
     Update(&'p ColumnPrivilege<&'db DB::Column>),
 }
 
+/// What one foreign key verifies of a key.
+pub(crate) struct Verified<'db, DB: DatabaseLike> {
+    /// The columns of the foreign key whose values a stored row shares with
+    /// a written row colliding with it, when neither holds `NULL` in
+    /// `nullable`, those of the key among them.
+    pub(crate) columns: Vec<&'db DB::Column>,
+    /// The columns of the foreign key a row may hold `NULL` in, which
+    /// PostgreSQL then leaves unchecked.
+    pub(crate) nullable: Vec<&'db DB::Column>,
+}
+
 /// The columns of `table` outside `key` that every stored row holding the
 /// values `writing` writes into `key` also holds the written row's values
-/// of.
+/// of, by the foreign key verifying them and beside its key columns.
 ///
 /// A column counts when a foreign key of `table` maps it and key columns
 /// onto one row of a table nothing inherits from, its key columns reaching
 /// every column of a unique key there that leaves out the column's own
 /// target, each pair comparing only identical values as equal. The foreign
-/// key must be enforced, validated and not deferrable, and none of its
-/// columns may hold `NULL`, so that every stored row meets it. Every row
-/// the command writes must reach the unique check matching that row, which
-/// holds when it leaves the foreign key's columns as stored, or when the
-/// `BEFORE` row triggers that
-/// [`key_check`] reads
-/// hold it to `EXISTS` over the referenced table equating, in a top-level
-/// `AND` term of its `WHERE`, the referenced columns of these pairs with
-/// `NEW`'s. That query reads the referenced table alone, without joins,
-/// grouping or aggregates, so that a row it yields is one row of the table
-/// holding those values.
+/// key must be enforced and validated, so that every stored row holding
+/// no `NULL` in its columns meets it, and a deferrable one counts through
+/// the pairs [`TableFacts::committed_pairs`] keeps. Every row the command
+/// writes must reach the unique check matching that row, which holds when
+/// it leaves the foreign key's columns as stored, or when the `BEFORE`
+/// row triggers that [`key_check`] reads hold it to `EXISTS` over the
+/// referenced table equating, in a top-level `AND` term of its `WHERE`,
+/// the referenced columns of these pairs with `NEW`'s. That query reads
+/// the referenced table alone, without joins, grouping or aggregates, so
+/// that a row it yields is one row of the table holding those values.
 pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
     truths: Truths<'db, DB>,
     deployment: &Deployment,
     table: &'db DB::Table,
     key: &[&'db DB::Column],
     writing: &Writing<'_, 'db, DB>,
-) -> Result<Vec<&'db DB::Column>, LookupError> {
+) -> Result<Vec<Verified<'db, DB>>, LookupError> {
     let database = truths.database();
-    let mut verified = Vec::new();
+    let table_facts = TableFacts::new(truths, deployment);
+    let mut found = Vec::new();
     for foreign_key in table.foreign_keys(database)? {
         let parent = foreign_key.referenced_table(database)?;
-        if !checked_each_statement(database, foreign_key)? || !no_inheritors(database, parent)? {
+        if !no_inheritors(database, parent)? {
             continue;
         }
+        let kept = if checked_each_statement(database, foreign_key)? {
+            None
+        } else if let Some(kept) = table_facts.committed_pairs(foreign_key)? {
+            Some(kept)
+        } else {
+            continue;
+        };
         let hosts: Vec<&DB::Column> = foreign_key.host_columns(database)?.collect();
         if hosts.iter().all(|host| key.contains(host))
             || !hosts.iter().any(|host| key.contains(host))
         {
-            continue;
-        }
-        let mut nullable = false;
-        for host in &hosts {
-            nullable |= may_hold_null(truths, *host)?;
-        }
-        if nullable {
             continue;
         }
         let write = match writing {
@@ -93,15 +105,18 @@ pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
             ),
         };
         let mut pairs = Vec::new();
-        for (host, referenced) in key_pairs(database, foreign_key)? {
-            if same_identity(database, host, referenced)? {
+        for (index, (host, referenced)) in key_pairs(database, foreign_key)?.into_iter().enumerate()
+        {
+            if kept.as_ref().is_none_or(|kept| kept[index])
+                && same_identity(database, host, referenced)?
+            {
                 pairs.push((host, referenced));
             }
         }
         let matched = match write {
-            KeyWrite::Update(0) => vec![hosts],
+            KeyWrite::Update(0) => vec![hosts.clone()],
             write => match key_check(database, foreign_key, write)? {
-                KeyCheck::Skipped => vec![hosts],
+                KeyCheck::Skipped => vec![hosts.clone()],
                 KeyCheck::Meeting(facts) => {
                     let mut matched = Vec::with_capacity(facts.len());
                     for fact in &facts {
@@ -112,6 +127,7 @@ pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
             },
         };
         let unique_keys = identifying_keys(truths, parent)?;
+        let mut verified = Vec::new();
         for matched in &matched {
             for &(column, target) in &pairs {
                 if key.contains(&column) || verified.contains(&column) || !matched.contains(&column)
@@ -133,8 +149,24 @@ pub(crate) fn verified_columns<'db, DB: DatabaseLike>(
                 }
             }
         }
+        if verified.is_empty() {
+            continue;
+        }
+        let mut nullable = Vec::new();
+        for &host in &hosts {
+            if may_hold_null(truths, host)? {
+                nullable.push(host);
+            }
+        }
+        found.push(Verified {
+            columns: hosts
+                .into_iter()
+                .filter(|host| key.contains(host) || verified.contains(host))
+                .collect(),
+            nullable,
+        });
     }
-    Ok(verified)
+    Ok(found)
 }
 
 /// The host columns of `pairs` whose referenced column of `parent` the
