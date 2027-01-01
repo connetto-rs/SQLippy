@@ -3,7 +3,7 @@
 use crate::rules::truth_support::Truths;
 use sql_traits::utils::walk::Walk;
 use sqlparser_expr_eval::{
-    predicate::{conjuncts, is_column_reference},
+    predicate::{conjuncts, is_column_reference, keeps_existence},
     syntax::unnest,
 };
 use std::{borrow::Cow, collections::BTreeSet, mem, ops::ControlFlow, ptr};
@@ -11,23 +11,34 @@ use std::{borrow::Cow, collections::BTreeSet, mem, ops::ControlFlow, ptr};
 use sql_traits::{
     errors::LookupError,
     structs::{
-        ActingRole, ColumnDefinition, ColumnDefinitionScope, ColumnScope, ExpressionTruth,
-        FunctionKind, IdentifierCase, Outcomes, PolicyExpression, Raising, RowGate, WrittenCall,
+        ActingRole, ColumnDefinition, ColumnDefinitionScope, ColumnScope, ExpressionContext,
+        ExpressionScope, ExpressionTruth, FunctionKind, IdentifierCase, Operand,
+        OperatorResolution, Outcomes, PolicyExpression, Raising, RowGate, SelectedOperator,
+        WrittenCall,
     },
-    traits::{DatabaseLike, FunctionLike, PolicyLike, RoleLike, RoleMembershipLike, TableLike},
+    traits::{
+        ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, OperatorLike, PolicyLike, RoleLike,
+        RoleMembershipLike, TableLike,
+    },
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk,
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, CreatePolicyCommand, Expr, FunctionArguments, FunctionSecurity, ObjectName,
-        Owner, Query, Select, Statement, TableFactor, Visitor,
+        BinaryOperator, CreatePolicyCommand, Expr, FunctionArguments, FunctionSecurity,
+        GroupByExpr, ObjectName, Owner, Query, Select, SetExpr, Statement, TableFactor, Visitor,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
 
-use crate::rules::cte_support::{WithScopes, stored_table};
+use crate::rules::{
+    authority_support::is_literal,
+    cte_support::{WithScopes, stored_table},
+    statement_support::OwnLevel,
+    volatility_support::runs_volatile,
+    walk_support::holds_subquery,
+};
 use crate::{deployment::Deployment, error::PolicyClause};
 
 /// Statement command whose policies PostgreSQL applies.
@@ -372,7 +383,7 @@ pub(crate) fn holds_sublink_or_call(expression: &Expr) -> bool {
     walk(expression, &mut Found).is_break()
 }
 
-/// Finds column references to the policy's table, or to one of its columns,
+/// Finds a column reference to the policy's table, or to one of its columns,
 /// outside sublinks or anywhere in a sublink, its `WITH` items and nested
 /// sublinks included, that the sublink's own relations do not resolve.
 struct RowReferences<'db, DB: DatabaseLike> {
@@ -380,12 +391,19 @@ struct RowReferences<'db, DB: DatabaseLike> {
     table: ColumnScope<'db, 'db, DB>,
     column: Option<&'db DB::Column>,
     depth: usize,
-    until_first: bool,
-    outside: bool,
-    correlated: Vec<String>,
 }
 
-impl<DB: DatabaseLike> RowReferences<'_, DB> {
+impl<'db, DB: DatabaseLike> RowReferences<'db, DB> {
+    /// References to `table`, to `column` alone when given.
+    fn new(database: &'db DB, table: &'db DB::Table, column: Option<&'db DB::Column>) -> Self {
+        Self {
+            database,
+            table: ColumnScope::for_table(table, database, IdentifierCase::Folded),
+            column,
+            depth: 0,
+        }
+    }
+
     fn reads_table(&self, expression: &Expr) -> Result<bool, LookupError> {
         Ok(self
             .table
@@ -397,25 +415,32 @@ impl<DB: DatabaseLike> RowReferences<'_, DB> {
             }))
     }
 
-    /// Lets `mark` record a row reference, then stops after the first one when
-    /// only its existence matters.
-    fn record(
-        &mut self,
-        reads: Result<bool, LookupError>,
-        mark: impl FnOnce(&mut Self),
-    ) -> ControlFlow<Option<LookupError>> {
-        match reads {
-            Ok(false) => ControlFlow::Continue(()),
-            Ok(true) => {
-                mark(self);
-                if self.until_first {
-                    ControlFlow::Break(None)
-                } else {
-                    ControlFlow::Continue(())
-                }
-            }
-            Err(error) => ControlFlow::Break(Some(error)),
-        }
+    /// Whether the sublink `query`, whose relations `local` resolves, reads
+    /// the row.
+    fn sublink_reads(
+        &self,
+        query: &Query,
+        local: &ColumnScope<'_, 'db, DB>,
+    ) -> Result<bool, LookupError> {
+        self.reads_from(query, local, Vec::new())
+    }
+
+    /// Whether `node`, standing in `scopes` of the sublink `local` resolves,
+    /// reads the row.
+    fn reads_from<'query, 'scope, V: Walk + ?Sized>(
+        &self,
+        node: &V,
+        local: &'scope ColumnScope<'query, 'db, DB>,
+        scopes: Vec<Option<ColumnDefinitionScope<'scope, 'query, 'db, DB>>>,
+    ) -> Result<bool, LookupError> {
+        found(walk(
+            node,
+            &mut SublinkReferences {
+                outer: self,
+                local,
+                scopes,
+            },
+        ))
     }
 }
 
@@ -477,32 +502,26 @@ fn decide(reads_row: Result<bool, LookupError>) -> ControlFlow<Result<(), Lookup
     }
 }
 
+/// Whether a traversal [`decide`] steers met a row reference.
+fn found(outcome: ControlFlow<Result<(), LookupError>>) -> Result<bool, LookupError> {
+    match outcome {
+        ControlFlow::Continue(()) => Ok(false),
+        ControlFlow::Break(outcome) => outcome.map(|()| true),
+    }
+}
+
 impl<DB: DatabaseLike> Visitor for RowReferences<'_, DB> {
-    /// A lookup failure, or `None` after the first row reference.
-    type Break = Option<LookupError>;
+    type Break = Result<(), LookupError>;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         self.depth += 1;
         if self.depth > 1 {
             return ControlFlow::Continue(());
         }
-        let reads = match ColumnScope::from_query(query, self.database, IdentifierCase::Folded) {
-            Ok(local) => match walk(
-                query,
-                &mut SublinkReferences {
-                    outer: self,
-                    local: &local,
-                    scopes: Vec::new(),
-                },
-            ) {
-                ControlFlow::Continue(()) => Ok(false),
-                ControlFlow::Break(outcome) => outcome.map(|()| true),
-            },
-            Err(error) => Err(error),
-        };
-        self.record(reads, |references| {
-            references.correlated.push(query.to_string());
-        })
+        decide(
+            ColumnScope::from_query(query, self.database, IdentifierCase::Folded)
+                .and_then(|local| self.sublink_reads(query, &local)),
+        )
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
@@ -514,8 +533,236 @@ impl<DB: DatabaseLike> Visitor for RowReferences<'_, DB> {
         if self.depth != 0 || !is_column_reference(expression) {
             return ControlFlow::Continue(());
         }
-        let reads = self.reads_table(expression);
-        self.record(reads, |references| references.outside = true)
+        decide(self.reads_table(expression))
+    }
+}
+
+/// Finds the outermost sublinks of a policy expression PostgreSQL runs again
+/// for each row checked.
+struct PerRowSublinks<'e, 'db, DB: DatabaseLike> {
+    references: RowReferences<'db, DB>,
+    table: &'db DB::Table,
+    /// The policy expression.
+    root: &'e Expr,
+    depth: usize,
+    /// The sublink of the last `EXISTS` met.
+    tested: *const Query,
+    per_row: Vec<String>,
+}
+
+impl<'db, DB: DatabaseLike> PerRowSublinks<'_, 'db, DB> {
+    fn runs_per_row(&self, query: &Query) -> Result<bool, LookupError> {
+        let local =
+            ColumnScope::from_query(query, self.references.database, IdentifierCase::Folded)?;
+        Ok(self.references.sublink_reads(query, &local)?
+            && !(ptr::eq(self.tested, query) && self.runs_once(query, &local)?))
+    }
+
+    /// Whether PostgreSQL can run `query`, the sublink of an `EXISTS`, once
+    /// for all rows, as `simplify_EXISTS_query` and `convert_EXISTS_to_ANY`
+    /// of its planner decide. It drops the select list, `GROUP BY`,
+    /// `DISTINCT` and `ORDER BY`, and hashes the values the `WHERE` equates
+    /// with the row, when nothing else reads the row.
+    fn runs_once<'query>(
+        &self,
+        query: &'query Query,
+        local: &ColumnScope<'query, 'db, DB>,
+    ) -> Result<bool, LookupError> {
+        let body = match query.body.as_ref() {
+            SetExpr::Select(select) => local.scope_for_select(select).zip(Some(select)),
+            _ => None,
+        };
+        let Some((scope, select)) = body else {
+            return Ok(false);
+        };
+        if !self.keeps_only_existence(query, select)?
+            || self.references.reads_from(&query.with, local, vec![None])?
+            || self
+                .references
+                .reads_from(&select.from, local, vec![Some(scope)])?
+        {
+            return Ok(false);
+        }
+        let Some(selection) = &select.selection else {
+            return Ok(true);
+        };
+        let context = ExpressionContext::for_expression(
+            self.root,
+            &ExpressionScope::Table(self.table),
+            self.references.database,
+            IdentifierCase::Folded,
+        )?;
+        if runs_volatile(&context, selection)? {
+            return Ok(false);
+        }
+        let reads_row = |expression: &Expr| {
+            self.references
+                .reads_from(expression, local, vec![Some(scope)])
+        };
+        for conjunct in conjuncts(selection) {
+            if reads_row(conjunct)? && !self.hashes(&context, &scope, conjunct, &reads_row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `query`, whose body is `select`, returns a row exactly when its
+    /// `FROM` and `WHERE` do, as PostgreSQL proves it. A `FETCH` and a call of
+    /// an unknown function count as changing that.
+    fn keeps_only_existence(&self, query: &Query, select: &Select) -> Result<bool, LookupError> {
+        let plain_groups = matches!(
+            &select.group_by,
+            GroupByExpr::Expressions(keys, modifiers)
+                if modifiers.is_empty()
+                    && !keys.iter().any(|key| {
+                        matches!(
+                            key,
+                            Expr::GroupingSets(_) | Expr::Cube(_) | Expr::Rollup(_) | Expr::Tuple(_)
+                        )
+                    })
+        );
+        if !plain_groups
+            || select.having.is_some()
+            || !keeps_existence(query)
+            || query.fetch.is_some()
+            || !query.locks.is_empty()
+        {
+            return Ok(false);
+        }
+        let database = self.references.database;
+        let mut row_wise = true;
+        let mut calls = OwnLevel::new(|expression: &Expr| {
+            if let Expr::Function(call) = expression {
+                let reached: Vec<_> = database
+                    .functions_reached_by(call, IdentifierCase::Folded)?
+                    .collect();
+                row_wise &= call.over.is_none()
+                    && !reached.iter().any(|function| function.returns_set())
+                    && !may_aggregate(database, reached)?;
+            }
+            Ok(())
+        });
+        calls.over(&select.projection)?;
+        calls.over(&query.order_by)?;
+        Ok(row_wise)
+    }
+
+    /// Whether `conjunct` only equates values of the row with values of the
+    /// sublink through operators PostgreSQL hashes.
+    fn hashes(
+        &self,
+        context: &ExpressionContext<'_, '_, DB>,
+        scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
+        conjunct: &Expr,
+        reads_row: &dyn Fn(&Expr) -> Result<bool, LookupError>,
+    ) -> Result<bool, LookupError> {
+        if !matches!(unnest(conjunct), Expr::BinaryOp { .. }) {
+            return Ok(false);
+        }
+        let Some(applications) = context.operators(conjunct)? else {
+            return Ok(false);
+        };
+        for application in &applications {
+            if let (Some(left), Operand::Node(right), OperatorResolution::Selected(selected)) = (
+                application.left(),
+                application.right(),
+                application.resolution(),
+            ) && self.hashes_operands(context, scope, selected, left, right, reads_row)?
+            {
+                continue;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Whether `left` and `right`, which `selected` compares, leave the row
+    /// unread, or PostgreSQL can hash the one that reads it against the other.
+    fn hashes_operands(
+        &self,
+        context: &ExpressionContext<'_, '_, DB>,
+        scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
+        selected: &SelectedOperator<'_, DB>,
+        left: &Expr,
+        right: &Expr,
+        reads_row: &dyn Fn(&Expr) -> Result<bool, LookupError>,
+    ) -> Result<bool, LookupError> {
+        let (row, other) = match (reads_row(left)?, reads_row(right)?) {
+            (true, false) => (left, right),
+            (false, true) => (right, left),
+            (reads, _) => return Ok(!reads),
+        };
+        // PostgreSQL folds `flag = true` to `flag`, which equates nothing.
+        let folded = selected.right().target().name() == "bool" && is_literal(other);
+        Ok(!folded
+            && selected.operator().can_hash()
+            && !self.compares_unhashable(context, row)?
+            && !self.compares_unhashable(context, other)?
+            && !holds_subquery(row)
+            && !reads_scope(scope, row)?)
+    }
+
+    /// Whether `operand` is a column of a type whose equality PostgreSQL
+    /// cannot hash, as an array of `money`, whose operator hashes other
+    /// arrays.
+    fn compares_unhashable(
+        &self,
+        context: &ExpressionContext<'_, '_, DB>,
+        operand: &Expr,
+    ) -> Result<bool, LookupError> {
+        let database = self.references.database;
+        Ok(context
+            .reference(unnest(operand))?
+            .is_some_and(|(definition, _)| {
+                matches!(definition, ColumnDefinition::Base { column, .. }
+                    if column.data_type(database).hashes_equality(database) == Some(false))
+            }))
+    }
+}
+
+/// Whether `expression` reads a column `scope` resolves, outside sublinks.
+fn reads_scope<DB: DatabaseLike>(
+    scope: &ColumnDefinitionScope<'_, '_, '_, DB>,
+    expression: &Expr,
+) -> Result<bool, LookupError> {
+    let mut reads = false;
+    OwnLevel::new(|expression: &Expr| {
+        reads |= is_column_reference(expression)
+            && scope.resolve_column_definition(expression)?.is_some();
+        Ok(())
+    })
+    .over(expression)?;
+    Ok(reads)
+}
+
+impl<DB: DatabaseLike> Visitor for PerRowSublinks<'_, '_, DB> {
+    type Break = LookupError;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        self.depth += 1;
+        if self.depth > 1 {
+            return ControlFlow::Continue(());
+        }
+        self.runs_per_row(query)
+            .map_or_else(ControlFlow::Break, |per_row| {
+                if per_row {
+                    self.per_row.push(query.to_string());
+                }
+                ControlFlow::Continue(())
+            })
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Exists { subquery, .. } = expression {
+            self.tested = ptr::from_ref(subquery.as_ref());
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -673,30 +920,6 @@ pub(crate) fn derives_from_caller<DB: DatabaseLike, V: Walk>(
     Ok(holds_caller(deployment, node) && !reads_row(database, table, None, node)?)
 }
 
-/// Row references of a policy expression on `table`, to `column` alone when
-/// given.
-fn row_references<'db, DB: DatabaseLike, V: Walk>(
-    database: &'db DB,
-    table: &'db DB::Table,
-    column: Option<&'db DB::Column>,
-    node: &V,
-    until_first: bool,
-) -> Result<RowReferences<'db, DB>, LookupError> {
-    let mut references = RowReferences {
-        database,
-        table: ColumnScope::for_table(table, database, IdentifierCase::Folded),
-        column,
-        depth: 0,
-        until_first,
-        outside: false,
-        correlated: Vec::new(),
-    };
-    match walk(node, &mut references) {
-        ControlFlow::Break(Some(error)) => Err(error),
-        ControlFlow::Continue(()) | ControlFlow::Break(None) => Ok(references),
-    }
-}
-
 /// Returns whether a policy expression on `table` depends on the row it is
 /// evaluated for, or on its `column` alone when given.
 pub(crate) fn reads_row<'db, DB: DatabaseLike, V: Walk>(
@@ -705,18 +928,28 @@ pub(crate) fn reads_row<'db, DB: DatabaseLike, V: Walk>(
     column: Option<&'db DB::Column>,
     node: &V,
 ) -> Result<bool, LookupError> {
-    let references = row_references(database, table, column, node, true)?;
-    Ok(references.outside || !references.correlated.is_empty())
+    found(walk(node, &mut RowReferences::new(database, table, column)))
 }
 
-/// Returns every sublink of a policy expression on `table` whose top-level
-/// query references the row being checked, rendered as SQL.
-pub(crate) fn correlated_subqueries<DB: DatabaseLike>(
+/// Returns every outermost sublink of a policy expression on `table` that
+/// PostgreSQL runs again for each row checked, rendered as SQL. It references
+/// the row, and is not the sublink of an `EXISTS` PostgreSQL can hash.
+pub(crate) fn per_row_subqueries<DB: DatabaseLike>(
     database: &DB,
     table: &DB::Table,
     expression: &Expr,
 ) -> Result<Vec<String>, LookupError> {
-    Ok(row_references(database, table, None, expression, false)?.correlated)
+    let mut sublinks = PerRowSublinks {
+        references: RowReferences::new(database, table, None),
+        table,
+        root: expression,
+        depth: 0,
+        tested: ptr::null(),
+        per_row: Vec::new(),
+    };
+    walk(expression, &mut sublinks)
+        .break_value()
+        .map_or(Ok(sublinks.per_row), Err)
 }
 
 /// Returns whether PostgreSQL can prove the expression true for every row.

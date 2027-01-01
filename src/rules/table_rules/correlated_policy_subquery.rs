@@ -6,16 +6,21 @@ use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{correlated_subqueries, walked_clauses},
+    rules::policy_support::{per_row_subqueries, walked_clauses},
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
 
 /// Struct defining a rule that reports a policy subquery joined to the row
-/// being checked.
+/// being checked that PostgreSQL runs again for each row.
 ///
 /// PostgreSQL evaluates a policy expression for each candidate row. A
 /// subquery referencing the row runs again for each of them, while a subquery
 /// that only selects the caller's keys is computed once and compared.
+///
+/// An `EXISTS` joined to the row only by equalities its `WHERE` combines with
+/// `AND`, over types PostgreSQL hashes, is not reported. PostgreSQL either
+/// runs it once and hashes the keys it finds, or probes it for each row when
+/// it expects few rows.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
@@ -41,6 +46,14 @@ use crate::{
 /// ))
 /// .unwrap();
 /// assert!(constrainer.validate_schema(&set).is_ok());
+///
+/// let hashed = ParserDB::parse(&PostgreSqlDialect {}, &format!(
+///     "{schema} CREATE POLICY p ON docs USING (EXISTS (
+///        SELECT 1 FROM team_user
+///        WHERE team_user.team_id = docs.team_id AND user_id = current_user));"
+/// ))
+/// .unwrap();
+/// assert!(constrainer.validate_schema(&hashed).is_ok());
 /// ```
 pub struct CorrelatedPolicySubquery<DB>(std::marker::PhantomData<DB>);
 
@@ -63,7 +76,7 @@ impl<DB> Rule for CorrelatedPolicySubquery<DB> {
         static METADATA: RuleMetadata = RuleMetadata {
             name: rule_name!(CorrelatedPolicySubquery),
             group: LintGroup::Perf,
-            rationale: "PostgreSQL evaluates a policy against each candidate row, so a subquery joined to the row runs once per row, while a set of the caller's keys is computed once.",
+            rationale: "PostgreSQL evaluates a policy against each candidate row, so a subquery joined to the row runs once per row. A set of the caller's keys is computed once, and PostgreSQL can hash an `EXISTS` joined to the row only by equalities instead of running it per row.",
             source: Some(
                 "https://supabase.com/docs/guides/database/postgres/row-level-security-performance",
             ),
@@ -100,7 +113,7 @@ impl<DB: DatabaseLike> TableRule for CorrelatedPolicySubquery<DB> {
                 let Some(expression) = expression else {
                     continue;
                 };
-                for subquery in correlated_subqueries(database, table, expression)? {
+                for subquery in per_row_subqueries(database, table, expression)? {
                     let (name, table_name) = (policy.name(), table.table_name());
                     reporter.policies(
                         vec![PolicySite {
@@ -112,7 +125,7 @@ impl<DB: DatabaseLike> TableRule for CorrelatedPolicySubquery<DB> {
                         format!(
                             "Policy '{name}' on '{table_name}' runs a subquery joined to the checked row in its {clause} clause."
                         ),
-                        "Select the caller's keys without referencing the row and compare the row to them, for example `team_id IN (SELECT team_id FROM team_user WHERE user_id = (SELECT auth.uid()))`.".to_owned(),
+                        "Select the caller's keys without referencing the row and compare the row to them, for example `team_id IN (SELECT team_id FROM team_user WHERE user_id = (SELECT auth.uid()))`, or join an `EXISTS` to the row by equalities alone, which PostgreSQL can hash.".to_owned(),
                     )?;
                 }
             }
