@@ -101,6 +101,27 @@ fn subqueries_not_joined_to_the_checked_row_pass() {
     }
 }
 
+/// PostgreSQL 18 scans `members` once, its own policy applied, and hashes the
+/// teams it finds.
+#[test]
+fn an_exists_postgresql_hashes_passes() {
+    for members in [
+        "member IN (SELECT member FROM admins)",
+        "EXISTS (SELECT 1 FROM admins WHERE admins.member < members.member)",
+    ] {
+        let docs = |operator: &str| {
+            reported(&format!(
+                "ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY members_p ON members USING ({members});
+                 CREATE POLICY docs_p ON docs USING (
+                   EXISTS (SELECT 1 FROM members WHERE members.team {operator} docs.team));"
+            ))
+        };
+        assert_eq!(docs("="), Vec::<String>::new(), "{members}");
+        assert_eq!(docs("<"), ["docs.docs_p"], "{members}");
+    }
+}
+
 #[test]
 fn flat_policies_writes_other_roles_unprotected_tables_and_calls_pass() {
     let cases = [

@@ -1,63 +1,20 @@
 //! Submodule providing the `NestedPolicySubquery` rule.
 
-use std::ops::ControlFlow;
-
 use sql_traits::{
     errors::LookupError,
     traits::{DataStatementLike, DatabaseLike, PolicyLike, Relation, TableLike},
-    utils::walk::walk,
 };
-use sqlparser::ast::{Query, Visitor};
 
 use crate::rules::walk_support::holds_subquery;
 use crate::{
     engine::Engine,
     error::{Interruption, PolicySite},
     lint::{Basis, LintGroup, Rule, RuleExample, RuleMetadata},
-    rules::policy_support::{Command, held_by_name, policy_roles, reads_row, walked_clauses},
+    rules::policy_support::{
+        Command, held_by_name, per_row_subqueries, policy_roles, walked_clauses,
+    },
     traits::{Constrainer, GenericConstrainer, Reporter, TableRule},
 };
-
-/// The tables the outermost query of each sublink joined to the row of
-/// `table` reads directly, with the sublink rendered as SQL.
-struct SublinkTables<'db, DB: DatabaseLike> {
-    database: &'db DB,
-    table: &'db DB::Table,
-    depth: usize,
-    reads: Vec<(String, &'db DB::Table)>,
-}
-
-impl<DB: DatabaseLike> SublinkTables<'_, DB> {
-    fn query(&mut self, query: &Query) -> Result<(), LookupError> {
-        if !reads_row(self.database, self.table, None, query)? {
-            return Ok(());
-        }
-        for relation in DataStatementLike::<DB>::referenced_relations(query, self.database)? {
-            if let Relation::Table(table) = relation {
-                self.reads.push((query.to_string(), table));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<DB: DatabaseLike> Visitor for SublinkTables<'_, DB> {
-    type Break = LookupError;
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<LookupError> {
-        self.depth += 1;
-        if self.depth > 1 {
-            return ControlFlow::Continue(());
-        }
-        self.query(query)
-            .map_or_else(ControlFlow::Break, ControlFlow::Continue)
-    }
-
-    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<LookupError> {
-        self.depth -= 1;
-        ControlFlow::Continue(())
-    }
-}
 
 /// Whether the two policies can apply to one querying role.
 fn share_a_role<DB: DatabaseLike>(database: &DB, outer: &DB::Policy, inner: &DB::Policy) -> bool {
@@ -101,10 +58,11 @@ fn nested_policy<'db, DB: DatabaseLike>(
 /// PostgreSQL runs a subquery joined to the row again for each candidate row
 /// and applies the read table's policies on each run, so their subquery is
 /// consulted again for every candidate row. A subquery that does not reference
-/// the row runs once per statement and is not reported. A read through a
-/// function call is not a direct read, and a table whose `SELECT` policies
-/// compare the row to the caller without a subquery is cheap to read and is
-/// not reported.
+/// the row runs once per statement and is not reported, and neither is an
+/// `EXISTS` joined to the row only by equalities, which PostgreSQL can run once
+/// and hash. A read through a function call is not a direct read, and a table
+/// whose `SELECT` policies compare the row to the caller without a subquery is
+/// cheap to read and is not reported.
 ///
 /// The rule does not run on SQLite, which has no row-level security policies.
 ///
@@ -155,7 +113,7 @@ impl<DB> Rule for NestedPolicySubquery<DB> {
         static METADATA: RuleMetadata = RuleMetadata {
             name: rule_name!(NestedPolicySubquery),
             group: LintGroup::Perf,
-            rationale: "PostgreSQL runs a policy subquery joined to the checked row once per candidate row and applies the read table's own policies on each run, so a subquery in them is consulted again for every row, while a `SECURITY DEFINER` helper reads the table without them.",
+            rationale: "PostgreSQL runs a policy subquery joined to the checked row once per candidate row, unless it is an `EXISTS` it can hash, and applies the read table's own policies on each run, so a subquery in them is consulted again for every row, while a `SECURITY DEFINER` helper reads the table without them.",
             source: Some(
                 "https://supabase.com/docs/guides/database/postgres/row-level-security#use-security-definer-functions",
             ),
@@ -200,16 +158,17 @@ impl<DB: DatabaseLike> TableRule for NestedPolicySubquery<DB> {
                 let Some(expression) = expression else {
                     continue;
                 };
-                let mut sublinks = SublinkTables {
-                    database,
-                    table,
-                    depth: 0,
-                    reads: Vec::new(),
-                };
-                walk(expression, &mut sublinks)
-                    .break_value()
-                    .map_or(Ok(()), Err)?;
-                for (subquery, read) in sublinks.reads {
+                let mut reads = Vec::new();
+                per_row_subqueries(database, table, expression, |query| {
+                    for relation in DataStatementLike::<DB>::referenced_relations(query, database)?
+                    {
+                        if let Relation::Table(read) = relation {
+                            reads.push((query.to_string(), read));
+                        }
+                    }
+                    Ok(())
+                })?;
+                for (subquery, read) in reads {
                     let Some(nested) = nested_policy(database, policy, read)? else {
                         continue;
                     };
