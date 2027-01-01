@@ -32,17 +32,28 @@ use crate::{
         ladder_support::{Ladders, called, defaulted_arguments, listed_arguments},
         literal_support::literal,
         policy_support::{sets_only_search_path, sql_query_body, sql_set_body},
+        truth_support::Truths,
         volatility_support::runs_volatile_in,
         walk_support::{holds_subquery, stop_on, stopped},
     },
 };
 
 /// A helper a call reaches, with the query its body runs for the call.
-pub(crate) type HelperBody<'db, DB> = (&'db <DB as DatabaseLike>::Function, Cow<'db, Query>);
+pub(crate) type HelperBody<'db, DB> = (&'db <DB as DatabaseLike>::Function, Rc<Query>);
+
+/// The query each helper runs for the arguments a call passes, by the
+/// function's address and the arguments, as [`HelperSets::passed_body`] reads
+/// it.
+#[derive(Default)]
+pub(crate) struct HelperBodies(RefCell<HashMap<*const (), PassedBodies>>);
+
+/// The query one helper runs, by the arguments passed.
+type PassedBodies = HashMap<Vec<Expr>, Option<Rc<Query>>>;
 
 /// Reads which sets lie within which, caching what each helper body tells.
 pub(crate) struct HelperSets<'a, DB: DatabaseLike> {
     database: &'a DB,
+    bodies: &'a HelperBodies,
     ladders: Ladders<'a, DB>,
     /// The spelling each set unfolds to, by the set.
     unfoldings: RefCell<HashMap<Expr, Option<Expr>>>,
@@ -58,9 +69,11 @@ pub(crate) struct HelperSets<'a, DB: DatabaseLike> {
 }
 
 impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
-    pub(crate) fn new(database: &'a DB) -> Self {
+    pub(crate) fn new(truths: Truths<'a, DB>) -> Self {
+        let database = truths.database();
         Self {
             database,
+            bodies: &truths.kept().bodies,
             ladders: Ladders::new(database),
             unfoldings: RefCell::default(),
             parts: RefCell::default(),
@@ -243,6 +256,53 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
                 return Ok(None);
             }
         }
+        let arguments: Vec<Expr> = arguments.into_iter().cloned().collect();
+        Ok(self
+            .passed_body(function, &arguments)?
+            .map(|body| (function, body)))
+    }
+
+    /// The query the set-returning `LANGUAGE sql` `function` runs, reading
+    /// each of `arguments`, when there are any, in place of every reference
+    /// to the parameter it is passed for, cached for the run, or `None` when
+    /// it sets a parameter other than the search path, which may change what
+    /// its expressions yield, a name in its body reaches another object on
+    /// the search path it sets than on the schema's own, or [`bound_body`]
+    /// binds no arguments.
+    pub(crate) fn passed_body(
+        &self,
+        function: &DB::Function,
+        arguments: &[Expr],
+    ) -> Result<Option<Rc<Query>>, LookupError> {
+        let address = ptr::from_ref(function).cast::<()>();
+        if let Some(cached) = self
+            .bodies
+            .0
+            .borrow()
+            .get(&address)
+            .and_then(|passed| passed.get(arguments))
+        {
+            return Ok(cached.clone());
+        }
+        let found = if arguments.is_empty() {
+            self.read_body(function)?.map(Rc::new)
+        } else {
+            self.passed_body(function, &[])?.and_then(|body| {
+                let arguments: Vec<&Expr> = arguments.iter().collect();
+                bound_body(self.database, function, Query::clone(&body), &arguments).map(Rc::new)
+            })
+        };
+        self.bodies
+            .0
+            .borrow_mut()
+            .entry(address)
+            .or_default()
+            .insert(arguments.to_vec(), found.clone());
+        Ok(found)
+    }
+
+    /// [`Self::passed_body`] uncached, for no arguments.
+    fn read_body(&self, function: &DB::Function) -> Result<Option<Query>, LookupError> {
         if !sets_only_search_path(function) {
             return Ok(None);
         }
@@ -254,13 +314,7 @@ impl<'a, DB: DatabaseLike> HelperSets<'a, DB> {
         {
             return Ok(None);
         }
-        if arguments.is_empty() {
-            return Ok(Some((function, body)));
-        }
-        Ok(
-            bound_body(self.database, function, body.into_owned(), &arguments)
-                .map(|body| (function, Cow::Owned(body))),
-        )
+        Ok(Some(body.into_owned()))
     }
 
     /// `expression` with each call [`Self::scalar_value`] reads written as
