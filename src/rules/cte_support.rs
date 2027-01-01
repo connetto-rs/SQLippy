@@ -9,9 +9,9 @@ use std::{borrow::Cow, collections::HashMap, convert::Infallible, iter, ops::Con
 
 use sql_traits::{
     errors::LookupError,
-    structs::{IdentifierCase, TargetName},
-    traits::{ColumnLike, DatabaseLike, Relation, TableLike},
-    utils::identifier_resolution::identifiers_match,
+    structs::{ColumnScope, IdentifierCase, QueryOutput, TargetName},
+    traits::{ColumnLike, DatabaseLike, Relation, TableLike, ViewLike},
+    utils::identifier_resolution::{identifiers_match, normalize_identifier},
     utils::walk::walk,
 };
 use sqlparser::ast::{
@@ -708,6 +708,40 @@ pub(crate) fn stored_table<'db, DB: DatabaseLike>(
         Some(Relation::Table(table)) => Some(table),
         _ => None,
     })
+}
+
+/// The stored name of each output column of `view`, in order, its column
+/// list over the names PostgreSQL gives those of its query, or `None` when
+/// one is not known.
+///
+/// # Errors
+///
+/// Returns an error when the relations or columns its query names cannot be
+/// resolved.
+pub(crate) fn view_column_names<DB: DatabaseLike>(
+    database: &DB,
+    view: &DB::View,
+) -> Result<Option<Vec<String>>, LookupError> {
+    let query = view.definition();
+    let scope = ColumnScope::from_query(query, database, IdentifierCase::Folded)?;
+    let scope = scope
+        .scope_for_query(query)
+        .expect("the root query is recorded");
+    let declared = view.declared_column_names();
+    Ok(scope
+        .outputs()
+        .enumerate()
+        .map(|(position, output)| {
+            let QueryOutput::Column { name, .. } = output else {
+                return None;
+            };
+            let (name, quoted) = declared
+                .get(position)
+                .map(|(name, quoted)| (name.as_str(), *quoted))
+                .or(name)?;
+            Some(normalize_identifier(name, quoted).into_owned())
+        })
+        .collect())
 }
 
 /// The stored column of `table` that `column` names through the walked

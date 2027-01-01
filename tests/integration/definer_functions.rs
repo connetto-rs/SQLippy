@@ -4378,6 +4378,301 @@ fn a_read_through_a_view_a_lock_a_parenthesized_join_a_write_or_table_is_reporte
     );
 }
 
+/// What [`exposed_to_app`] finds in a schema the role `schema_owner` creates.
+fn exposed_to_app_when_owned(sql: &str) -> Vec<String> {
+    exposed(
+        Deployment::default().with_app_role("app"),
+        &format!("CREATE ROLE schema_owner; SET ROLE schema_owner; {MEMBERSHIPS}{sql}"),
+    )
+}
+
+/// Notes whose policy reads the rows of the view `member_resources`, which
+/// `view` declares, with `note_ids` returning those the same filter admits
+/// and `direct` the rows of the view.
+fn through_member_resources(view: &str) -> String {
+    format!(
+        "CREATE TABLE notes (id INT, resource_id INT);
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT ON notes TO app;
+         {view}
+         CREATE POLICY through_view ON notes FOR SELECT TO app
+           USING (EXISTS (SELECT 1 FROM public.member_resources reached WHERE reached.id = notes.resource_id));
+         CREATE FUNCTION note_ids() RETURNS SETOF INT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT note.id FROM public.notes note
+             WHERE EXISTS (SELECT 1 FROM public.member_resources reached WHERE reached.id = note.resource_id) $$;
+         CREATE FUNCTION direct() RETURNS SETOF INT
+           LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+             SELECT reached.id FROM public.member_resources reached $$;"
+    )
+}
+
+/// `member_resources` over `query`, selected by `app`.
+fn granted_view(query: &str) -> String {
+    format!(
+        "CREATE VIEW member_resources WITH (security_barrier = true) AS {query};
+         GRANT SELECT ON member_resources TO app;"
+    )
+}
+
+#[test]
+fn a_definer_reading_the_owner_rights_view_the_policy_reads_is_not_reported() {
+    for view in [
+        granted_view(MEMBER_RESOURCES),
+        // The caller may select each column, if not the view.
+        format!(
+            "CREATE VIEW member_resources AS {MEMBER_RESOURCES};
+             GRANT SELECT (id) ON member_resources TO app;"
+        ),
+        // A view inside another is read as the owner of the outer one.
+        format!(
+            "CREATE VIEW invoked WITH (security_invoker = true) AS {MEMBER_RESOURCES};
+             CREATE VIEW owned AS SELECT invoked.id FROM public.invoked;
+             {}",
+            granted_view("SELECT owned.id FROM public.owned")
+        ),
+        // The owner bypasses the policy reading the caller.
+        format!(
+            "CREATE TABLE logins (login TEXT, resource_id INT);
+             ALTER TABLE logins ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY own ON logins USING (login = current_user);
+             {}",
+            granted_view("SELECT login.resource_id AS id FROM public.logins login")
+        ),
+        // So does one holding `BYPASSRLS` on a table it does not own.
+        format!(
+            "CREATE ROLE reader NOLOGIN BYPASSRLS;
+             CREATE TABLE logins (login TEXT, resource_id INT);
+             ALTER TABLE logins ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY own ON logins USING (login = current_user);
+             GRANT SELECT ON logins TO reader;
+             {} ALTER VIEW member_resources OWNER TO reader;",
+            granted_view("SELECT login.resource_id AS id FROM public.logins login")
+        ),
+        // The owner reads what the alike policies show it.
+        format!(
+            "CREATE ROLE viewer; GRANT SELECT ON resources TO viewer;
+             CREATE POLICY viewed ON resources FOR SELECT TO viewer USING (id > 0);
+             {} ALTER VIEW member_resources OWNER TO viewer;",
+            granted_view("SELECT resource.id FROM public.resources resource")
+        ),
+    ] {
+        assert_eq!(
+            exposed_to_app_when_owned(&through_member_resources(&view)),
+            [""; 0],
+            "{view}"
+        );
+    }
+}
+
+#[test]
+fn a_definer_reading_a_view_that_may_read_otherwise_for_the_caller_is_reported() {
+    for view in [
+        format!("CREATE VIEW member_resources AS {MEMBER_RESOURCES};"),
+        format!(
+            "CREATE VIEW member_resources WITH (security_invoker = true) AS {MEMBER_RESOURCES};
+             GRANT SELECT ON member_resources TO app;"
+        ),
+        "CREATE VIEW member_resources AS SELECT resource.id, resource.organization_id
+               FROM public.resources resource;
+             GRANT SELECT (id) ON member_resources TO app;"
+            .to_owned(),
+        granted_view(
+            "SELECT resource.id FROM public.resources resource WHERE current_user = 'app'",
+        ),
+        granted_view(
+            "SELECT resource.id FROM public.resources resource WHERE current_schema() = 'public'",
+        ),
+        format!(
+            "CREATE VIEW named AS SELECT resource.id FROM public.resources resource
+               WHERE current_user = 'app';
+             {}",
+            granted_view("SELECT named.id FROM public.named")
+        ),
+        // The caller may not execute what the view calls.
+        format!(
+            "{} REVOKE EXECUTE ON FUNCTION member_organizations() FROM app;
+             DROP POLICY member_resources ON resources;",
+            granted_view(MEMBER_RESOURCES)
+        ),
+        // Nor what a function the view calls calls in turn.
+        format!(
+            "CREATE FUNCTION hidden() RETURNS INT LANGUAGE sql STABLE SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp AS 'SELECT 1';
+             REVOKE EXECUTE ON FUNCTION hidden() FROM app;
+             CREATE FUNCTION wrapping() RETURNS INT LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS 'SELECT public.hidden()';
+             {}",
+            granted_view(
+                "SELECT resource.id FROM public.resources resource WHERE id = public.wrapping()"
+            )
+        ),
+        // What a recursive function yields is not told.
+        format!(
+            "CREATE FUNCTION countdown(steps INT) RETURNS INT LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS 'SELECT 0';
+             CREATE OR REPLACE FUNCTION countdown(steps INT) RETURNS INT LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS
+               'SELECT CASE WHEN steps > 0 THEN public.countdown(steps - 1) ELSE 0 END';
+             {}",
+            granted_view(
+                "SELECT resource.id FROM public.resources resource WHERE id = public.countdown(1)"
+            )
+        ),
+        // The policy the view's owner is held to reads its own table.
+        format!(
+            "CREATE ROLE viewer; GRANT SELECT ON resources TO viewer;
+             CREATE POLICY viewed ON resources FOR SELECT TO viewer USING (EXISTS (
+               SELECT 1 FROM public.resources other WHERE other.id = resources.organization_id));
+             {} ALTER VIEW member_resources OWNER TO viewer;",
+            granted_view("SELECT resource.id FROM public.resources resource")
+        ),
+        // The policy the view's owner is held to reads the caller.
+        format!(
+            "CREATE ROLE viewer; GRANT SELECT ON resources TO viewer;
+             CREATE POLICY viewed ON resources FOR SELECT TO viewer USING (current_user = 'app');
+             {} ALTER VIEW member_resources OWNER TO viewer;",
+            granted_view("SELECT resource.id FROM public.resources resource")
+        ),
+    ] {
+        assert_eq!(
+            exposed_to_app_when_owned(&through_member_resources(&view)),
+            ["direct()", "note_ids()"],
+            "{view}"
+        );
+    }
+}
+
+#[test]
+fn a_definer_filtering_by_a_view_over_no_protected_table_is_reported() {
+    for view in [
+        format!(
+            "CREATE MATERIALIZED VIEW member_resources AS {MEMBER_RESOURCES};
+             GRANT SELECT ON member_resources TO app;"
+        ),
+        format!(
+            "CREATE MATERIALIZED VIEW stored AS {MEMBER_RESOURCES}; {}",
+            granted_view("SELECT stored.id FROM public.stored")
+        ),
+        // The caller may select one of columns the schema does not tell.
+        "CREATE VIEW member_resources AS
+           SELECT * FROM json_populate_recordset(NULL::public.resources, '[]');
+         GRANT SELECT (id) ON member_resources TO app;"
+            .to_owned(),
+    ] {
+        assert_eq!(
+            exposed_to_app_when_owned(&through_member_resources(&view)),
+            ["note_ids()"],
+            "{view}"
+        );
+    }
+}
+
+#[test]
+fn a_definer_reading_a_view_whose_owner_the_schema_does_not_name_is_reported() {
+    assert_eq!(
+        exposed_to_app(&through_member_resources(&granted_view(MEMBER_RESOURCES))),
+        ["direct()", "note_ids()"]
+    );
+}
+
+#[test]
+fn a_definer_reading_a_view_otherwise_than_the_policy_is_reported() {
+    let definer = |name: &str, query: &str| {
+        format!(
+            "CREATE FUNCTION {name}() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp AS $$ {query} $$;"
+        )
+    };
+    let view = format!(
+        "{} CREATE VIEW all_resources AS
+              SELECT resource.id, resource.organization_id AS home FROM public.resources resource;
+            CREATE VIEW swapped (id, home) AS
+              SELECT resource.organization_id, resource.id FROM public.resources resource;
+            GRANT SELECT ON all_resources, swapped TO app;",
+        granted_view(MEMBER_RESOURCES)
+    );
+    assert_eq!(
+        exposed_to_app_when_owned(
+            &[
+                through_member_resources(&view),
+                definer(
+                    "joined",
+                    "SELECT note.id FROM public.notes note
+                     JOIN public.member_resources reached ON reached.id = note.resource_id"
+                ),
+                definer(
+                    "through_another",
+                    "SELECT note.id FROM public.notes note WHERE EXISTS (
+                       SELECT 1 FROM public.all_resources reached WHERE reached.id = note.resource_id)"
+                ),
+                definer(
+                    "through_another_column",
+                    "SELECT note.id FROM public.notes note
+                     JOIN public.swapped reached ON reached.home = note.resource_id"
+                ),
+                definer(
+                    "locking",
+                    "SELECT reached.id FROM public.member_resources reached FOR UPDATE"
+                ),
+                // Which of the ids the view shows lie in an organization.
+                "CREATE FUNCTION first_organization() RETURNS SETOF INT
+                   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                     SELECT resource.id FROM public.resources resource WHERE resource.organization_id = 1 $$;
+                 REVOKE EXECUTE ON FUNCTION first_organization() FROM app;"
+                    .to_owned(),
+                definer(
+                    "telling",
+                    "SELECT reached.id FROM public.all_resources reached
+                     WHERE reached.id IN (SELECT public.first_organization())"
+                ),
+                "CREATE FUNCTION removing() RETURNS VOID LANGUAGE sql VOLATILE SECURITY DEFINER
+                   SET search_path = pg_catalog, pg_temp AS $$
+                     DELETE FROM public.all_resources reached WHERE reached.id = 1 $$;"
+                    .to_owned(),
+            ]
+            .concat()
+        ),
+        [
+            "locking()",
+            "removing()",
+            "telling()",
+            "through_another()",
+            "through_another_column()"
+        ]
+    );
+}
+
+#[test]
+fn a_policy_reading_a_view_the_caller_may_not_evaluate_admits_no_row() {
+    let arms = |view: &str| {
+        exposed_to_app_when_owned(&format!(
+            "CREATE TABLE notes (id INT, author TEXT);
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT ON notes TO app;
+             CREATE VIEW shared AS SELECT resource.id FROM public.resources resource
+               WHERE resource.organization_id IN (SELECT public.member_organizations());
+             {view}
+             CREATE POLICY own_or_shared ON notes FOR SELECT TO app
+               USING (author = current_setting('app.user_id', true)
+                 OR EXISTS (SELECT 1 FROM public.shared WHERE shared.id = notes.id));
+             CREATE FUNCTION own_notes() RETURNS SETOF INT
+               LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+                 SELECT note.id FROM public.notes note
+                 WHERE note.author = current_setting('app.user_id', true) $$;"
+        ))
+    };
+    assert_eq!(arms("GRANT SELECT ON shared TO app;"), [""; 0]);
+    assert_eq!(arms(""), ["own_notes()"]);
+    assert_eq!(
+        arms(
+            "GRANT SELECT ON shared TO app;
+              REVOKE EXECUTE ON FUNCTION member_organizations() FROM app;"
+        ),
+        ["own_notes()"]
+    );
+}
+
 #[test]
 fn rows_from_values_a_with_item_or_an_open_parenthesized_join_confine_nothing_away() {
     let confined = "resource.organization_id IN (SELECT public.member_organizations())";
