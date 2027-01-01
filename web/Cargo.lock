@@ -3044,7 +3044,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#0feaee45db14e67539ff0cb80201513a46ade15d"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#886df0b30c4b34975e36b8aa65d79652afa6af6d"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -3133,7 +3133,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#714ed2fd762b5758c9145339d6b1427f57a38c2f"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#82ab36a0acd071d90e100d9f2f92be132e011522"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
