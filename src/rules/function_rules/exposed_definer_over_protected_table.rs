@@ -72,6 +72,7 @@ use crate::{
             ItemBinding, WithScopes, item_reads, join_constraint, modifies_data, same_name,
             stored_column, stored_relation, stored_table, view_column_names,
         },
+        existence_oracle_support::row_security,
         function_body_support::parameter as body_parameter,
         function_reach_support::is_builtin,
         grant_support::{function_callers, granted_callers, opened_to_public, schema_of},
@@ -2851,10 +2852,8 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
     ) -> Result<bool, LookupError> {
         let database = self.confinement.database;
         let role = view.owner(database)?.and_then(|owner| database.role(owner));
-        let security = match table.row_security(RowStatement::Select, acting(role), database) {
-            Ok(security) => security,
-            Err(RowSecurityError::Lookup(error)) => return Err(error),
-            Err(_) => return Ok(false),
+        let Some(security) = row_security(database, table, RowStatement::Select, role)? else {
+            return Ok(false);
         };
         let Some(gates) = security.gates() else {
             return Ok(security.exemption().is_some());

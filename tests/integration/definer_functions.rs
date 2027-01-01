@@ -4507,6 +4507,26 @@ fn a_definer_reading_a_view_that_may_read_otherwise_for_the_caller_is_reported()
                 "SELECT resource.id FROM public.resources resource WHERE id = public.wrapping()"
             )
         ),
+        // What a recursive function yields is not told.
+        format!(
+            "CREATE FUNCTION countdown(steps INT) RETURNS INT LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS 'SELECT 0';
+             CREATE OR REPLACE FUNCTION countdown(steps INT) RETURNS INT LANGUAGE sql STABLE
+               SET search_path = pg_catalog, pg_temp AS
+               'SELECT CASE WHEN steps > 0 THEN public.countdown(steps - 1) ELSE 0 END';
+             {}",
+            granted_view(
+                "SELECT resource.id FROM public.resources resource WHERE id = public.countdown(1)"
+            )
+        ),
+        // The policy the view's owner is held to reads its own table.
+        format!(
+            "CREATE ROLE viewer; GRANT SELECT ON resources TO viewer;
+             CREATE POLICY viewed ON resources FOR SELECT TO viewer USING (EXISTS (
+               SELECT 1 FROM public.resources other WHERE other.id = resources.organization_id));
+             {} ALTER VIEW member_resources OWNER TO viewer;",
+            granted_view("SELECT resource.id FROM public.resources resource")
+        ),
         // The policy the view's owner is held to reads the caller.
         format!(
             "CREATE ROLE viewer; GRANT SELECT ON resources TO viewer;
@@ -4518,6 +4538,31 @@ fn a_definer_reading_a_view_that_may_read_otherwise_for_the_caller_is_reported()
         assert_eq!(
             exposed_to_app_when_owned(&through_member_resources(&view)),
             ["direct()", "note_ids()"],
+            "{view}"
+        );
+    }
+}
+
+#[test]
+fn a_definer_filtering_by_a_view_over_no_protected_table_is_reported() {
+    for view in [
+        format!(
+            "CREATE MATERIALIZED VIEW member_resources AS {MEMBER_RESOURCES};
+             GRANT SELECT ON member_resources TO app;"
+        ),
+        format!(
+            "CREATE MATERIALIZED VIEW stored AS {MEMBER_RESOURCES}; {}",
+            granted_view("SELECT stored.id FROM public.stored")
+        ),
+        // The caller may select one of columns the schema does not tell.
+        "CREATE VIEW member_resources AS
+           SELECT * FROM json_populate_recordset(NULL::public.resources, '[]');
+         GRANT SELECT (id) ON member_resources TO app;"
+            .to_owned(),
+    ] {
+        assert_eq!(
+            exposed_to_app_when_owned(&through_member_resources(&view)),
+            ["note_ids()"],
             "{view}"
         );
     }
