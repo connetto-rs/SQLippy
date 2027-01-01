@@ -17,8 +17,8 @@ use sql_traits::{
         WrittenCall,
     },
     traits::{
-        ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, OperatorLike, PolicyLike, RoleLike,
-        RoleMembershipLike, TableLike,
+        ColumnLike, DataTypeLike, DatabaseLike, FunctionLike, OperatorLike, PolicyLike, Relation,
+        RoleLike, RoleMembershipLike, TableLike, ViewLike,
     },
     utils::identifier_resolution::normalize_identifier,
     utils::walk::walk,
@@ -34,7 +34,7 @@ use sqlparser::{
 
 use crate::rules::{
     authority_support::is_literal,
-    cte_support::{WithScopes, stored_table},
+    cte_support::{WithScopes, stored_relation, view_column_names},
     statement_support::OwnLevel,
     volatility_support::runs_volatile,
     walk_support::holds_subquery,
@@ -1005,11 +1005,27 @@ pub(crate) fn selects_every_column<DB: DatabaseLike>(
     Ok(true)
 }
 
+/// Whether `role`, `PUBLIC` for `None`, may select every column of `view`.
+pub(crate) fn selects_every_view_column<DB: DatabaseLike>(
+    database: &DB,
+    view: &DB::View,
+    role: Option<&DB::Role>,
+) -> Result<bool, LookupError> {
+    let select = view.privileges(acting(role), database)?.select;
+    if select.on_table() {
+        return Ok(true);
+    }
+    Ok(view_column_names(database, view)?
+        .is_some_and(|names| (0..names.len()).all(|position| select.on_column(position))))
+}
+
 /// Whether `caller` may evaluate every term of `gates`, executing every
-/// function the terms call and selecting every column of every table they
-/// read, and so for every function running as its caller they call in
-/// turn. PostgreSQL raises a permission error otherwise, which admits no
-/// row. A policy names a relation as the schema's search path resolves it.
+/// function the terms call and selecting every column of every table and
+/// view they read, and so for every function running as its caller and every
+/// view they read in turn, whose tables PostgreSQL checks against the view's
+/// owner unless it is a `security_invoker` view. PostgreSQL raises a
+/// permission error otherwise, which admits no row. A policy names a relation
+/// as the schema's search path resolves it.
 pub(crate) fn evaluates_every_term<DB: DatabaseLike>(
     database: &DB,
     caller: Option<&DB::Role>,
@@ -1036,6 +1052,9 @@ struct Evaluating<'p, 'a, DB: DatabaseLike> {
     path: Option<&'p [(Cow<'p, str>, bool)]>,
     /// The `WITH` items of the queries the walk stands in.
     items: WithScopes,
+    /// Whether the walk stands in the query of a view running with its
+    /// owner's rights, whose relations that owner reads.
+    owned: bool,
     /// The functions running as the caller whose bodies are walked.
     reading: Vec<*const DB::Function>,
 }
@@ -1052,6 +1071,7 @@ impl<'p, 'a, DB: DatabaseLike> Evaluating<'p, 'a, DB> {
             caller,
             path,
             items: WithScopes::default(),
+            owned: false,
             reading: Vec::new(),
         }
     }
@@ -1098,15 +1118,29 @@ impl<'p, 'a, DB: DatabaseLike> Evaluating<'p, 'a, DB> {
         Ok(true)
     }
 
-    /// Whether the caller may select every column of the stored table
-    /// `name` names, when no `WITH` item of the walked queries does.
-    fn selects(&self, name: &ObjectName) -> Result<bool, LookupError> {
+    /// Whether the caller may select every column of the stored table or
+    /// view `name` names, when no `WITH` item of the walked queries does, and
+    /// evaluate the query of that view.
+    fn selects(&mut self, name: &ObjectName) -> Result<bool, LookupError> {
         if self.items.binding(name).is_some() {
             return Ok(true);
         }
-        match stored_table(self.database, name, self.path)? {
-            Some(table) => selects_every_column(self.database, table, self.caller),
-            None => Ok(true),
+        match stored_relation(self.database, name, self.path)? {
+            Some(Relation::Table(table)) => {
+                Ok(self.owned || selects_every_column(self.database, table, self.caller)?)
+            }
+            Some(Relation::View(view)) => {
+                if !self.owned && !selects_every_view_column(self.database, view, self.caller)? {
+                    return Ok(false);
+                }
+                let mut within = Evaluating::new(self.database, self.caller, None);
+                within.owned = self.owned || !view.is_security_invoker();
+                within.reading = mem::take(&mut self.reading);
+                let evaluates = within.evaluates(view.definition());
+                self.reading = within.reading;
+                evaluates
+            }
+            _ => Ok(true),
         }
     }
 

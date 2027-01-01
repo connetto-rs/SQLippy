@@ -34,7 +34,7 @@ use sql_traits::{
     },
     traits::{
         ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike,
-        PolicyLike, Relation, RoleLike, TableLike, TriggerLike, UserDefinedTypeLike,
+        PolicyLike, Relation, RoleLike, TableLike, TriggerLike, UserDefinedTypeLike, ViewLike,
     },
     utils::walk::{self, walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations},
     utils::{admits, identifier_resolution::normalize_identifier, normalize_postgres_type},
@@ -70,7 +70,7 @@ use crate::{
         },
         cte_support::{
             ItemBinding, WithScopes, item_reads, join_constraint, modifies_data, same_name,
-            stored_column, stored_relation, stored_table,
+            stored_column, stored_relation, stored_table, view_column_names,
         },
         function_body_support::parameter as body_parameter,
         function_reach_support::is_builtin,
@@ -88,8 +88,8 @@ use crate::{
         plpgsql_flow_support::{Ran, plpgsql_block, ran_statements, rows_query},
         policy_support::{
             acting, client_roles, equated, evaluates_every_term, is_contradiction, is_role_read,
-            is_tautology, only_equalities, selects_every_column, sets_only_search_path,
-            sql_query_body, sql_statements_body,
+            is_tautology, only_equalities, selects_every_column, selects_every_view_column,
+            sets_only_search_path, sql_query_body, sql_statements_body,
         },
         set_call_support::item_expression,
         table_rules::redundant_term::{assumed, guaranteed_checks},
@@ -216,7 +216,7 @@ use super::plpgsql_ambiguous_name::collision;
 /// that read alike for the caller and the owner count. Such a term reads no
 /// role, no privilege and no search path, calls no `VOLATILE` built-in such
 /// as `random()`, which the policy evaluates anew, reads only stored tables
-/// of which every caller may select every column, and calls a function
+/// and views of which every caller may select every column, and calls a function
 /// running as its caller only when that function is one `LANGUAGE sql`
 /// query, not `VOLATILE`, setting its own `search_path` and no other
 /// parameter, whose body reads alike in turn. A policy admits a row only to
@@ -228,7 +228,12 @@ use super::plpgsql_ambiguous_name::collision;
 /// inner-joining its
 /// relations, which an `IN` does not limit, since its own read is confined,
 /// so each caller finds every row the owner finds. A table read under an
-/// alias renaming its columns confines nothing.
+/// alias renaming its columns confines nothing. A view reads alike when it
+/// runs with its owner's rights, without `security_invoker`, and its query
+/// reads alike in turn, calling only functions every caller may execute. Its
+/// tables are read as the view's owner, and the policies filtering them for
+/// an owner that does not bypass them have to read alike too, since
+/// `current_user` stays the role running the query.
 /// Every function of the schema the body calls is held to the same test,
 /// except a `SECURITY DEFINER` function every caller may execute directly,
 /// which this rule judges on its own. PostgreSQL's own functions besides
@@ -859,7 +864,9 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     /// else. A row `function` reads is then in the set exactly when the
     /// conditions `callee` reads its rows under hold of that row, or its key
     /// lies in the set of a function `callee` returns whole, which each
-    /// caller could evaluate itself.
+    /// caller could evaluate itself. A view may yield the key of a row of a
+    /// table with row-level security no caller reads, so `function` reads
+    /// none when that table has it.
     fn keys_tested_alone(
         &mut self,
         function: &'a DB::Function,
@@ -868,6 +875,14 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
         let Some(keyed) = self.keyed_set(callee)? else {
             return Ok(false);
         };
+        if keyed.table.has_row_level_security(self.database)?
+            && function
+                .referenced_relations(self.database)?
+                .iter()
+                .any(|relation| matches!(relation, Relation::View(_)))
+        {
+            return Ok(false);
+        }
         if let Some(block) = plpgsql_block(function) {
             let Some(ran) = ran_statements(block, input_count(function)) else {
                 return Ok(false);
@@ -1388,6 +1403,16 @@ impl<'a, DB: DatabaseLike> Confinement<'a, DB> {
     fn selectable_by_every_caller(&self, table: &DB::Table) -> Result<bool, LookupError> {
         for caller in &self.callers {
             if !selects_every_column(self.database, table, *caller)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether every caller may select every column of `view`.
+    fn view_selectable_by_every_caller(&self, view: &'a DB::View) -> Result<bool, LookupError> {
+        for caller in &self.callers {
+            if !selects_every_view_column(self.database, view, *caller)? {
                 return Ok(false);
             }
         }
@@ -2718,8 +2743,15 @@ struct CallerBound<'r, 'a, DB: DatabaseLike> {
     around: Option<&'r WithScopes>,
     /// The `WITH` items of the queries the walk stands in.
     items: WithScopes,
-    /// The functions whose bodies the walk stands in.
-    reading: Vec<*const DB::Function>,
+    /// The view whose owner PostgreSQL reads the relations of the walked
+    /// query as, when the walk stands in the query of a view.
+    view: Option<&'a DB::View>,
+    /// Whether the walk came through a view, whose calls no other test
+    /// reads.
+    through_view: bool,
+    /// The functions whose bodies and the tables whose policies the walk
+    /// stands in.
+    reading: Vec<*const ()>,
     /// The relations of subqueries the walked term holds true only for
     /// finding a row in, or of a guard's queries, whose reads of tables with
     /// row-level security every caller's policies admit, so a caller finds
@@ -2740,8 +2772,20 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
             path,
             around,
             items: WithScopes::default(),
+            view: None,
+            through_view: false,
             reading: Vec::new(),
             positive: Vec::new(),
+        }
+    }
+
+    /// The walk over a query `view` reads, whose names resolve as the schema
+    /// binds them.
+    fn in_view(confinement: &'r Confinement<'a, DB>, view: &'a DB::View) -> Self {
+        Self {
+            view: Some(view),
+            through_view: true,
+            ..Self::new(confinement, None, None)
         }
     }
 
@@ -2753,10 +2797,87 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
         }
     }
 
+    /// Whether `node`, read by `within` inside the function or table at
+    /// `entered` or inside a view, evaluates alike. Coming back into what the
+    /// walk stands in proves nothing.
+    fn reads_alike_within<N: walk::Walk + ?Sized>(
+        &mut self,
+        mut within: CallerBound<'_, 'a, DB>,
+        entered: Option<*const ()>,
+        node: &N,
+    ) -> Result<bool, LookupError> {
+        if entered.is_some_and(|entered| self.reading.contains(&entered)) {
+            return Ok(false);
+        }
+        within.reading = mem::take(&mut self.reading);
+        within.reading.extend(entered);
+        let alike = within.reads_alike(node);
+        self.reading = within.reading;
+        if entered.is_some() {
+            self.reading.pop();
+        }
+        alike
+    }
+
+    /// Whether `view` yields the same rows to every caller and to the
+    /// owner. Read from outside a view, every caller has to be allowed to
+    /// select every column of it and it has to run with its owner's rights.
+    /// PostgreSQL reads a `security_invoker` view inside another as if its
+    /// query stood there, with the rights of the owner of the view around it.
+    fn view_reads_alike(&mut self, view: &'a DB::View) -> Result<bool, LookupError> {
+        if self.view.is_none()
+            && (view.is_security_invoker()
+                || !self.confinement.view_selectable_by_every_caller(view)?)
+        {
+            return Ok(false);
+        }
+        let read_as = self
+            .view
+            .filter(|_| view.is_security_invoker())
+            .unwrap_or(view);
+        let within = CallerBound::in_view(self.confinement, read_as);
+        self.reads_alike_within(within, None, view.definition())
+    }
+
+    /// Whether the owner of `view` reads the same rows of `table` whoever
+    /// reads the view. Row-level security filters them by the policies of
+    /// that owner, whose terms still see the role running the query in
+    /// `current_user`, so each has to read alike unless the owner is exempt.
+    /// An owner the schema does not name is held to the policies of `PUBLIC`.
+    fn owner_reads_alike(
+        &mut self,
+        view: &'a DB::View,
+        table: &'a DB::Table,
+    ) -> Result<bool, LookupError> {
+        let database = self.confinement.database;
+        let role = view.owner(database)?.and_then(|owner| database.role(owner));
+        let security = match table.row_security(RowStatement::Select, acting(role), database) {
+            Ok(security) => security,
+            Err(RowSecurityError::Lookup(error)) => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        let Some(gates) = security.gates() else {
+            return Ok(security.exemption().is_some());
+        };
+        let entered = ptr::from_ref(table).cast();
+        for term in gates
+            .iter()
+            .flat_map(|gate| gate.permissive().iter().chain(gate.restrictive()))
+        {
+            let within = CallerBound::in_view(self.confinement, view);
+            if !self.reads_alike_within(within, Some(entered), term.expression().expression())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether `call` may reach a function of the schema that runs as its
     /// caller and may return otherwise for the caller than for the owner, or
     /// a `VOLATILE` built-in such as `random()`, which a policy repeating the
-    /// term evaluates anew.
+    /// term evaluates anew. PostgreSQL checks `EXECUTE` on the functions a
+    /// view calls against the role running the query, so one a caller may
+    /// not execute fails for that caller alone.
     fn evaluates_otherwise<'c>(
         &mut self,
         call: impl Into<WrittenCall<'c>>,
@@ -2766,8 +2887,9 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
             let otherwise = if is_builtin(database, function) {
                 function.volatility() == FunctionBehavior::Volatile
             } else {
-                function.security_mode() != FunctionSecurity::Definer
-                    && !self.invoked_alike(function)?
+                self.through_view && !self.confinement.executable_by_every_caller(function)?
+                    || function.security_mode() != FunctionSecurity::Definer
+                        && !self.invoked_alike(function)?
             };
             if otherwise {
                 return Ok(true);
@@ -2787,11 +2909,7 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
     fn invoked_alike(&mut self, function: &'a DB::Function) -> Result<bool, LookupError> {
         let confinement = self.confinement;
         let database = confinement.database;
-        let address = ptr::from_ref(function);
-        if self.reading.contains(&address)
-            || function.volatility() == FunctionBehavior::Volatile
-            || !sets_only_search_path(function)
-        {
+        if function.volatility() == FunctionBehavior::Volatile || !sets_only_search_path(function) {
             return Ok(false);
         }
         let Some(query) = sql_query_body(database, function)? else {
@@ -2801,22 +2919,23 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
         if path.is_none() && !names_alike_anywhere(database, &query) {
             return Ok(false);
         }
-        let mut within = CallerBound::new(confinement, path.as_deref(), None);
-        within.reading = mem::take(&mut self.reading);
-        within.reading.push(address);
-        let alike = within.reads_alike(query.as_ref());
-        self.reading = within.reading;
-        self.reading.pop();
-        alike
+        let within = CallerBound {
+            through_view: self.through_view,
+            ..CallerBound::new(confinement, path.as_deref(), None)
+        };
+        let entered = ptr::from_ref(function).cast();
+        self.reads_alike_within(within, Some(entered), query.as_ref())
     }
 
     /// Whether the relation `factor` reads under `name` may hold other rows
     /// for the caller than for the owner. A `WITH` item of the walked queries
-    /// reads what its walked body reads, and of the other relations only a
-    /// stored table every caller may select every column of reads alike,
-    /// one with row-level security only as a relation of `positive`.
+    /// reads what its walked body reads. A view reads alike as
+    /// [`Self::view_reads_alike`] tells and a stored table a view reads as
+    /// [`Self::owner_reads_alike`] does. Any other stored table reads alike
+    /// when every caller may select every column of it, one with row-level
+    /// security only as a relation of `positive`, and nothing else does.
     fn reads_otherwise(
-        &self,
+        &mut self,
         factor: &TableFactor,
         name: &ObjectName,
     ) -> Result<bool, LookupError> {
@@ -2830,13 +2949,17 @@ impl<'r, 'a, DB: DatabaseLike> CallerBound<'r, 'a, DB> {
             return Ok(true);
         }
         let database = self.confinement.database;
-        Ok(match stored_table(database, name, self.path)? {
-            Some(table) => {
-                table.has_row_level_security(database)?
-                    && !self.positive.contains(&ptr::from_ref(factor))
-                    || !self.confinement.selectable_by_every_caller(table)?
-            }
-            None => true,
+        Ok(match stored_relation(database, name, self.path)? {
+            Some(Relation::Table(table)) => match self.view {
+                Some(view) => !self.owner_reads_alike(view, table)?,
+                None => {
+                    table.has_row_level_security(database)?
+                        && !self.positive.contains(&ptr::from_ref(factor))
+                        || !self.confinement.selectable_by_every_caller(table)?
+                }
+            },
+            Some(Relation::View(view)) => !self.view_reads_alike(view)?,
+            _ => true,
         })
     }
 
@@ -3060,7 +3183,8 @@ enum Read<'a, DB: DatabaseLike> {
     Open,
     /// The table with row-level security.
     Protected(&'a DB::Table),
-    /// Something no filter confines, such as a view.
+    /// Something no filter confines, such as a view that may yield other
+    /// rows for a caller than for the owner.
     Unconfined,
 }
 
@@ -3360,10 +3484,7 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         for from in &select.from {
             for (position, relation) in relations(from).enumerate() {
                 let locked = locks.iter().any(|lock| locks_relation(lock, relation));
-                if locked
-                    && !matches!(relation, TableFactor::Table { name, args: None, .. }
-                        if self.items.binding(name).is_none())
-                {
+                if locked && !self.locks_table(relation)? {
                     return Ok(false);
                 }
                 let table = match self.read(relation)? {
@@ -6067,7 +6188,24 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
         )
     }
 
-    /// What `relation` reads, a `WITH` item and a call nothing.
+    /// Whether a lock on the rows of `relation` locks those of a stored
+    /// table it names. One on a view needs `UPDATE` on the view.
+    fn locks_table(&self, relation: &TableFactor) -> Result<bool, LookupError> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = relation
+        else {
+            return Ok(false);
+        };
+        Ok(self.items.binding(name).is_none()
+            && !matches!(
+                stored_relation(self.body.confinement.database, name, self.path)?,
+                Some(Relation::View(_))
+            ))
+    }
+
+    /// What `relation` reads, a `WITH` item, a call and a view each caller
+    /// reads alike nothing.
     fn read(&self, relation: &TableFactor) -> Result<Read<'a, DB>, LookupError> {
         let database = self.body.confinement.database;
         match relation {
@@ -6091,7 +6229,12 @@ impl<'c, 'q, 'a, DB: DatabaseLike> Reads<'c, 'q, 'a, DB> {
                             Read::Protected(table)
                         }
                     }
-                    Some(Relation::View(_)) => Read::Unconfined,
+                    Some(Relation::View(view))
+                        if !CallerBound::new(self.body.confinement, None, None)
+                            .view_reads_alike(view)? =>
+                    {
+                        Read::Unconfined
+                    }
                     _ => Read::Open,
                 })
             }
@@ -6920,29 +7063,47 @@ fn reads_parameter(condition: &Expr) -> bool {
     .is_break()
 }
 
-/// The stored table `name` reads on `path`, under its schema-qualified
-/// stored name, `None` for any other relation or one that fails to resolve.
+/// The stored table or view `name` reads on `path`, under its
+/// schema-qualified stored name, `None` for any other relation, one that
+/// fails to resolve or a view with an output column left unnamed.
 fn stored_relation_named<DB: DatabaseLike>(
     database: &DB,
     name: &ObjectName,
     path: Option<&[(Cow<'_, str>, bool)]>,
 ) -> Option<StoredRelation> {
-    let table = stored_table(database, name, path).ok()??;
-    let columns = table.columns(database).ok()?;
-    Some(StoredRelation {
-        name: qualified_name(database, table),
-        columns: columns
-            .map(|column| column.column_name().to_owned())
-            .collect(),
-    })
+    match stored_relation(database, name, path).ok()?? {
+        Relation::Table(table) => Some(StoredRelation {
+            name: qualified_name(database, table),
+            columns: table
+                .columns(database)
+                .ok()?
+                .map(|column| column.column_name().to_owned())
+                .collect(),
+        }),
+        Relation::View(view) => Some(StoredRelation {
+            name: qualified(
+                &schema_of(database, view.stored_view_schema()),
+                &view.stored_view_name(),
+            ),
+            columns: view_column_names(database, view).ok()??,
+        }),
+        _ => None,
+    }
 }
 
 /// The schema-qualified stored name of `table`, quoted.
 fn qualified_name<DB: DatabaseLike>(database: &DB, table: &DB::Table) -> ObjectName {
-    let schema = schema_of(database, table.stored_table_schema());
+    qualified(
+        &schema_of(database, table.stored_table_schema()),
+        &table.stored_table_name(),
+    )
+}
+
+/// `"schema"."name"`.
+fn qualified(schema: &str, name: &str) -> ObjectName {
     ObjectName::from(vec![
-        Ident::with_quote('"', schema.as_ref()),
-        Ident::with_quote('"', table.stored_table_name().as_ref()),
+        Ident::with_quote('"', schema),
+        Ident::with_quote('"', name),
     ])
 }
 
